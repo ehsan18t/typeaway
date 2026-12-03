@@ -7,16 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::keys::ApiKey;
 
-/// Hotkeys offered in settings. A fixed list means a half-typed shortcut is never registered.
-pub const HOTKEY_CHOICES: [&str; 6] = [
-    "Ctrl+Alt+K",
-    "Ctrl+Alt+J",
-    "Ctrl+Alt+Space",
-    "Ctrl+Shift+Space",
-    "Alt+Shift+D",
-    "F9",
-];
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("no home directory to store settings in")]
@@ -50,8 +40,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hold_hotkey: HOTKEY_CHOICES[0].into(),
-            toggle_hotkey: HOTKEY_CHOICES[1].into(),
+            hold_hotkey: "Ctrl+Alt+K".into(),
+            toggle_hotkey: "Ctrl+Alt+J".into(),
             smart: true,
             language: String::new(),
             vocabulary: String::new(),

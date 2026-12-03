@@ -26,7 +26,8 @@ const MESSAGE_DURATION: Duration = Duration::from_secs(4);
 pub enum Event {
     Hotkey(GlobalHotKeyEvent),
     Menu(MenuId),
-    HotkeysChanged,
+    /// Settings gained (true) or lost focus. Its shortcut fields need the hotkeys' keys.
+    SettingsActive(bool),
     Interim(String),
     Ended(Outcome),
     Pasted(Result<(), paste::Error>),
@@ -134,7 +135,12 @@ impl Controller {
                 Some(Action::Quit) => cx.quit(),
                 None => {}
             },
-            Event::HotkeysChanged => self.apply_hotkeys(cx),
+            Event::SettingsActive(true) => {
+                if let Err(err) = self.hotkeys.clear() {
+                    tracing::warn!("pausing hotkeys: {err}");
+                }
+            }
+            Event::SettingsActive(false) => self.apply_hotkeys(cx),
             Event::Interim(text) => {
                 if matches!(self.session, Session::Holding | Session::Toggled) {
                     self.show(State::Listening(text.into()), cx);

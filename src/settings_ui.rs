@@ -1,19 +1,22 @@
+use gpui_kit::component::Selectable as _;
 use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::setting::{
     RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, px, size,
 };
 
 use crate::app::{Event, Events};
-use crate::audio;
-use crate::config::{self, Config, HOTKEY_CHOICES};
+use crate::config::{self, Config};
 use crate::keys::{self, ApiKey};
+use crate::{audio, hotkeys};
 
 pub fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     let options = WindowOptions {
@@ -35,8 +38,20 @@ pub fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
         }
         Err(err) => tracing::warn!("listing microphones failed: {err}"),
     }
-    let (window, _) = gpui_kit::open_window(options, cx, |_, cx| {
-        cx.new(|_| SettingsView { microphones })
+    let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| {
+            // Global hotkeys would swallow the keys the shortcut fields are recording.
+            let activation = cx.observe_window_activation(window, |_, window, cx| {
+                cx.global::<Events>()
+                    .send(Event::SettingsActive(window.is_window_active()));
+            });
+            cx.on_release(|_, cx| cx.global::<Events>().send(Event::SettingsActive(false)))
+                .detach();
+            SettingsView {
+                microphones,
+                _activation: activation,
+            }
+        })
     })?;
     Ok(window)
 }
@@ -48,6 +63,7 @@ const FREE_TIER_NOTICE: &str = "Free tier: Google may use what you dictate to im
 struct SettingsView {
     /// `(id, name)` pairs, listed once when the window opens.
     microphones: Vec<(SharedString, SharedString)>,
+    _activation: Subscription,
 }
 
 impl Render for SettingsView {
@@ -110,18 +126,23 @@ impl Render for SettingsView {
                 SettingGroup::new().title("Hotkeys").items([
                     SettingItem::new(
                         "Hold to talk",
-                        SettingField::dropdown(
-                            hotkey_options(),
-                            |cx| cx.global::<Config>().hold_hotkey.clone().into(),
-                            |value, cx| set_hotkey(cx, |c| c.hold_hotkey = value.into()),
+                        hotkey_field(
+                            "hold-hotkey",
+                            |c| &c.hold_hotkey,
+                            |c, hotkey| {
+                                c.hold_hotkey = hotkey;
+                            },
                         ),
-                    ),
+                    )
+                    .description("Click, then press the keys you want."),
                     SettingItem::new(
                         "Toggle dictation",
-                        SettingField::dropdown(
-                            hotkey_options(),
-                            |cx| cx.global::<Config>().toggle_hotkey.clone().into(),
-                            |value, cx| set_hotkey(cx, |c| c.toggle_hotkey = value.into()),
+                        hotkey_field(
+                            "toggle-hotkey",
+                            |c| &c.toggle_hotkey,
+                            |c, hotkey| {
+                                c.toggle_hotkey = hotkey;
+                            },
                         ),
                     )
                     .description("Press once to start and again to stop. Esc cancels."),
@@ -174,14 +195,74 @@ fn set_api_key(value: &str, cx: &mut App) {
     });
 }
 
-fn set_hotkey(cx: &mut App, change: impl FnOnce(&mut Config)) {
-    config::update(cx, change);
-    cx.global::<Events>().send(Event::HotkeysChanged);
+struct Recorder {
+    focus: FocusHandle,
+    error: Option<SharedString>,
 }
 
-fn hotkey_options() -> Vec<(SharedString, SharedString)> {
-    HOTKEY_CHOICES
-        .iter()
-        .map(|&choice| (choice.into(), choice.into()))
-        .collect()
+/// Records a shortcut: click the field, then press the keys. The app pauses its global hotkeys
+/// while Settings is active, so even the current shortcut reaches the field.
+fn hotkey_field(
+    id: &'static str,
+    value: fn(&Config) -> &String,
+    set: fn(&mut Config, String),
+) -> SettingField<SharedString> {
+    SettingField::render(move |_, window, cx| {
+        let state = window.use_keyed_state(id, cx, |_, cx| Recorder {
+            focus: cx.focus_handle(),
+            error: None,
+        });
+        let focus = state.read(cx).focus.clone();
+        let recording = focus.is_focused(window);
+        let label = match &state.read(cx).error {
+            Some(error) => error.clone(),
+            None if recording => "Press a shortcut, or Esc to keep the current one".into(),
+            None => value(cx.global::<Config>()).clone().into(),
+        };
+        let clicked = state.clone();
+        div()
+            .track_focus(&focus)
+            .on_key_down(move |event, window, cx| record(&state, event, set, window, cx))
+            .child(
+                Button::new(id)
+                    .label(label)
+                    .outline()
+                    .selected(recording)
+                    .w_64()
+                    .on_click(move |_, window, cx| {
+                        clicked.update(cx, |recorder, _| recorder.error = None);
+                        focus.focus(window, cx);
+                    }),
+            )
+    })
+}
+
+fn record(
+    state: &Entity<Recorder>,
+    event: &KeyDownEvent,
+    set: fn(&mut Config, String),
+    window: &mut Window,
+    cx: &mut App,
+) {
+    cx.stop_propagation();
+    let Keystroke { modifiers, key, .. } = &event.keystroke;
+    let error = if key == "escape" && !modifiers.modified() {
+        None
+    } else {
+        match hotkeys::from_keystroke(*modifiers, key) {
+            Ok(hotkey) => {
+                config::update(cx, |c| set(c, hotkey));
+                None
+            }
+            Err(err) => Some(err.to_string().into()),
+        }
+    };
+    let keep_recording = error.is_some();
+    state.update(cx, |recorder, cx| {
+        recorder.error = error;
+        cx.notify();
+    });
+    if !keep_recording {
+        window.blur(cx);
+    }
 }
