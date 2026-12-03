@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 
 use crate::app::{Event, Events};
+use crate::audio;
 use crate::config::{self, Config, HOTKEY_CHOICES};
 use crate::keys::{self, ApiKey};
 
@@ -24,11 +25,23 @@ pub fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
         }),
         ..WindowOptions::default()
     };
-    let (window, _) = gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| SettingsView))?;
+    let mut microphones = vec![(SharedString::default(), "System default".into())];
+    match audio::microphones() {
+        Ok(found) => {
+            microphones.extend(found.into_iter().map(|(id, name)| (id.into(), name.into())));
+        }
+        Err(err) => tracing::warn!("listing microphones failed: {err}"),
+    }
+    let (window, _) = gpui_kit::open_window(options, cx, |_, cx| {
+        cx.new(|_| SettingsView { microphones })
+    })?;
     Ok(window)
 }
 
-struct SettingsView;
+struct SettingsView {
+    /// `(id, name)` pairs, listed once when the window opens.
+    microphones: Vec<(SharedString, SharedString)>,
+}
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -69,6 +82,14 @@ impl Render for SettingsView {
                 )
                 .description("Comma-separated names and terms to recognise."),
             ]),
+            SettingGroup::new().title("Microphone").items([SettingItem::new(
+                "Input device",
+                SettingField::dropdown(
+                    self.microphones.clone(),
+                    |cx| cx.global::<Config>().microphone.clone().into(),
+                    |value, cx| config::update(cx, |c| c.microphone = value.into()),
+                ),
+            )]),
             SettingGroup::new().title("Hotkeys").items([
                 SettingItem::new(
                     "Hold to talk",

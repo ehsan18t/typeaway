@@ -178,7 +178,7 @@ impl Controller {
             return;
         };
         let (chunks, audio) = mpsc::unbounded_channel();
-        match Recorder::start(chunks) {
+        match Recorder::start(&cx.global::<Config>().microphone, chunks) {
             Ok(recorder) => self.recorder = Some(recorder),
             Err(err) => return self.fail(err.to_string(), cx),
         }

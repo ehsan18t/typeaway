@@ -40,6 +40,8 @@ pub struct Config {
     /// Comma-separated terms Gemini should recognise.
     pub vocabulary: String,
     pub free_tier: bool,
+    /// Device id from `audio::microphones`, or empty for the system default.
+    pub microphone: String,
     /// Loaded from the OS keychain, never written to the settings file.
     #[serde(skip)]
     pub key: Option<ApiKey>,
@@ -54,6 +56,7 @@ impl Default for Config {
             language: String::new(),
             vocabulary: String::new(),
             free_tier: true,
+            microphone: String::new(),
             key: None,
         }
     }

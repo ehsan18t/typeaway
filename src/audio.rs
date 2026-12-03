@@ -16,7 +16,7 @@ pub type Chunk = Vec<u8>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("no microphone found")]
+    #[error("microphone not found; pick one in Settings")]
     NoDevice,
     #[error("microphone unavailable: {0}")]
     Device(#[from] cpal::Error),
@@ -26,16 +26,35 @@ pub enum Error {
     Resampler(#[from] rubato::ResamplerConstructionError),
 }
 
-/// Records from the default microphone until dropped. Dropping it closes the chunk channel.
+/// Input devices as `(id, name)` pairs, for the settings picker.
+pub fn microphones() -> Result<Vec<(String, String)>, Error> {
+    Ok(cpal::default_host()
+        .input_devices()?
+        .filter_map(|device| {
+            let id = device.id().ok()?.to_string();
+            Some((id, device.description().ok()?.name().to_owned()))
+        })
+        .collect())
+}
+
+/// Records until dropped. Dropping it closes the chunk channel.
 pub struct Recorder {
     _stream: Stream,
 }
 
 impl Recorder {
-    pub fn start(chunks: UnboundedSender<Chunk>) -> Result<Self, Error> {
-        let device = cpal::default_host()
-            .default_input_device()
-            .ok_or(Error::NoDevice)?;
+    /// `microphone` is an id from [`microphones`], or empty for the system default.
+    pub fn start(microphone: &str, chunks: UnboundedSender<Chunk>) -> Result<Self, Error> {
+        let host = cpal::default_host();
+        let device = if microphone.is_empty() {
+            host.default_input_device()
+        } else {
+            microphone
+                .parse()
+                .ok()
+                .and_then(|id| host.device_by_id(&id))
+        }
+        .ok_or(Error::NoDevice)?;
         let supported = device.default_input_config()?;
         let channels = usize::from(supported.channels());
         let channel_scale = 1.0 / f32::from(supported.channels());
