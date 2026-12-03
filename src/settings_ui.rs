@@ -1,10 +1,13 @@
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::setting::{
     RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
+use gpui_kit::component::v_flex;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, IntoElement, Render, SharedString,
-    Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    px, size,
 };
 
 use crate::app::{Event, Events};
@@ -38,78 +41,101 @@ pub fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     Ok(window)
 }
 
+/// Google's terms (effective 2026-03-23) let it use unpaid-tier content to improve its products.
+const FREE_TIER_NOTICE: &str = "Free tier: Google may use what you dictate to improve its products. \
+     Turn off \"Free tier key\" if billing is enabled on the key's project.";
+
 struct SettingsView {
     /// `(id, name)` pairs, listed once when the window opens.
     microphones: Vec<(SharedString, SharedString)>,
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Settings::new("settings").page(SettingPage::new("General").groups([
-            SettingGroup::new().title("Gemini").items([
-                SettingItem::new("API key", SettingField::render(api_key_input))
-                    .description("Create one at aistudio.google.com. Stored in the system keychain."),
-                SettingItem::new(
-                    "Free tier key",
-                    SettingField::switch(
-                        |cx| cx.global::<Config>().free_tier,
-                        |on, cx| config::update(cx, |c| c.free_tier = on),
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = Settings::new("settings").page(
+            SettingPage::new("General").groups([
+                SettingGroup::new().title("Gemini").items([
+                    SettingItem::new("API key", SettingField::render(api_key_input)).description(
+                        "Create one at aistudio.google.com. Stored in the system keychain.",
                     ),
-                )
-                .description("On Google's free tier, what you send may be used to improve Google's products."),
-                SettingItem::new(
-                    "Smart formatting",
-                    SettingField::switch(
-                        |cx| cx.global::<Config>().smart,
-                        |on, cx| config::update(cx, |c| c.smart = on),
+                    SettingItem::new(
+                        "Free tier key",
+                        SettingField::switch(
+                            |cx| cx.global::<Config>().free_tier,
+                            |on, cx| config::update(cx, |c| c.free_tier = on),
+                        ),
+                    )
+                    .description(
+                        "Turn this off if billing is enabled on the key's Google Cloud project.",
                     ),
-                )
-                .description("Removes filler words, handles self-corrections and formats punctuation."),
-                SettingItem::new(
-                    "Language",
-                    SettingField::input(
-                        |cx| cx.global::<Config>().language.clone().into(),
-                        |value, cx| config::update(cx, |c| c.language = value.trim().into()),
+                    SettingItem::new(
+                        "Smart formatting",
+                        SettingField::switch(
+                            |cx| cx.global::<Config>().smart,
+                            |on, cx| config::update(cx, |c| c.smart = on),
+                        ),
+                    )
+                    .description(
+                        "Removes filler words, handles self-corrections and formats punctuation.",
                     ),
-                )
-                .description("Leave empty to detect automatically, or enter a code like en-US."),
-                SettingItem::new(
-                    "Vocabulary",
-                    SettingField::input(
-                        |cx| cx.global::<Config>().vocabulary.clone().into(),
-                        |value, cx| config::update(cx, |c| c.vocabulary = value.into()),
+                    SettingItem::new(
+                        "Language",
+                        SettingField::input(
+                            |cx| cx.global::<Config>().language.clone().into(),
+                            |value, cx| config::update(cx, |c| c.language = value.trim().into()),
+                        ),
+                    )
+                    .description(
+                        "Leave empty to detect automatically, or enter a code like en-US.",
                     ),
-                )
-                .description("Comma-separated names and terms to recognise."),
+                    SettingItem::new(
+                        "Vocabulary",
+                        SettingField::input(
+                            |cx| cx.global::<Config>().vocabulary.clone().into(),
+                            |value, cx| config::update(cx, |c| c.vocabulary = value.into()),
+                        ),
+                    )
+                    .description("Comma-separated names and terms to recognise."),
+                ]),
+                SettingGroup::new()
+                    .title("Microphone")
+                    .items([SettingItem::new(
+                        "Input device",
+                        SettingField::dropdown(
+                            self.microphones.clone(),
+                            |cx| cx.global::<Config>().microphone.clone().into(),
+                            |value, cx| config::update(cx, |c| c.microphone = value.into()),
+                        ),
+                    )]),
+                SettingGroup::new().title("Hotkeys").items([
+                    SettingItem::new(
+                        "Hold to talk",
+                        SettingField::dropdown(
+                            hotkey_options(),
+                            |cx| cx.global::<Config>().hold_hotkey.clone().into(),
+                            |value, cx| set_hotkey(cx, |c| c.hold_hotkey = value.into()),
+                        ),
+                    ),
+                    SettingItem::new(
+                        "Toggle dictation",
+                        SettingField::dropdown(
+                            hotkey_options(),
+                            |cx| cx.global::<Config>().toggle_hotkey.clone().into(),
+                            |value, cx| set_hotkey(cx, |c| c.toggle_hotkey = value.into()),
+                        ),
+                    )
+                    .description("Press once to start and again to stop. Esc cancels."),
+                ]),
             ]),
-            SettingGroup::new().title("Microphone").items([SettingItem::new(
-                "Input device",
-                SettingField::dropdown(
-                    self.microphones.clone(),
-                    |cx| cx.global::<Config>().microphone.clone().into(),
-                    |value, cx| config::update(cx, |c| c.microphone = value.into()),
-                ),
-            )]),
-            SettingGroup::new().title("Hotkeys").items([
-                SettingItem::new(
-                    "Hold to talk",
-                    SettingField::dropdown(
-                        hotkey_options(),
-                        |cx| cx.global::<Config>().hold_hotkey.clone().into(),
-                        |value, cx| set_hotkey(cx, |c| c.hold_hotkey = value.into()),
-                    ),
-                ),
-                SettingItem::new(
-                    "Toggle dictation",
-                    SettingField::dropdown(
-                        hotkey_options(),
-                        |cx| cx.global::<Config>().toggle_hotkey.clone().into(),
-                        |value, cx| set_hotkey(cx, |c| c.toggle_hotkey = value.into()),
-                    ),
-                )
-                .description("Press once to start and again to stop. Esc cancels."),
-            ]),
-        ]))
+        );
+        v_flex()
+            .size_full()
+            .child(
+                Alert::warning("free-tier", FREE_TIER_NOTICE)
+                    .banner()
+                    .visible(cx.global::<Config>().free_tier),
+            )
+            .child(div().flex_1().min_h_0().child(settings))
     }
 }
 

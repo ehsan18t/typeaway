@@ -22,8 +22,9 @@
    telemetry. Logs never contain keys, audio or transcripts.
 5. **Free-tier honesty.** Under Google's current terms (effective 2026-03-23), content sent on the
    unpaid tier is used by Google to improve its products. Paid use (a project with active
-   billing) is not. The user marks each key as free or paid when adding it. Free keys show a
-   one-time notice and a permanent "Free tier" badge.
+   billing) is not. The user marks each key as free or paid when adding it. While a key is marked
+   free, Settings shows a warning banner saying so. First run opens Settings, so it is seen before
+   anything is sent.
 6. **Connected only while talking.** The WebSocket opens when a session starts and closes when it
    ends. Sessions are capped at 10 minutes, which is also the API's limit.
 7. **Native UI only.** No WebView. The UI is drawn natively in Rust.
@@ -308,8 +309,8 @@ Found while getting there:
 - GPUI logs "RefCell already borrowed" and "Invalid window handle" around opening and closing the
   pill. Harmless so far.
 
-Left out of M1 on purpose: focus-change check before paste, masked key field, microphone picker,
-one-time free-tier notice.
+Added after the first working build: masked key field, microphone picker, focus check before
+paste, free-tier banner in Settings.
 
 ### Still to run
 Linux X11.
