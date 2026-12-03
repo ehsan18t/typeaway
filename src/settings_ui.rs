@@ -1,9 +1,10 @@
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::setting::{
-    SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+    RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, IntoElement, Render, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
+    Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
 };
 
 use crate::app::{Event, Events};
@@ -33,7 +34,7 @@ impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         Settings::new("settings").page(SettingPage::new("General").groups([
             SettingGroup::new().title("Gemini").items([
-                SettingItem::new("API key", SettingField::input(api_key, |value, cx| set_api_key(&value, cx)))
+                SettingItem::new("API key", SettingField::render(api_key_input))
                     .description("Create one at aistudio.google.com. Stored in the system keychain."),
                 SettingItem::new(
                     "Free tier key",
@@ -91,12 +92,29 @@ impl Render for SettingsView {
     }
 }
 
-fn api_key(cx: &App) -> SharedString {
-    cx.global::<Config>()
-        .key
-        .as_ref()
-        .map(|key| key.expose().to_owned().into())
-        .unwrap_or_default()
+/// The stock input field can't mask its text, so the key gets its own masked input.
+fn api_key_input(_: &RenderOptions, window: &mut Window, cx: &mut App) -> Input {
+    let input = window.use_keyed_state("api-key", cx, |window, cx| {
+        let key = cx
+            .global::<Config>()
+            .key
+            .as_ref()
+            .map(|key| key.expose().to_owned());
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .default_value(key.unwrap_or_default())
+        });
+        cx.subscribe(&input, |_, input, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                let value = input.read(cx).value();
+                set_api_key(&value, cx);
+            }
+        })
+        .detach();
+        input
+    });
+    Input::new(input.read(cx)).mask_toggle().w_64()
 }
 
 fn set_api_key(value: &str, cx: &mut App) {
