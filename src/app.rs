@@ -79,6 +79,7 @@ pub fn start(cx: &mut App) -> anyhow::Result<()> {
         pill: None,
         message_id: 0,
         settings: None,
+        target: None,
         last_audio: Vec::new(),
         last_text: None,
     };
@@ -108,6 +109,8 @@ struct Controller {
     /// Bumped on every pill change, so a stale timer doesn't hide a newer state.
     message_id: u64,
     settings: Option<AnyWindowHandle>,
+    /// Where the current dictation should be pasted; `None` when it wasn't started by a hotkey.
+    target: Option<paste::Target>,
     last_audio: Vec<u8>,
     last_text: Option<String>,
 }
@@ -123,7 +126,7 @@ impl Controller {
             Event::Menu(id) => match self.tray.action(&id) {
                 Some(Action::PasteLast) => {
                     if let Some(text) = self.last_text.clone() {
-                        self.paste(text);
+                        self.paste(text, None);
                     }
                 }
                 Some(Action::Retry) => self.input(Input::Retry, cx),
@@ -182,6 +185,7 @@ impl Controller {
             Ok(recorder) => self.recorder = Some(recorder),
             Err(err) => return self.fail(err.to_string(), cx),
         }
+        self.target = paste::Target::focused();
         self.transcribe(request, audio);
         self.show(State::Listening(SharedString::default()), cx);
     }
@@ -198,6 +202,7 @@ impl Controller {
             chunks.send(chunk.to_vec()).ok();
         }
         drop(chunks);
+        self.target = None;
         self.transcribe(request, audio);
         self.show(State::Transcribing, cx);
     }
@@ -244,7 +249,7 @@ impl Controller {
             Ok(text) if text.trim().is_empty() => self.message("Didn't catch anything".into(), cx),
             Ok(text) => {
                 self.last_text = Some(text.clone());
-                self.paste(text);
+                self.paste(text, self.target);
             }
             Err(err) => {
                 tracing::warn!("transcription failed: {err}");
@@ -258,9 +263,9 @@ impl Controller {
         self.message(message, cx);
     }
 
-    fn paste(&self, text: String) {
+    fn paste(&self, text: String, target: Option<paste::Target>) {
         let events = self.events.clone();
-        thread::spawn(move || events.send(Event::Pasted(paste::paste(&text))));
+        thread::spawn(move || events.send(Event::Pasted(paste::paste(&text, target))));
     }
 
     fn show(&mut self, state: State, cx: &mut App) {

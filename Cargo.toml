@@ -33,8 +33,10 @@ tray-icon = { version = "0.28", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus-secret-service-keyring-store = "1"
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+x11rb = "0.13"
 
 [target."cfg(windows)".dependencies]
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
 windows-native-keyring-store = "1"
 
 [lints.rust]

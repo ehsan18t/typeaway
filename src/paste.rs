@@ -5,6 +5,10 @@ use arboard::Clipboard;
 use device_query::{DeviceQuery, DeviceState, Keycode};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
+#[cfg_attr(windows, path = "paste/windows.rs")]
+#[cfg_attr(target_os = "linux", path = "paste/linux.rs")]
+mod platform;
+
 const MODIFIERS: [Keycode; 8] = [
     Keycode::LControl,
     Keycode::RControl,
@@ -27,11 +31,24 @@ pub enum Error {
     Connect(#[from] enigo::NewConError),
     #[error("can't send keystrokes: {0}")]
     Input(#[from] enigo::InputError),
+    #[error("the window changed, so the text was copied instead")]
+    WindowChanged,
 }
 
-/// Pastes `text` into the focused window, then restores the previous clipboard text.
+/// The window that had focus when dictation started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target(usize);
+
+impl Target {
+    pub fn focused() -> Option<Self> {
+        platform::focused_window().map(Self)
+    }
+}
+
+/// Pastes `text` into the focused window, then restores the previous clipboard text. If focus
+/// moved away from `target`, the text is only copied, so it never lands in the wrong window.
 /// Blocks for a few hundred milliseconds, so call it off the UI thread.
-pub fn paste(text: &str) -> Result<(), Error> {
+pub fn paste(text: &str, target: Option<Target>) -> Result<(), Error> {
     // A modifier still held from the hotkey would turn Ctrl+V into another shortcut.
     let keyboard = DeviceState::new();
     while keyboard
@@ -43,6 +60,12 @@ pub fn paste(text: &str) -> Result<(), Error> {
     }
 
     let mut clipboard = Clipboard::new()?;
+    if let Some(target) = target
+        && Target::focused() != Some(target)
+    {
+        clipboard.set_text(text)?;
+        return Err(Error::WindowChanged);
+    }
     let previous = clipboard.get_text().ok();
     clipboard.set_text(text)?;
 
