@@ -1,0 +1,350 @@
+# STT Typer — Spec
+
+> Draft v4 · 2026-12-04 · Facts, model IDs and versions were checked against official docs on this
+> date (sources at the end).
+>
+> A small tray app for Windows and Linux. Hold a key and speak. A remote speech API turns it into
+> text, and the text is pasted where your cursor is.
+
+---
+
+## 1. Rules
+
+1. **No local models.** All speech recognition and translation happen through remote APIs. Nothing
+   ships or runs model weights.
+2. **Bring your own key.** Users add their own API keys and pick the provider and model. Gemini
+   (Google AI Studio) is the first and default provider. Others can be added later without
+   touching the rest of the app.
+3. **No silent failures.** Every failure (no key, bad key, rate limit, network, microphone, paste)
+   shows a clear message. A failed dictation is never lost: the last recording and last text stay
+   in memory so the user can retry or paste again.
+4. **Privacy.** Keys live only in the OS credential store. No audio or text is written to disk. No
+   telemetry. Logs never contain keys, audio or transcripts.
+5. **Free-tier honesty.** Under Google's current terms (effective 2026-03-23), content sent on the
+   unpaid tier is used by Google to improve its products. Paid use (a project with active
+   billing) is not. The user marks each key as free or paid when adding it. Free keys show a
+   one-time notice and a permanent "Free tier" badge.
+6. **Connected only while talking.** The WebSocket opens when a session starts and closes when it
+   ends. Sessions are capped at 10 minutes, which is also the API's limit.
+7. **Native UI only.** No WebView. The UI is drawn natively in Rust.
+
+---
+
+## 2. Scope
+
+### Milestones
+| # | What | Done when |
+|---|------|-----------|
+| M0 | **Spike** (1 week): GPUI tray app with overlay pill + global hotkey + paste on Windows, X11, GNOME Wayland, KDE Wayland | Each platform's hotkey, paste and overlay approach is confirmed or replaced |
+| M1 | **MVP on Windows + Linux X11**: push-to-talk and toggle, Gemini live transcription, key storage, tray, overlay, errors, retry / paste-last | Usable every day on Windows and X11 |
+| M2 | **Wayland**: CLI trigger first, then the GlobalShortcuts portal, plus Wayland paste tools | Works on current GNOME and KDE, with limits documented |
+| M3 | **Translate-to-type + second provider** (OpenAI-compatible batch endpoint) | Both work end to end |
+| M4 | **Ship**: installers, code signing, autostart, first-run setup | Installable release |
+
+### Not doing
+Local recognition, macOS (for now), mobile, file or meeting transcription, voice commands that
+control the OS, playing translated audio, cloud sync, telemetry.
+
+---
+
+## 3. Framework Decision: GPUI + gpui-kit
+
+**Choice: `gpui-kit` 0.12.0** (Apache-2.0, released 2026-11-30, about one release a week). It
+brings in GPUI (Zed's GPU-rendered UI framework) and a full set of ready-made components. It's
+used in production by Longbridge Pro.
+
+Why it fits:
+- **Native, GPU-drawn UI.** Direct3D 11 on Windows, Vulkan on Linux. Supports both X11 and
+  Wayland, both on by default.
+- **Settings screen comes mostly ready-made.** Input, Select/Combobox, Switch, Checkbox,
+  RadioGroup, Slider, Tabs, Form/Field, Notification, plus `SettingSection` / `SettingsState`
+  (added in 0.12). Includes light and dark themes and Lucide icons.
+- **The overlay pill is covered by GPUI's own window kinds**, with no extra crates:
+  - Windows: `WindowKind::PopUp` creates a topmost, frameless tool window (`WS_EX_TOPMOST |
+    WS_EX_TOOLWINDOW`). With `focus: false` it is shown without activating.
+  - X11: `PopUp` is an override-redirect notification window, so the window manager doesn't
+    focus it.
+  - Wayland: `WindowKind::LayerShell` with `Layer::Overlay` and
+    `KeyboardInteractivity::None`. Built in, so no `gtk-layer-shell` needed. Works on compositors
+    with layer-shell (KDE, Hyprland, Sway, niri). **GNOME has no layer-shell.**
+  - `window_background: Transparent` for the rounded pill look.
+- **Tray apps are supported:** `App::set_quit_mode(QuitMode::Explicit)` keeps the app running with
+  no windows open.
+
+What GPUI does *not* include, so we add small crates (§9): tray icon, global hotkeys, clipboard,
+paste/keystrokes, autostart, single instance, notifications, key storage.
+
+Things to know:
+- **Pin the version.** `gpui-kit` pins an exact GPUI snapshot (`gpui-pre =0.3.15`). Don't add the
+  crates.io `gpui` 0.2.2 crate; it's a different, older line. Add only `gpui-kit = "=0.12.0"` and
+  upgrade on purpose.
+- **Build requirements:** Rust 1.92+.
+  - Windows: Visual Studio 2022 Build Tools (C++), the MSVC toolchain and CMake.
+  - Linux: dev packages for fontconfig, wayland, xkbcommon-x11, x11-xcb, vulkan.
+- **GPU requirement:**
+  - Windows needs a Direct3D 11 GPU with compute-shader support.
+  - Linux needs a working Vulkan driver.
+  - No software-rendering fallback was found, so some VMs and very old machines won't run it.
+
+Rejected: **Tauri** (WebView-based), **egui** (no plumbing, and its "don't take focus" option
+doesn't work on Linux), **Slint / iced** (no advantage here over gpui-kit's components).
+
+---
+
+## 4. Gemini Models (verified)
+
+| Use | Model ID | API | Notes |
+|---|---|---|---|
+| Dictation (default) | `gemini-3.5-transcribe-live` | Live API, WebSocket (`BidiGenerateContent`, `v1beta`) | GA. Input: raw 16-bit PCM, 16 kHz, mono, little-endian (`audio/pcm;rate=16000`), sent in ~100 ms chunks. Interim text arrives in `interimInputTranscription`, final text in `inputTranscription`. Up to 10 minutes of streaming per session. |
+| Retry / later batch | `gemini-3.5-transcribe` | Interactions API (`POST /v1beta/interactions`) | GA. Up to 1 hour of audio. Not needed for the MVP. |
+| Translate-to-type | `gemini-4-live-translate` | Live API, WebSocket | Stable, released 2026-12-02. Speech-to-speech: it always produces translated audio. We turn on `outputAudioTranscription` and use only the text. Target language: `translationConfig.targetLanguageCode`. Source language is detected automatically. |
+
+Features we get from the API instead of building them:
+- **Cleanup:** `inputAudioTranscription.mode = "SMART"` removes filler words and false starts,
+  handles self-corrections, and formats punctuation, numbers, dates and lists. The default is
+  `VERBATIM`.
+- **Custom vocabulary:** `customVocabulary`, up to 1,000 terms (best around 100).
+- **Language:** `languageCodes` hint, or leave empty for auto-detect.
+- **Push-to-talk:** turn off automatic voice detection and send `activityStart` / `activityEnd`
+  on key down / key up.
+
+Two details that shape the design:
+- In SMART mode, each `inputTranscription` message is the **whole session's text so far**, which
+  can change as the model handles corrections. So we **show live text in the overlay and paste
+  only once, when the session ends.**
+- **End of turn (observed on Windows, M1):** `gemini-3.5-transcribe-live` never sends
+  `turnComplete`. After `activityEnd` it sends the final `inputTranscription`, then
+  `generationComplete` (not in VERBATIM mode on silence), then `voiceActivity: ACTIVITY_END`, which
+  always came last. We finish on `ACTIVITY_END`. Waiting for `turnComplete` hangs until the server
+  closes the session about 60 s later with "The operation was aborted."
+- **SMART mode on silence** returns a chatbot-style reply ("I'm ready to help! …") as the final
+  transcript, with no interim transcript before it. Real speech always produced interim text
+  first, in both modes, so a final transcript only counts once interim text was heard.
+- Translate output includes audio we throw away but still pay for on the paid tier. Paid prices
+  listed per minute: translate about $0.037, transcribe-live about $0.009. All three models are
+  listed as free of charge on the free tier.
+
+Desktop apps with the user's own key connect directly using that key. Ephemeral tokens are meant
+for apps that hand a developer's key to clients, so we don't need them.
+
+---
+
+## 5. How It Works
+
+### Modes
+- **Hold to talk:** hold the hotkey, speak, release. Text is pasted.
+- **Toggle:** press once to start, press again to stop.
+- **Translate:** either of the above, using the translate model and target language.
+- **Cancel:** `Esc` during a session discards it.
+
+### Session flow
+`Idle → Recording (mic open, streaming) → Finishing (wait for final text) → Pasting → Idle`.
+Any failure goes to `Error`. The overlay shows the message, and the audio and any text are kept
+for **Retry** / **Paste last**.
+
+### Overlay, sounds, tray
+- **Overlay:** a small pill at the bottom of the screen showing listening / processing / error and
+  the live text. It must never take focus, or the paste lands in the wrong place.
+- **Sounds:** short start, stop and error sounds, on by default.
+- **Tray:** icon shows state. Menu: mode, Paste last, Retry, Settings, Quit.
+
+### Settings window
+Keys (add, test, mark free or paid), model per mode, language, SMART on or off, vocabulary list,
+microphone with a level meter, hotkeys, paste method, autostart, and a usage counter showing
+minutes sent per key. The window is created when opened and closed fully when dismissed.
+
+---
+
+## 6. Platform Notes
+
+| | Windows | Linux X11 | Linux Wayland |
+|---|---|---|---|
+| Global hotkey (press + release) | `global-hotkey`, created on GPUI's main thread (it needs that thread's Win32 message loop). Release is detected by polling every 10 ms. | `global-hotkey` (runs its own X11 thread) | `global-hotkey` doesn't support Wayland. **M2 step 1:** CLI trigger (`stt-typer --toggle`, `--cancel`) bound in the desktop's own shortcut settings and sent to the running app over a local socket. **Step 2:** GlobalShortcuts portal via `ashpd`. GNOME 48+ supports it and reports press and release, but has known re-prompt quirks. KDE and Hyprland also support it. |
+| Paste | Clipboard (`arboard`) + `Ctrl+V` via `enigo` | Same, with a `Shift+Insert` option for terminals | Clipboard + paste key via the first tool that works: `wtype` → `dotool` → `ydotool`; then `enigo`'s experimental libei backend; else leave the text on the clipboard and notify. |
+| Clipboard | `arboard` | `arboard` | `arboard` with `wayland-data-control`. It needs the compositor's data-control protocol, which **GNOME/Mutter doesn't provide** as far as we could find. Check in M0. |
+| Overlay | `WindowKind::PopUp`, `focus: false`, transparent | `WindowKind::PopUp` (override-redirect) | `WindowKind::LayerShell` (Overlay layer, no keyboard) on KDE/wlroots. **GNOME: overlay off**; tray icon and sounds still show state. |
+| Tray | `tray-icon`, created on GPUI's main thread | `tray-icon` with `ksni` feature (D-Bus on its own thread; no GTK needed) | same as X11 (GNOME needs the AppIndicator extension to show tray icons) |
+| Known limits | Can't paste into apps running as administrator, and hotkeys don't fire while one is focused. Detect this and say so. | — | Paste tools may need installing and setup (e.g. the `ydotool` service). Document per desktop. |
+
+---
+
+## 7. Paste Rules
+
+1. **Paste, don't type,** by default. It's fast and doesn't depend on the keyboard layout. "Type
+   it out" via `enigo` is an option for apps that block paste.
+2. **Wait for keys to be released** before sending the paste key. Otherwise a held Ctrl or Alt
+   turns it into a different shortcut.
+3. **Check focus.** If the active window changed since the session started, don't paste. Leave
+   the text on the clipboard and say "Window changed — text copied".
+4. **Restore the clipboard** after a short, configurable delay. Restoring too early makes some
+   apps paste the old content.
+
+---
+
+## 8. Errors
+
+| Error | User sees | What they can do |
+|---|---|---|
+| Hotkey already in use | "Ctrl+Alt+… is used by another app" | Pick another hotkey |
+| No key | "Add an API key" | Open settings |
+| Key rejected (401/403) | "Key rejected by Gemini" | Test / replace key |
+| Rate limited / quota (429) | "Rate limited — try again in N s" or "Quota used up" | Retry later, or switch key |
+| Network | "Can't reach Gemini" | Retry |
+| Session hit 10 min | "Session limit reached" | Text so far is pasted |
+| Microphone | "Microphone unavailable: reason" | Pick another device |
+| Nothing heard | "Didn't catch anything" | — |
+| Can't paste (admin window, no tool) | "Couldn't paste here — text copied" | Paste manually |
+| Window changed | "Window changed — text copied" | Paste manually |
+
+The recording and text are kept for Retry / Paste last in every case. Both are held in memory only
+and cleared on quit.
+
+---
+
+## 9. Stack (latest stable as of 2026-12-04)
+
+| Area | Crate | Version |
+|---|---|---|
+| UI + components | `gpui-kit` (brings GPUI `gpui-pre =0.3.15`) | 0.12.0 (pin exactly) |
+| Tray | `tray-icon` (`ksni` feature on Linux, `default-features = false`) | 0.28.0 |
+| Global hotkeys (Windows, X11) | `global-hotkey` | 0.11.0 |
+| Global hotkeys (Wayland, M2) | `ashpd` (GlobalShortcuts portal) | 0.14.3 |
+| Single instance + CLI trigger | `interprocess` (named pipe / Unix socket) | 2.4.11 |
+| Clipboard | `arboard` (`wayland-data-control` feature) | 3.7.0 |
+| Paste / typing | `enigo` | 0.6.1 |
+| Autostart | `auto-launch` | 0.6.0 |
+| Notifications | `notify-rust` | 4.19.0 |
+| Keys | `keyring-core` + `windows-native-keyring-store` / `dbus-secret-service-keyring-store` | 1.1.0 / 1.1.0 / 1.1.0 |
+| Async runtime (network) | `tokio` | 1.54.1 |
+| WebSocket | `tokio-tungstenite` with rustls | 0.30.0 |
+| HTTP (key test, batch later) | `reqwest` with rustls | 0.13.5 |
+| Channels between threads | `tokio::sync::mpsc` (works from any thread, awaited by GPUI) | — |
+| Microphone | `cpal` | 0.18.2 |
+| Resample to 16 kHz | `rubato` | 5.1.0 |
+| Sounds | `rodio` | 0.23.0 |
+| Settings file | `serde` + `toml` + `directories` | 1.0.229 / 1.2.3 / 6.0.0 |
+| Logging | `tracing` | 0.1.44 |
+
+Notes:
+- `keyring` 4.x now tells apps to use `keyring-core` plus a store crate per platform. If no Secret
+  Service is running on Linux, show setup instructions. Never fall back to storing keys in
+  plain text.
+- `tray-icon` defaults to the GTK/AppIndicator backend on Linux. Turn that off and use `ksni` so we
+  don't need a GTK event loop next to GPUI.
+- If you already have a tray crate you like from your other apps, it can replace `tray-icon`.
+  The only requirement is that it doesn't need its own GTK loop on Linux.
+
+### Threads
+```
+main thread    GPUI (settings window, pill) + tray-icon + global-hotkey manager + session controller
+tokio thread   Gemini WebSocket, HTTP (one worker)
+cpal thread    mic callback → downmix → rubato → 100 ms PCM chunks over an unbounded mpsc channel
+short threads  paste (waits for modifier release, then restores the clipboard)
+```
+The session controller owns all state and lives on the GPUI thread; hotkey, tray and network events
+reach it over one mpsc channel. The UI only renders state and sends events back. So hotkeys and pasting keep working when no window is open.
+
+### Rough layout
+```
+src/
+  main.rs        startup
+  app.rs         session controller: hotkey, tray and network events → actions
+  session.rs     state machine (pure, unit-tested)
+  audio.rs       cpal → rubato → 16 kHz PCM
+  gemini.rs      Live API client
+  hotkeys.rs     global-hotkey registration
+  tray.rs        tray menu
+  paste.rs       clipboard + paste
+  keys.rs        keyring-core store and ApiKey
+  config.rs      serde + toml settings file
+  pill.rs        overlay window
+  settings_ui.rs settings window (gpui-kit settings components)
+```
+Provider code sits behind one small trait (`start_session`, `send_audio`, `finish`, events out), so
+an OpenAI-compatible batch provider can be added in M3 without changing the rest.
+
+---
+
+## 10. Testing
+
+- **Unit:** session state machine, audio conversion, error mapping.
+- **Gemini client:** a local fake WebSocket server replaying recorded messages, including errors and
+  the 10-minute cutoff. Real-key tests run only on demand.
+- **Paste:** a tiny test app that records what it receives, used on Windows and X11. A manual
+  checklist for GNOME, KDE and Hyprland.
+- **Measure in M0:** hotkey-release-to-paste time, idle RAM, binary size. Set budgets from the
+  numbers.
+
+---
+
+## 11. M0 Results
+
+### Windows 11 (2026-12-04) — passed
+- `global-hotkey` and `tray-icon` created on GPUI's main thread both work. GPUI's message loop
+  delivers their events, so no extra thread is needed.
+- Pill (`WindowKind::PopUp`, `focus: false`, transparent) appears on top without taking focus. The
+  paste landed in Notepad while the pill was still on screen.
+- Paste flow (wait for modifiers → clipboard → `Ctrl+V` → restore) works. Release to done: 325 ms,
+  of which 300 ms is the restore delay; the text appears almost immediately.
+- `QuitMode::Explicit` keeps the app alive with no windows; a startup failure quits cleanly.
+- **Hotkey conflicts are real:** `Ctrl+Alt+Space` was already registered by another app on the test
+  machine. Registration failure must be shown to the user with a way to pick another hotkey.
+- Idle memory (debug build): ~53 MB with no windows; ~73 MB after the pill has been shown once.
+- Debug builds log `0x887A002D` (DirectX debug layer not installed). Harmless.
+
+### Still to run
+Linux X11, KDE Wayland, GNOME Wayland.
+
+## 11a. M1 Status
+
+### Windows 11 (2026-12-04) — dictation works end to end
+Hold-to-talk and toggle stream live text into the pill and paste the final text into Notepad.
+Found while getting there:
+- `tokio-tungstenite` 0.30 enables rustls without a crypto backend, and rustls panics on first
+  connect. Fixed by depending on `rustls` with only the `ring` feature.
+- The transcribe model never sends `turnComplete`, and SMART mode answers silence with chatbot
+  text. See §4 for how each is handled.
+- gpui-kit icons render blank unless the app registers `gpui_kit::assets::Assets`.
+- GPUI logs "RefCell already borrowed" and "Invalid window handle" around opening and closing the
+  pill. Harmless so far.
+
+Left out of M1 on purpose: focus-change check before paste, masked key field, microphone picker,
+one-time free-tier notice.
+
+### Still to run
+Linux X11.
+
+## 12. Open Risks
+
+| Risk | Plan |
+|---|---|
+| Clicking the pill on Windows might activate it (we found `SW_SHOWNOACTIVATE`, not `WS_EX_NOACTIVATE`) | Make the pill click-free (no buttons); errors go to tray + notification |
+| GNOME Wayland: no layer-shell, no data-control clipboard | Overlay off; check clipboard; XWayland fallback |
+| GPU requirement (D3D11 / Vulkan, no software fallback) | Document; check on a VM |
+| gpui-kit releases weekly and GPUI's API is still changing | Pin exact version; upgrade on purpose |
+| Unsigned Windows builds that register hotkeys and send keystrokes get flagged by antivirus | Code signing in M4 |
+| Free-tier rate limits for the Live models aren't published per model | Handle 429 cleanly; show the message |
+
+---
+
+## Sources
+
+- Gemini 3.5 Transcribe model page: https://ai.google.dev/gemini-api/docs/models/gemini-3.5-transcribe
+- Live transcription guide: https://ai.google.dev/gemini-api/docs/live-api/live-transcribe
+- Transcribe guide: https://aistudio.google.com/docs/transcribe
+- Gemini 4 Live Translate: https://aistudio.google.com/docs/models/gemini-4-live-translate
+- Live translate guide: https://aistudio.google.com/docs/live-api/live-translate
+- Live API session management: https://ai.google.dev/gemini-api/docs/live-api/session-management
+- Ephemeral tokens: https://aistudio.google.com/docs/live-api/ephemeral-tokens
+- Gemini API changelog: https://ai.google.dev/gemini-api/docs/changelog
+- Gemini API terms (effective 2026-03-23): https://ai.google.dev/gemini-api/terms
+- gpui-kit: https://github.com/longbridge/gpui-kit · https://docs.rs/crate/gpui-kit/latest
+- GPUI snapshot used by gpui-kit (WindowKind, layer_shell, QuitMode): https://docs.rs/gpui-pre/0.3.15/gpui/
+- global-hotkey (Linux X11 only; threading rules): https://docs.rs/global-hotkey/latest/global_hotkey/
+- tray-icon (ksni backend): https://docs.rs/tray-icon/latest/tray_icon/
+- arboard features: https://docs.rs/crate/arboard/latest/features
+- enigo (libei / Wayland experimental): https://docs.rs/crate/enigo/latest
+- keyring-core: https://docs.rs/crate/keyring-core/latest
+- Handy (reference app, paste and Wayland lessons): https://github.com/cjpais/Handy
+- GNOME 48 developer notes (global shortcuts): https://release.gnome.org/48/developers/index.html
+- Mutter data-control issue: https://gitlab.gnome.org/GNOME/mutter/-/issues/524

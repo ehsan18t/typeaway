@@ -1,0 +1,58 @@
+use std::fmt;
+
+use keyring_core::{Entry, Error};
+
+const SERVICE: &str = "stt-typer";
+const ACCOUNT: &str = "gemini";
+
+/// An API key that never shows up in logs or debug output.
+#[derive(Clone, PartialEq)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    pub fn new(key: String) -> Self {
+        Self(key)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApiKey(***)")
+    }
+}
+
+/// Selects the OS credential store. Call once at startup.
+pub fn init() -> keyring_core::Result<()> {
+    #[cfg(windows)]
+    keyring_core::set_default_store(windows_native_keyring_store::Store::new()?);
+    #[cfg(target_os = "linux")]
+    keyring_core::set_default_store(dbus_secret_service_keyring_store::Store::new()?);
+    Ok(())
+}
+
+pub fn load() -> keyring_core::Result<Option<ApiKey>> {
+    match entry()?.get_password() {
+        Ok(key) => Ok(Some(ApiKey(key))),
+        Err(Error::NoEntry) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Stores the key, or removes it when `key` is empty.
+pub fn save(key: &str) -> keyring_core::Result<()> {
+    if !key.is_empty() {
+        return entry()?.set_password(key);
+    }
+    match entry()?.delete_credential() {
+        Ok(()) | Err(Error::NoEntry) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn entry() -> keyring_core::Result<Entry> {
+    Entry::new(SERVICE, ACCOUNT)
+}
