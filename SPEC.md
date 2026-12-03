@@ -160,7 +160,7 @@ minutes sent per key. The window is created when opened and closed fully when di
 
 | | Windows | Linux X11 | Linux Wayland |
 |---|---|---|---|
-| Global hotkey (press + release) | `global-hotkey`, created on GPUI's main thread (it needs that thread's Win32 message loop). Release is detected by polling every 10 ms. | `global-hotkey` (runs its own X11 thread) | `global-hotkey` doesn't support Wayland. **M2 step 1:** CLI trigger (`stt-typer --toggle`, `--cancel`) bound in the desktop's own shortcut settings and sent to the running app over a local socket. **Step 2:** GlobalShortcuts portal via `ashpd`. GNOME 48+ supports it and reports press and release, but has known re-prompt quirks. KDE and Hyprland also support it. |
+| Global hotkey (press + release) | `keytap`: an observe-only `WH_KEYBOARD_LL` hook on its own thread. Keys are never blocked, so none can get stuck, and modifier-only shortcuts like Ctrl+Win work. While a shortcut with Win fires, an unassigned key (0xE8, AutoHotkey's menu mask) is sent so releasing Win doesn't open the Start menu. The shortcut also reaches the focused app. | `keytap` reads `/dev/input` (evdev), so X11 and Wayland behave the same. Needs read access to keyboard devices: a udev `uaccess` rule in the package (M4), or the `input` group. Without it Settings shows keytap's error. Flatpak can't see `/dev/input`; it would need the GlobalShortcuts portal. Whether GNOME/KDE open their overview on Super release is still to check. | same as X11 |
 | Paste | Clipboard (`arboard`) + `Ctrl+V` via `enigo` | Same, with a `Shift+Insert` option for terminals | Clipboard + paste key via the first tool that works: `wtype` → `dotool` → `ydotool`; then `enigo`'s experimental libei backend; else leave the text on the clipboard and notify. |
 | Clipboard | `arboard` | `arboard` | `arboard` with `wayland-data-control`. It needs the compositor's data-control protocol, which **GNOME/Mutter doesn't provide** as far as we could find. Check in M0. |
 | Overlay | `WindowKind::PopUp`, `focus: false`, transparent | `WindowKind::PopUp` (override-redirect) | `WindowKind::LayerShell` (Overlay layer, no keyboard) on KDE/wlroots. **GNOME: overlay off**; tray icon and sounds still show state. |
@@ -186,7 +186,7 @@ minutes sent per key. The window is created when opened and closed fully when di
 
 | Error | User sees | What they can do |
 |---|---|---|
-| Hotkey already in use | "Ctrl+Alt+… is used by another app" | Pick another hotkey |
+| Can't watch the keyboard (Linux without input access) | "Can't watch the keyboard: …" | Add the udev rule or join the `input` group |
 | No key | "Add an API key" | Open settings |
 | Key rejected (401/403) | "Key rejected by Gemini" | Test / replace key |
 | Rate limited / quota (429) | "Rate limited — try again in N s" or "Quota used up" | Retry later, or switch key |
@@ -208,7 +208,7 @@ and cleared on quit.
 |---|---|---|
 | UI + components | `gpui-kit` (brings GPUI `gpui-pre =0.3.15`) | 0.12.0 (pin exactly) |
 | Tray | `tray-icon` (`ksni` feature on Linux, `default-features = false`) | 0.28.0 |
-| Global hotkeys (Windows, X11) | `global-hotkey` | 0.11.0 |
+| Global hotkeys | `keytap` (observe-only; `serde` feature) | 0.4.0 |
 | Global hotkeys (Wayland, M2) | `ashpd` (GlobalShortcuts portal) | 0.14.3 |
 | Single instance + CLI trigger | `interprocess` (named pipe / Unix socket) | 2.4.11 |
 | Clipboard | `arboard` (`wayland-data-control` feature) | 3.7.0 |
@@ -237,8 +237,9 @@ Notes:
 
 ### Threads
 ```
-main thread    GPUI (settings window, pill) + tray-icon + global-hotkey manager + session controller
+main thread    GPUI (settings window, pill) + tray-icon + session controller
 tokio thread   Gemini WebSocket, HTTP (one worker)
+keytap thread  keyboard hook; a small thread turns its events into hold/toggle/cancel inputs
 cpal thread    mic callback → downmix → rubato → 100 ms PCM chunks over an unbounded mpsc channel
 short threads  paste (waits for modifier release, then restores the clipboard)
 ```
@@ -255,7 +256,7 @@ src/
   provider.rs    Provider trait, the list of providers, audio kept for Retry
   provider/
     gemini.rs    Gemini Live API client
-  hotkeys.rs     global-hotkey registration
+  hotkeys.rs     shortcuts, matching and recording over a keytap keyboard tap
   tray.rs        tray menu
   paste.rs       clipboard + paste
   keys.rs        keyring-core store and ApiKey

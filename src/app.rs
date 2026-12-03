@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use global_hotkey::GlobalHotKeyEvent;
 use gpui_kit::{AnyWindowHandle, App, Global, SharedString, WindowHandle};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -24,7 +23,7 @@ use crate::{keys, paste, settings_ui};
 const MESSAGE_DURATION: Duration = Duration::from_secs(4);
 
 pub enum Event {
-    Hotkey(GlobalHotKeyEvent),
+    Hotkey(Input),
     Menu(MenuId),
     /// Settings gained (true) or lost focus. Its shortcut fields need the hotkeys' keys.
     SettingsActive(bool),
@@ -57,10 +56,6 @@ pub fn start(cx: &mut App) -> anyhow::Result<()> {
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let events = Events(sender);
     cx.set_global(events.clone());
-    let hotkey_events = events.clone();
-    GlobalHotKeyEvent::set_event_handler(Some(move |event| {
-        hotkey_events.send(Event::Hotkey(event));
-    }));
     let menu_events = events.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         menu_events.send(Event::Menu(event.id));
@@ -73,7 +68,7 @@ pub fn start(cx: &mut App) -> anyhow::Result<()> {
             .build()?,
         events,
         tray: Tray::new()?,
-        hotkeys: Hotkeys::new()?,
+        hotkeys: None,
         session: Session::default(),
         recorder: None,
         task: None,
@@ -102,7 +97,8 @@ struct Controller {
     runtime: Runtime,
     events: Events,
     tray: Tray,
-    hotkeys: Hotkeys,
+    /// `None` while paused for Settings, or when the keyboard can't be watched.
+    hotkeys: Option<Hotkeys>,
     session: Session,
     recorder: Option<Recorder>,
     task: Option<JoinHandle<()>>,
@@ -119,11 +115,7 @@ struct Controller {
 impl Controller {
     fn handle(&mut self, event: Event, cx: &mut App) {
         match event {
-            Event::Hotkey(event) => {
-                if let Some(input) = self.hotkeys.input(event) {
-                    self.input(input, cx);
-                }
-            }
+            Event::Hotkey(input) => self.input(input, cx),
             Event::Menu(id) => match self.tray.action(&id) {
                 Some(Action::PasteLast) => {
                     if let Some(text) = self.last_text.clone() {
@@ -137,9 +129,7 @@ impl Controller {
             },
             Event::SettingsActive(true) => {
                 tracing::debug!("settings active; hotkeys paused");
-                if let Err(err) = self.hotkeys.clear() {
-                    tracing::warn!("pausing hotkeys: {err}");
-                }
+                self.hotkeys = None;
             }
             Event::SettingsActive(false) => {
                 tracing::debug!("settings inactive; hotkeys restored");
@@ -178,7 +168,6 @@ impl Controller {
                 if let Some(task) = self.task.take() {
                     task.abort();
                 }
-                self.hotkeys.listen_for_cancel(false);
                 self.hide(cx);
             }
             Some(Command::Retry) => self.retry(cx),
@@ -248,7 +237,6 @@ impl Controller {
             let outcome = provider::transcribe(provider, request, audio, on_interim).await;
             events.send(Event::Ended(outcome));
         }));
-        self.hotkeys.listen_for_cancel(true);
     }
 
     fn ended(&mut self, outcome: Outcome, cx: &mut App) {
@@ -258,7 +246,6 @@ impl Controller {
         self.session.handle(Input::Ended);
         self.recorder = None;
         self.task = None;
-        self.hotkeys.listen_for_cancel(false);
         if !outcome.audio.is_empty() {
             self.last_audio = outcome.audio;
         }
@@ -314,10 +301,18 @@ impl Controller {
     }
 
     fn apply_hotkeys(&mut self, cx: &mut App) {
+        // Stop the old tap before starting the new one.
+        self.hotkeys = None;
         let config = cx.global::<Config>();
-        let result = self.hotkeys.set(&config.hold_hotkey, &config.toggle_hotkey);
-        if let Err(err) = result {
-            self.message(err.to_string(), cx);
+        let events = self.events.clone();
+        let started = Hotkeys::start(
+            config.hold_keys.clone(),
+            config.toggle_keys.clone(),
+            move |input| events.send(Event::Hotkey(input)),
+        );
+        match started {
+            Ok(hotkeys) => self.hotkeys = Some(hotkeys),
+            Err(err) => self.message(err.to_string(), cx),
         }
     }
 

@@ -6,17 +6,21 @@ use gpui_kit::component::setting::{
     RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::component::v_flex;
+use std::time::Duration;
+
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _,
-    IntoElement, Keystroke, ParentElement as _, Render, SharedString, Styled as _, Subscription,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowOptions, div, px, size,
 };
+use keytap::{EventKind, Key, Tap};
 
 use crate::app::{Event, Events};
+use crate::audio;
 use crate::config::{self, Config};
+use crate::hotkeys::{self, Recording, Shortcut};
 use crate::keys::{self, ApiKey};
 use crate::provider::{self, Provider};
-use crate::{audio, hotkeys};
 
 pub fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     let options = WindowOptions {
@@ -178,21 +182,17 @@ fn hotkeys_group() -> SettingGroup {
             "Hold to talk",
             hotkey_field(
                 "hold-hotkey",
-                |c| &c.hold_hotkey,
-                |c, hotkey| {
-                    c.hold_hotkey = hotkey;
-                },
+                |c| &c.hold_keys,
+                |c, keys| c.hold_keys = keys,
             ),
         )
-        .description("Click, then press the keys you want."),
+        .description("Click, press the keys, then let go. Ctrl+Win works too."),
         SettingItem::new(
             "Toggle dictation",
             hotkey_field(
                 "toggle-hotkey",
-                |c| &c.toggle_hotkey,
-                |c, hotkey| {
-                    c.toggle_hotkey = hotkey;
-                },
+                |c| &c.toggle_keys,
+                |c, keys| c.toggle_keys = keys,
             ),
         )
         .description("Press once to start and again to stop. Esc cancels."),
@@ -249,89 +249,119 @@ fn set_provider(id: &str, cx: &mut App) {
     });
 }
 
+/// How often a recording field reads the keyboard tap.
+const RECORD_POLL: Duration = Duration::from_millis(10);
+
 struct Recorder {
-    focus: FocusHandle,
+    /// Reads keys until the shortcut is complete; dropping it stops the recording.
+    recording: Option<Task<()>>,
     error: Option<SharedString>,
-    _keys: Subscription,
 }
 
-/// Records a shortcut: click the field, then press the keys. The app pauses its global hotkeys
-/// while Settings is active, so even the current shortcut reaches the field.
+/// Records a shortcut from the keyboard itself, so modifier-only shortcuts like Ctrl+Win work and
+/// no app keybinding gets in the way. The app's hotkeys are paused while Settings is active.
 fn hotkey_field(
     id: &'static str,
-    value: fn(&Config) -> &String,
-    set: fn(&mut Config, String),
+    value: fn(&Config) -> &Shortcut,
+    set: fn(&mut Config, Shortcut),
 ) -> SettingField<SharedString> {
     SettingField::render(move |_, window, cx| {
-        let state = window.use_keyed_state(id, cx, |_, cx| {
-            let focus = cx.focus_handle();
-            let recorder = cx.weak_entity();
-            // Interceptors run before keybindings, which would otherwise swallow combinations
-            // such as Ctrl+K before an element's key listener sees them.
-            let keys = cx.intercept_keystrokes({
-                let focus = focus.clone();
-                move |event, window, cx| {
-                    if focus.is_focused(window) && !event.keystroke.is_modifier_key() {
-                        tracing::debug!(keystroke = ?event.keystroke, "recording hotkey");
-                        cx.stop_propagation();
-                        record(&recorder, &event.keystroke, set, window, cx);
-                    }
-                }
-            });
-            Recorder {
-                focus,
-                error: None,
-                _keys: keys,
-            }
+        let state = window.use_keyed_state(id, cx, |_, _| Recorder {
+            recording: None,
+            error: None,
         });
-        let focus = state.read(cx).focus.clone();
-        let recording = focus.is_focused(window);
-        let label = match &state.read(cx).error {
+        let recorder = state.read(cx);
+        let recording = recorder.recording.is_some();
+        let label = match &recorder.error {
             Some(error) => error.clone(),
-            None if recording => "Press a shortcut, or Esc to keep the current one".into(),
-            None => value(cx.global::<Config>()).clone().into(),
+            None if recording => "Press the keys, then let go. Esc cancels.".into(),
+            None => value(cx.global::<Config>()).to_string().into(),
         };
-        div().track_focus(&focus).child(
-            Button::new(id)
-                .label(label)
-                .outline()
-                .selected(recording)
-                .w_64()
-                .on_click(move |_, window, cx| {
-                    state.update(cx, |recorder, _| recorder.error = None);
-                    focus.focus(window, cx);
-                }),
-        )
+        Button::new(id)
+            .label(label)
+            .outline()
+            .selected(recording)
+            .tab_stop(false)
+            .w_64()
+            .on_click(move |_, window, cx| record(&state, set, window, cx))
     })
 }
 
 fn record(
-    recorder: &WeakEntity<Recorder>,
-    keystroke: &Keystroke,
-    set: fn(&mut Config, String),
+    state: &Entity<Recorder>,
+    set: fn(&mut Config, Shortcut),
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Keystroke { modifiers, key, .. } = keystroke;
-    let error = if key == "escape" && !modifiers.modified() {
-        None
-    } else {
-        match hotkeys::from_keystroke(*modifiers, key) {
-            Ok(hotkey) => {
-                config::update(cx, |c| set(c, hotkey));
-                None
-            }
-            Err(err) => Some(err.to_string().into()),
+    let tap = match Tap::new() {
+        Ok(tap) => tap,
+        Err(err) => {
+            let error = hotkeys::Error::from(err).to_string().into();
+            state.update(cx, |recorder, cx| {
+                recorder.error = Some(error);
+                cx.notify();
+            });
+            return;
         }
     };
-    let keep_recording = error.is_some();
-    recorder
-        .update(cx, |recorder, cx| {
-            recorder.error = error;
-            cx.notify();
-        })
-        .expect("the recorder owns this interceptor, so it is alive");
-    if !keep_recording {
-        window.blur(cx);
-    }
+    let recorder = state.downgrade();
+    let task = window.spawn(cx, async move |cx| {
+        let mut recording = Recording::default();
+        loop {
+            cx.background_executor().timer(RECORD_POLL).await;
+            let finished = cx.update(|window, cx| {
+                // Stop if Settings loses focus, so keys typed elsewhere are never recorded.
+                let result = if window.is_window_active() {
+                    let mut events = std::iter::from_fn(|| tap.try_recv().ok());
+                    let Some(result) = events.find_map(|event| {
+                        if let EventKind::KeyDown(Key::MetaLeft | Key::MetaRight) = event.kind {
+                            hotkeys::mask_start_menu();
+                        }
+                        recording.feed(event.kind)
+                    }) else {
+                        return false;
+                    };
+                    result
+                } else {
+                    Ok(None)
+                };
+                finish(&recorder, result, set, cx)
+            });
+            if finished.unwrap_or(true) {
+                return;
+            }
+        }
+    });
+    state.update(cx, |recorder, cx| {
+        recorder.recording = Some(task);
+        recorder.error = None;
+        cx.notify();
+    });
+}
+
+/// Saves the recorded shortcut, or shows why it can't be one and keeps recording. Returns whether
+/// the recording is over.
+fn finish(
+    recorder: &WeakEntity<Recorder>,
+    result: Result<Option<Shortcut>, hotkeys::Error>,
+    set: fn(&mut Config, Shortcut),
+    cx: &mut App,
+) -> bool {
+    let error = match result {
+        Ok(Some(shortcut)) => {
+            config::update(cx, |c| set(c, shortcut));
+            None
+        }
+        Ok(None) => None,
+        Err(err) => Some(err.to_string().into()),
+    };
+    let done = error.is_none();
+    let updated = recorder.update(cx, |recorder, cx| {
+        recorder.error = error;
+        if done {
+            recorder.recording = None;
+        }
+        cx.notify();
+    });
+    done || updated.is_err()
 }

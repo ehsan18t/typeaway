@@ -3,8 +3,10 @@ use std::{fs, io};
 
 use directories::ProjectDirs;
 use gpui_kit::{App, BorrowAppContext as _, Global};
+use keytap::Key;
 use serde::{Deserialize, Serialize};
 
+use crate::hotkeys::Shortcut;
 use crate::keys::ApiKey;
 use crate::provider;
 
@@ -27,8 +29,8 @@ pub struct Config {
     pub provider: String,
     /// A model id of that provider, or empty for its default.
     pub model: String,
-    pub hold_hotkey: String,
-    pub toggle_hotkey: String,
+    pub hold_keys: Shortcut,
+    pub toggle_keys: Shortcut,
     pub smart: bool,
     /// BCP-47 code, or empty for automatic detection.
     pub language: String,
@@ -47,8 +49,10 @@ impl Default for Config {
         Self {
             provider: provider::ALL[0].id().into(),
             model: String::new(),
-            hold_hotkey: "Ctrl+Alt+K".into(),
-            toggle_hotkey: "Ctrl+Alt+J".into(),
+            hold_keys: Shortcut::new([Key::ControlLeft, Key::MetaLeft])
+                .expect("Ctrl+Win is a valid shortcut"),
+            toggle_keys: Shortcut::new([Key::ControlLeft, Key::AltLeft, Key::J])
+                .expect("Ctrl+Alt+J is a valid shortcut"),
             smart: true,
             language: String::new(),
             vocabulary: String::new(),

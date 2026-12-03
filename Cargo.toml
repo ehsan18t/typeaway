@@ -13,9 +13,9 @@ device_query = "4"
 directories = "6"
 enigo = "0.6"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-global-hotkey = "0.11"
 gpui-kit = "=0.12.0"
 keyring-core = "1"
+keytap = { version = "0.4", default-features = false, features = ["serde"] }
 rubato = "5"
 # Not used directly: tokio-tungstenite enables rustls without a crypto backend, and rustls only
 # picks one automatically when exactly one is compiled in.
