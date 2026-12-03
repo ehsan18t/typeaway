@@ -7,10 +7,9 @@ use gpui_kit::component::setting::{
 };
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    div, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _,
+    IntoElement, Keystroke, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, px, size,
 };
 
 use crate::app::{Event, Events};
@@ -253,6 +252,7 @@ fn set_provider(id: &str, cx: &mut App) {
 struct Recorder {
     focus: FocusHandle,
     error: Option<SharedString>,
+    _keys: Subscription,
 }
 
 /// Records a shortcut: click the field, then press the keys. The app pauses its global hotkeys
@@ -263,9 +263,26 @@ fn hotkey_field(
     set: fn(&mut Config, String),
 ) -> SettingField<SharedString> {
     SettingField::render(move |_, window, cx| {
-        let state = window.use_keyed_state(id, cx, |_, cx| Recorder {
-            focus: cx.focus_handle(),
-            error: None,
+        let state = window.use_keyed_state(id, cx, |_, cx| {
+            let focus = cx.focus_handle();
+            let recorder = cx.weak_entity();
+            // Interceptors run before keybindings, which would otherwise swallow combinations
+            // such as Ctrl+K before an element's key listener sees them.
+            let keys = cx.intercept_keystrokes({
+                let focus = focus.clone();
+                move |event, window, cx| {
+                    if focus.is_focused(window) && !event.keystroke.is_modifier_key() {
+                        tracing::debug!(keystroke = ?event.keystroke, "recording hotkey");
+                        cx.stop_propagation();
+                        record(&recorder, &event.keystroke, set, window, cx);
+                    }
+                }
+            });
+            Recorder {
+                focus,
+                error: None,
+                _keys: keys,
+            }
         });
         let focus = state.read(cx).focus.clone();
         let recording = focus.is_focused(window);
@@ -274,33 +291,28 @@ fn hotkey_field(
             None if recording => "Press a shortcut, or Esc to keep the current one".into(),
             None => value(cx.global::<Config>()).clone().into(),
         };
-        let clicked = state.clone();
-        div()
-            .track_focus(&focus)
-            .on_key_down(move |event, window, cx| record(&state, event, set, window, cx))
-            .child(
-                Button::new(id)
-                    .label(label)
-                    .outline()
-                    .selected(recording)
-                    .w_64()
-                    .on_click(move |_, window, cx| {
-                        clicked.update(cx, |recorder, _| recorder.error = None);
-                        focus.focus(window, cx);
-                    }),
-            )
+        div().track_focus(&focus).child(
+            Button::new(id)
+                .label(label)
+                .outline()
+                .selected(recording)
+                .w_64()
+                .on_click(move |_, window, cx| {
+                    state.update(cx, |recorder, _| recorder.error = None);
+                    focus.focus(window, cx);
+                }),
+        )
     })
 }
 
 fn record(
-    state: &Entity<Recorder>,
-    event: &KeyDownEvent,
+    recorder: &WeakEntity<Recorder>,
+    keystroke: &Keystroke,
     set: fn(&mut Config, String),
     window: &mut Window,
     cx: &mut App,
 ) {
-    cx.stop_propagation();
-    let Keystroke { modifiers, key, .. } = &event.keystroke;
+    let Keystroke { modifiers, key, .. } = keystroke;
     let error = if key == "escape" && !modifiers.modified() {
         None
     } else {
@@ -313,10 +325,12 @@ fn record(
         }
     };
     let keep_recording = error.is_some();
-    state.update(cx, |recorder, cx| {
-        recorder.error = error;
-        cx.notify();
-    });
+    recorder
+        .update(cx, |recorder, cx| {
+            recorder.error = error;
+            cx.notify();
+        })
+        .expect("the recorder owns this interceptor, so it is alive");
     if !keep_recording {
         window.blur(cx);
     }

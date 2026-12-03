@@ -136,11 +136,15 @@ impl Controller {
                 None => {}
             },
             Event::SettingsActive(true) => {
+                tracing::debug!("settings active; hotkeys paused");
                 if let Err(err) = self.hotkeys.clear() {
                     tracing::warn!("pausing hotkeys: {err}");
                 }
             }
-            Event::SettingsActive(false) => self.apply_hotkeys(cx),
+            Event::SettingsActive(false) => {
+                tracing::debug!("settings inactive; hotkeys restored");
+                self.apply_hotkeys(cx);
+            }
             Event::Interim(text) => {
                 if matches!(self.session, Session::Holding | Session::Toggled) {
                     self.show(State::Listening(text.into()), cx);
