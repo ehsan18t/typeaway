@@ -45,7 +45,8 @@ impl Target {
     }
 }
 
-/// Pastes `text` into the focused window, then restores the previous clipboard text. If focus
+/// Pastes `text` into the focused window through the clipboard, keeping it out of clipboard history,
+/// then restores the previous clipboard text. If focus
 /// moved away from `target`, the text is only copied, so it never lands in the wrong window.
 /// Blocks for a few hundred milliseconds, so call it off the UI thread.
 pub fn paste(text: &str, target: Option<Target>) -> Result<(), Error> {
@@ -63,11 +64,11 @@ pub fn paste(text: &str, target: Option<Target>) -> Result<(), Error> {
     if let Some(target) = target
         && Target::focused() != Some(target)
     {
-        clipboard.set_text(text)?;
+        platform::set_unrecorded(&mut clipboard, text)?;
         return Err(Error::WindowChanged);
     }
     let previous = clipboard.get_text().ok();
-    clipboard.set_text(text)?;
+    platform::set_unrecorded(&mut clipboard, text)?;
 
     let mut enigo = Enigo::new(&Settings::default())?;
     enigo.key(Key::Control, Direction::Press)?;
@@ -75,8 +76,9 @@ pub fn paste(text: &str, target: Option<Target>) -> Result<(), Error> {
     enigo.key(Key::Control, Direction::Release)?;
 
     thread::sleep(RESTORE_DELAY);
+    // The previous text is already in clipboard history; recording it again would duplicate it.
     if let Some(previous) = previous {
-        clipboard.set_text(previous)?;
+        platform::set_unrecorded(&mut clipboard, &previous)?;
     }
     Ok(())
 }
