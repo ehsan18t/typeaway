@@ -3,7 +3,6 @@ use std::fmt;
 use keyring_core::{Entry, Error};
 
 const SERVICE: &str = "stt-typer";
-const ACCOUNT: &str = "gemini";
 
 /// An API key that never shows up in logs or debug output.
 #[derive(Clone, PartialEq)]
@@ -34,25 +33,23 @@ pub fn init() -> keyring_core::Result<()> {
     Ok(())
 }
 
-pub fn load() -> keyring_core::Result<Option<ApiKey>> {
-    match entry()?.get_password() {
+/// Keys are stored per provider, under the provider's id.
+pub fn load(provider: &str) -> keyring_core::Result<Option<ApiKey>> {
+    match Entry::new(SERVICE, provider)?.get_password() {
         Ok(key) => Ok(Some(ApiKey(key))),
         Err(Error::NoEntry) => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-/// Stores the key, or removes it when `key` is empty.
-pub fn save(key: &str) -> keyring_core::Result<()> {
+/// Stores the provider's key, or removes it when `key` is empty.
+pub fn save(provider: &str, key: &str) -> keyring_core::Result<()> {
+    let entry = Entry::new(SERVICE, provider)?;
     if !key.is_empty() {
-        return entry()?.set_password(key);
+        return entry.set_password(key);
     }
-    match entry()?.delete_credential() {
+    match entry.delete_credential() {
         Ok(()) | Err(Error::NoEntry) => Ok(()),
         Err(err) => Err(err),
     }
-}
-
-fn entry() -> keyring_core::Result<Entry> {
-    Entry::new(SERVICE, ACCOUNT)
 }

@@ -252,7 +252,9 @@ src/
   app.rs         session controller: hotkey, tray and network events → actions
   session.rs     state machine (pure, unit-tested)
   audio.rs       cpal → rubato → 16 kHz PCM
-  gemini.rs      Live API client
+  provider.rs    Provider trait, the list of providers, audio kept for Retry
+  provider/
+    gemini.rs    Gemini Live API client
   hotkeys.rs     global-hotkey registration
   tray.rs        tray menu
   paste.rs       clipboard + paste
@@ -261,8 +263,11 @@ src/
   pill.rs        overlay window
   settings_ui.rs settings window (gpui-kit settings components)
 ```
-Provider code sits behind one small trait (`start_session`, `send_audio`, `finish`, events out), so
-an OpenAI-compatible batch provider can be added in M3 without changing the rest.
+Each provider implements one trait: id, name, key hint, model list, and `transcribe`, which takes
+an audio stream and returns the final text. `provider::ALL` lists them, and Settings, keys (one
+keychain entry per provider id) and the controller all work from that list. So the M3
+OpenAI-compatible provider is a new module plus one line in `ALL`, and a new model is one line in
+its provider's list.
 
 ---
 

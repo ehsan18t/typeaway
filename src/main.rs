@@ -3,11 +3,11 @@
 mod app;
 mod audio;
 mod config;
-mod gemini;
 mod hotkeys;
 mod keys;
 mod paste;
 mod pill;
+mod provider;
 mod session;
 mod settings_ui;
 mod tray;

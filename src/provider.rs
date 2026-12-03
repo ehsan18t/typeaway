@@ -1,0 +1,193 @@
+//! Speech-to-text providers. Adding one takes a module here and an entry in [`ALL`]; Settings and
+//! the controller work from that list.
+
+mod gemini;
+
+use futures_util::future::BoxFuture;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+use crate::audio::Chunk;
+use crate::keys::ApiKey;
+
+/// Every provider, in the order Settings lists them. The first is the default.
+pub static ALL: &[&dyn Provider] = &[&gemini::Gemini];
+
+pub trait Provider: Sync {
+    /// Stable id, used in the settings file and as the keychain account.
+    fn id(&self) -> &'static str;
+    fn name(&self) -> &'static str;
+    /// Where to get a key, shown under the key field.
+    fn key_hint(&self) -> &'static str;
+    /// The models Settings offers. The first is the default.
+    fn models(&self) -> &'static [Model];
+    /// Streams `audio` until its sender is dropped and returns the final transcript.
+    /// `on_interim` receives live, not-yet-final text.
+    fn transcribe(
+        &self,
+        request: Request,
+        audio: UnboundedReceiver<Chunk>,
+        on_interim: OnInterim,
+    ) -> BoxFuture<'static, Result<String, Error>>;
+}
+
+impl dyn Provider {
+    /// The model with this id, or the default for an empty or unknown id.
+    pub fn model(&self, id: &str) -> &'static Model {
+        let models = self.models();
+        models.iter().find(|m| m.id == id).unwrap_or(&models[0])
+    }
+}
+
+pub struct Model {
+    pub id: &'static str,
+    pub name: &'static str,
+}
+
+pub type OnInterim = Box<dyn Fn(String) + Send + Sync>;
+
+pub struct Request {
+    pub key: ApiKey,
+    pub model: &'static str,
+    /// Clean up filler words and format the text, where the provider supports it.
+    pub smart: bool,
+    pub language: Option<String>,
+    pub vocabulary: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Gemini(#[from] gemini::Error),
+}
+
+/// Every recorded chunk comes back even on failure, so the dictation can be retried.
+pub struct Outcome {
+    pub audio: Vec<u8>,
+    pub result: Result<String, Error>,
+}
+
+/// The provider with this id. An id that no longer exists (say, from an older version's settings)
+/// gets the default.
+pub fn find(id: &str) -> &'static dyn Provider {
+    ALL.iter().copied().find(|p| p.id() == id).unwrap_or(ALL[0])
+}
+
+/// Runs `provider` on `audio`, keeping a copy of the audio for Retry.
+pub async fn transcribe(
+    provider: &'static dyn Provider,
+    request: Request,
+    mut audio: UnboundedReceiver<Chunk>,
+    on_interim: OnInterim,
+) -> Outcome {
+    let (forward, forwarded) = mpsc::unbounded_channel();
+    let transcription = provider.transcribe(request, forwarded, on_interim);
+    tokio::pin!(transcription);
+    let mut kept = Vec::new();
+    loop {
+        tokio::select! {
+            chunk = audio.recv() => match chunk {
+                Some(chunk) => {
+                    kept.extend_from_slice(&chunk);
+                    // Fails only once the provider has finished, which the other branch handles.
+                    forward.send(chunk).ok();
+                }
+                None => break,
+            },
+            result = &mut transcription => return Outcome { audio: kept, result },
+        }
+    }
+    // Closing the provider's audio channel ends its turn.
+    drop(forward);
+    Outcome {
+        audio: kept,
+        result: transcription.await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures_util::FutureExt as _;
+    use futures_util::future::BoxFuture;
+    use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+    use super::{Error, Model, OnInterim, Provider, Request, gemini, transcribe};
+    use crate::audio::Chunk;
+    use crate::keys::ApiKey;
+
+    /// Counts the bytes it receives, or fails straight away.
+    struct Fake {
+        fail: bool,
+    }
+
+    impl Provider for Fake {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+        fn name(&self) -> &'static str {
+            "Fake"
+        }
+        fn key_hint(&self) -> &'static str {
+            ""
+        }
+        fn models(&self) -> &'static [Model] {
+            &[]
+        }
+        fn transcribe(
+            &self,
+            _: Request,
+            mut audio: UnboundedReceiver<Chunk>,
+            _: OnInterim,
+        ) -> BoxFuture<'static, Result<String, Error>> {
+            let fail = self.fail;
+            async move {
+                if fail {
+                    return Err(gemini::Error::Closed("down".into()).into());
+                }
+                let mut bytes = 0;
+                while let Some(chunk) = audio.recv().await {
+                    bytes += chunk.len();
+                }
+                Ok(bytes.to_string())
+            }
+            .boxed()
+        }
+    }
+
+    fn request() -> Request {
+        Request {
+            key: ApiKey::new(String::new()),
+            model: "",
+            smart: false,
+            language: None,
+            vocabulary: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_all_audio_and_ends_the_turn() {
+        static PROVIDER: Fake = Fake { fail: false };
+        let (chunks, audio) = mpsc::unbounded_channel();
+        for chunk in [vec![1, 2], vec![3]] {
+            chunks.send(chunk).expect("open");
+        }
+        drop(chunks);
+        let outcome = transcribe(&PROVIDER, request(), audio, Box::new(|_| {})).await;
+        assert_eq!(outcome.audio, [1, 2, 3]);
+        assert_eq!(outcome.result.expect("transcribed"), "3");
+    }
+
+    #[tokio::test]
+    async fn early_failure_does_not_wait_for_recording_to_stop() {
+        static PROVIDER: Fake = Fake { fail: true };
+        let (_recording, audio) = mpsc::unbounded_channel();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            transcribe(&PROVIDER, request(), audio, Box::new(|_| {})),
+        )
+        .await
+        .expect("returned while still recording");
+        assert!(outcome.result.is_err());
+    }
+}

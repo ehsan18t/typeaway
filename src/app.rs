@@ -13,9 +13,9 @@ use tray_icon::menu::{MenuEvent, MenuId};
 
 use crate::audio::{CHUNK_BYTES, Chunk, Recorder};
 use crate::config::Config;
-use crate::gemini::{self, Outcome};
 use crate::hotkeys::Hotkeys;
 use crate::pill::{self, Pill, State};
+use crate::provider::{self, Outcome, Provider};
 use crate::session::{Command, Input, Session};
 use crate::tray::{Action, Tray};
 use crate::{keys, paste, settings_ui};
@@ -50,7 +50,7 @@ impl Global for Events {}
 pub fn start(cx: &mut App) -> anyhow::Result<()> {
     keys::init()?;
     let mut config = Config::load()?;
-    config.key = keys::load()?;
+    config.key = keys::load(config.provider().id())?;
     let needs_key = config.key.is_none();
     cx.set_global(config);
 
@@ -183,7 +183,7 @@ impl Controller {
     }
 
     fn start(&mut self, cx: &mut App) {
-        let Some(request) = self.request(cx) else {
+        let Some((provider, request)) = self.request(cx) else {
             return;
         };
         let (chunks, audio) = mpsc::unbounded_channel();
@@ -192,7 +192,7 @@ impl Controller {
             Err(err) => return self.fail(err.to_string(), cx),
         }
         self.target = paste::Target::focused();
-        self.transcribe(request, audio);
+        self.transcribe(provider, request, audio);
         self.show(State::Listening(SharedString::default()), cx);
     }
 
@@ -200,7 +200,7 @@ impl Controller {
         if self.last_audio.is_empty() {
             return self.fail("Nothing to retry yet".into(), cx);
         }
-        let Some(request) = self.request(cx) else {
+        let Some((provider, request)) = self.request(cx) else {
             return;
         };
         let (chunks, audio) = mpsc::unbounded_channel();
@@ -209,32 +209,39 @@ impl Controller {
         }
         drop(chunks);
         self.target = None;
-        self.transcribe(request, audio);
+        self.transcribe(provider, request, audio);
         self.show(State::Transcribing, cx);
     }
 
-    fn request(&mut self, cx: &mut App) -> Option<gemini::Request> {
+    fn request(&mut self, cx: &mut App) -> Option<(&'static dyn Provider, provider::Request)> {
         let config = cx.global::<Config>();
-        let request = config.key.clone().map(|key| gemini::Request {
+        let provider = config.provider();
+        let Some(key) = config.key.clone() else {
+            let message = format!("Add your {} API key in Settings", provider.name());
+            self.fail(message, cx);
+            return None;
+        };
+        let request = provider::Request {
             key,
+            model: provider.model(&config.model).id,
             smart: config.smart,
             language: (!config.language.is_empty()).then(|| config.language.clone()),
             vocabulary: config.vocabulary(),
-        });
-        if request.is_none() {
-            self.fail("Add your Gemini API key in Settings".into(), cx);
-        }
-        request
+        };
+        Some((provider, request))
     }
 
-    fn transcribe(&mut self, request: gemini::Request, audio: UnboundedReceiver<Chunk>) {
+    fn transcribe(
+        &mut self,
+        provider: &'static dyn Provider,
+        request: provider::Request,
+        audio: UnboundedReceiver<Chunk>,
+    ) {
         let events = self.events.clone();
         self.task = Some(self.runtime.spawn(async move {
             let interim = events.clone();
-            let outcome = gemini::transcribe(request, audio, move |text| {
-                interim.send(Event::Interim(text));
-            })
-            .await;
+            let on_interim = Box::new(move |text| interim.send(Event::Interim(text)));
+            let outcome = provider::transcribe(provider, request, audio, on_interim).await;
             events.send(Event::Ended(outcome));
         }));
         self.hotkeys.listen_for_cancel(true);

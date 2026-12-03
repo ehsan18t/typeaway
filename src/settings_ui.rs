@@ -16,6 +16,7 @@ use gpui_kit::{
 use crate::app::{Event, Events};
 use crate::config::{self, Config};
 use crate::keys::{self, ApiKey};
+use crate::provider::{self, Provider};
 use crate::{audio, hotkeys};
 
 pub fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
@@ -68,87 +69,12 @@ struct SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = Settings::new("settings").page(
-            SettingPage::new("General").groups([
-                SettingGroup::new().title("Gemini").items([
-                    SettingItem::new("API key", SettingField::render(api_key_input)).description(
-                        "Create one at aistudio.google.com. Stored in the system keychain.",
-                    ),
-                    SettingItem::new(
-                        "Free tier key",
-                        SettingField::switch(
-                            |cx| cx.global::<Config>().free_tier,
-                            |on, cx| config::update(cx, |c| c.free_tier = on),
-                        ),
-                    )
-                    .description(
-                        "Turn this off if billing is enabled on the key's Google Cloud project.",
-                    ),
-                    SettingItem::new(
-                        "Smart formatting",
-                        SettingField::switch(
-                            |cx| cx.global::<Config>().smart,
-                            |on, cx| config::update(cx, |c| c.smart = on),
-                        ),
-                    )
-                    .description(
-                        "Removes filler words, handles self-corrections and formats punctuation.",
-                    ),
-                    SettingItem::new(
-                        "Language",
-                        SettingField::input(
-                            |cx| cx.global::<Config>().language.clone().into(),
-                            |value, cx| config::update(cx, |c| c.language = value.trim().into()),
-                        ),
-                    )
-                    .description(
-                        "Leave empty to detect automatically, or enter a code like en-US.",
-                    ),
-                    SettingItem::new(
-                        "Vocabulary",
-                        SettingField::input(
-                            |cx| cx.global::<Config>().vocabulary.clone().into(),
-                            |value, cx| config::update(cx, |c| c.vocabulary = value.into()),
-                        ),
-                    )
-                    .description("Comma-separated names and terms to recognise."),
-                ]),
-                SettingGroup::new()
-                    .title("Microphone")
-                    .items([SettingItem::new(
-                        "Input device",
-                        SettingField::dropdown(
-                            self.microphones.clone(),
-                            |cx| cx.global::<Config>().microphone.clone().into(),
-                            |value, cx| config::update(cx, |c| c.microphone = value.into()),
-                        ),
-                    )]),
-                SettingGroup::new().title("Hotkeys").items([
-                    SettingItem::new(
-                        "Hold to talk",
-                        hotkey_field(
-                            "hold-hotkey",
-                            |c| &c.hold_hotkey,
-                            |c, hotkey| {
-                                c.hold_hotkey = hotkey;
-                            },
-                        ),
-                    )
-                    .description("Click, then press the keys you want."),
-                    SettingItem::new(
-                        "Toggle dictation",
-                        hotkey_field(
-                            "toggle-hotkey",
-                            |c| &c.toggle_hotkey,
-                            |c, hotkey| {
-                                c.toggle_hotkey = hotkey;
-                            },
-                        ),
-                    )
-                    .description("Press once to start and again to stop. Esc cancels."),
-                ]),
-            ]),
-        );
+        let settings = Settings::new("settings").page(SettingPage::new("General").groups([
+            service_group(cx.global::<Config>().provider()),
+            dictation_group(),
+            microphone_group(self.microphones.clone()),
+            hotkeys_group(),
+        ]));
         v_flex()
             .size_full()
             .child(
@@ -160,9 +86,125 @@ impl Render for SettingsView {
     }
 }
 
+fn service_group(provider: &dyn Provider) -> SettingGroup {
+    let providers = provider::ALL
+        .iter()
+        .map(|p| (p.id().into(), p.name().into()))
+        .collect();
+    let models = provider
+        .models()
+        .iter()
+        .map(|m| (m.id.into(), m.name.into()))
+        .collect();
+    SettingGroup::new().title("Speech service").items([
+        SettingItem::new(
+            "Provider",
+            SettingField::dropdown(
+                providers,
+                |cx| cx.global::<Config>().provider.clone().into(),
+                |value, cx| set_provider(&value, cx),
+            ),
+        ),
+        SettingItem::new(
+            "Model",
+            SettingField::dropdown(
+                models,
+                |cx| {
+                    let config = cx.global::<Config>();
+                    config.provider().model(&config.model).id.into()
+                },
+                |value, cx| config::update(cx, |c| c.model = value.into()),
+            ),
+        ),
+        SettingItem::new("API key", SettingField::render(api_key_input)).description(format!(
+            "{} Stored in the system keychain.",
+            provider.key_hint()
+        )),
+        SettingItem::new(
+            "Free tier key",
+            SettingField::switch(
+                |cx| cx.global::<Config>().free_tier,
+                |on, cx| config::update(cx, |c| c.free_tier = on),
+            ),
+        )
+        .description("Turn this off if billing is enabled on the key's Google Cloud project."),
+    ])
+}
+
+fn dictation_group() -> SettingGroup {
+    SettingGroup::new().title("Dictation").items([
+        SettingItem::new(
+            "Smart formatting",
+            SettingField::switch(
+                |cx| cx.global::<Config>().smart,
+                |on, cx| config::update(cx, |c| c.smart = on),
+            ),
+        )
+        .description("Removes filler words, handles self-corrections and formats punctuation."),
+        SettingItem::new(
+            "Language",
+            SettingField::input(
+                |cx| cx.global::<Config>().language.clone().into(),
+                |value, cx| config::update(cx, |c| c.language = value.trim().into()),
+            ),
+        )
+        .description("Leave empty to detect automatically, or enter a code like en-US."),
+        SettingItem::new(
+            "Vocabulary",
+            SettingField::input(
+                |cx| cx.global::<Config>().vocabulary.clone().into(),
+                |value, cx| config::update(cx, |c| c.vocabulary = value.into()),
+            ),
+        )
+        .description("Comma-separated names and terms to recognise."),
+    ])
+}
+
+fn microphone_group(microphones: Vec<(SharedString, SharedString)>) -> SettingGroup {
+    SettingGroup::new()
+        .title("Microphone")
+        .items([SettingItem::new(
+            "Input device",
+            SettingField::dropdown(
+                microphones,
+                |cx| cx.global::<Config>().microphone.clone().into(),
+                |value, cx| config::update(cx, |c| c.microphone = value.into()),
+            ),
+        )])
+}
+
+fn hotkeys_group() -> SettingGroup {
+    SettingGroup::new().title("Hotkeys").items([
+        SettingItem::new(
+            "Hold to talk",
+            hotkey_field(
+                "hold-hotkey",
+                |c| &c.hold_hotkey,
+                |c, hotkey| {
+                    c.hold_hotkey = hotkey;
+                },
+            ),
+        )
+        .description("Click, then press the keys you want."),
+        SettingItem::new(
+            "Toggle dictation",
+            hotkey_field(
+                "toggle-hotkey",
+                |c| &c.toggle_hotkey,
+                |c, hotkey| {
+                    c.toggle_hotkey = hotkey;
+                },
+            ),
+        )
+        .description("Press once to start and again to stop. Esc cancels."),
+    ])
+}
+
 /// The stock input field can't mask its text, so the key gets its own masked input.
 fn api_key_input(_: &RenderOptions, window: &mut Window, cx: &mut App) -> Input {
-    let input = window.use_keyed_state("api-key", cx, |window, cx| {
+    let provider = cx.global::<Config>().provider();
+    let id = SharedString::from(format!("api-key-{}", provider.id()));
+    let input = window.use_keyed_state(id, cx, |window, cx| {
         let key = cx
             .global::<Config>()
             .key
@@ -176,7 +218,7 @@ fn api_key_input(_: &RenderOptions, window: &mut Window, cx: &mut App) -> Input 
         cx.subscribe(&input, |_, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 let value = input.read(cx).value();
-                set_api_key(&value, cx);
+                set_api_key(provider, &value, cx);
             }
         })
         .detach();
@@ -185,13 +227,26 @@ fn api_key_input(_: &RenderOptions, window: &mut Window, cx: &mut App) -> Input 
     Input::new(input.read(cx)).mask_toggle().w_64()
 }
 
-fn set_api_key(value: &str, cx: &mut App) {
+fn set_api_key(provider: &dyn Provider, value: &str, cx: &mut App) {
     let value = value.trim();
-    if let Err(err) = keys::save(value) {
+    if let Err(err) = keys::save(provider.id(), value) {
         tracing::error!("saving the API key failed: {err}");
     }
     config::update(cx, |c| {
         c.key = (!value.is_empty()).then(|| ApiKey::new(value.into()));
+    });
+}
+
+/// Switches provider, with that provider's stored key and default model.
+fn set_provider(id: &str, cx: &mut App) {
+    let key = keys::load(id).unwrap_or_else(|err| {
+        tracing::error!("loading the API key failed: {err}");
+        None
+    });
+    config::update(cx, |c| {
+        c.provider = id.into();
+        c.model.clear();
+        c.key = key;
     });
 }
 

@@ -1,8 +1,9 @@
-//! Gemini Live API client for `gemini-3.5-transcribe-live`, using push-to-talk activity signals.
+//! Gemini Live API client, using push-to-talk activity signals.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::future::BoxFuture;
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
@@ -11,11 +12,42 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
+use super::{Model, OnInterim, Provider, Request};
 use crate::audio::Chunk;
-use crate::keys::ApiKey;
 
 const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-const MODEL: &str = "models/gemini-3.5-transcribe-live";
+
+pub struct Gemini;
+
+impl Provider for Gemini {
+    fn id(&self) -> &'static str {
+        "gemini"
+    }
+
+    fn name(&self) -> &'static str {
+        "Google Gemini"
+    }
+
+    fn key_hint(&self) -> &'static str {
+        "Create one at aistudio.google.com."
+    }
+
+    fn models(&self) -> &'static [Model] {
+        &[Model {
+            id: "gemini-3.5-transcribe-live",
+            name: "Gemini 3.5 Transcribe (live)",
+        }]
+    }
+
+    fn transcribe(
+        &self,
+        request: Request,
+        audio: UnboundedReceiver<Chunk>,
+        on_interim: OnInterim,
+    ) -> BoxFuture<'static, Result<String, super::Error>> {
+        async move { Ok(run(&request, audio, &on_interim).await?) }.boxed()
+    }
+}
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -31,38 +63,9 @@ pub enum Error {
     Protocol(#[from] serde_json::Error),
 }
 
-pub struct Request {
-    pub key: ApiKey,
-    pub smart: bool,
-    pub language: Option<String>,
-    pub vocabulary: Vec<String>,
-}
-
-/// The audio that was sent is returned even on failure, so it can be retried.
-pub struct Outcome {
-    pub audio: Vec<u8>,
-    pub result: Result<String, Error>,
-}
-
-/// Streams `audio` until its sender is dropped and returns the transcript.
-/// `on_interim` receives the live, not-yet-final text.
-pub async fn transcribe(
-    request: Request,
-    mut audio: UnboundedReceiver<Chunk>,
-    on_interim: impl Fn(String),
-) -> Outcome {
-    let mut sent = Vec::new();
-    let result = run(&request, &mut audio, &mut sent, &on_interim).await;
-    Outcome {
-        audio: sent,
-        result,
-    }
-}
-
 async fn run(
     request: &Request,
-    audio: &mut UnboundedReceiver<Chunk>,
-    sent: &mut Vec<u8>,
+    mut audio: UnboundedReceiver<Chunk>,
     on_interim: &impl Fn(String),
 ) -> Result<String, Error> {
     let url = format!("{URL}?key={}", request.key.expose());
@@ -91,7 +94,6 @@ async fn run(
             chunk = audio.recv() => match chunk {
                 Some(chunk) => {
                     let data = BASE64.encode(&chunk);
-                    sent.extend(chunk);
                     send(&mut socket, &json!({
                         "realtimeInput": { "audio": { "data": data, "mimeType": "audio/pcm;rate=16000" } }
                     })).await?;
@@ -117,7 +119,7 @@ async fn run(
 fn setup(request: &Request) -> Value {
     json!({
         "setup": {
-            "model": MODEL,
+            "model": format!("models/{}", request.model),
             "generationConfig": { "responseModalities": ["TEXT"] },
             "realtimeInputConfig": { "automaticActivityDetection": { "disabled": true } },
             "inputAudioTranscription": {

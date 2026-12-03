@@ -6,6 +6,7 @@ use gpui_kit::{App, BorrowAppContext as _, Global};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::ApiKey;
+use crate::provider;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -22,6 +23,10 @@ pub enum Error {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// A `provider::Provider` id.
+    pub provider: String,
+    /// A model id of that provider, or empty for its default.
+    pub model: String,
     pub hold_hotkey: String,
     pub toggle_hotkey: String,
     pub smart: bool,
@@ -32,7 +37,7 @@ pub struct Config {
     pub free_tier: bool,
     /// Device id from `audio::microphones`, or empty for the system default.
     pub microphone: String,
-    /// Loaded from the OS keychain, never written to the settings file.
+    /// The current provider's key, loaded from the OS keychain and never written to the settings file.
     #[serde(skip)]
     pub key: Option<ApiKey>,
 }
@@ -40,6 +45,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            provider: provider::ALL[0].id().into(),
+            model: String::new(),
             hold_hotkey: "Ctrl+Alt+K".into(),
             toggle_hotkey: "Ctrl+Alt+J".into(),
             smart: true,
@@ -70,6 +77,10 @@ impl Config {
         }
         fs::write(path, toml::to_string(self)?)?;
         Ok(())
+    }
+
+    pub fn provider(&self) -> &'static dyn provider::Provider {
+        provider::find(&self.provider)
     }
 
     pub fn vocabulary(&self) -> Vec<String> {
