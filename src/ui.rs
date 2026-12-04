@@ -31,7 +31,7 @@ pub fn init(cx: &mut App) {
     ThemeRegistry::global_mut(cx)
         .load_themes_from_str(include_str!("../assets/theme.json"))
         .expect("the bundled theme is valid");
-    let theme = ThemeRegistry::global(cx).themes()[&SharedString::from("STT Typer Dark")].clone();
+    let theme = ThemeRegistry::global(cx).themes()[&SharedString::from("Typeaway Dark")].clone();
     Theme::global_mut(cx).apply_config(&theme);
     Theme::change(ThemeMode::Dark, None, cx);
 }
@@ -219,7 +219,7 @@ fn title_bar() -> impl IntoElement {
             .gap_2()
             .text_sm()
             .child(img(APP_ICON).size_4())
-            .child(div().font_medium().child("STT Typer")),
+            .child(div().font_medium().child("Typeaway")),
     )
 }
 

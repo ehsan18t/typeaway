@@ -117,8 +117,8 @@ pub fn append_direct(level: &str, target: &str, message: &str) {
 }
 
 fn default_dir() -> Result<PathBuf, &'static str> {
-    let dirs = ProjectDirs::from("", "", "stt-typer")
-        .ok_or("no local state or data directory for logs")?;
+    let dirs =
+        ProjectDirs::from("", "", "typeaway").ok_or("no local state or data directory for logs")?;
     Ok(dirs
         .state_dir()
         .unwrap_or_else(|| dirs.data_local_dir())
@@ -130,7 +130,7 @@ fn init_file_writer() -> Result<(PathBuf, NonBlocking, WorkerGuard), String> {
     fs::create_dir_all(&dir).map_err(|err| format!("failed to create log directory: {err}"))?;
     let appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
-        .filename_prefix("stt-typer")
+        .filename_prefix("typeaway")
         .filename_suffix("log")
         .max_log_files(14)
         .build(&dir)
@@ -148,7 +148,7 @@ fn file_targets(debug: bool) -> Targets {
     } else {
         LevelFilter::INFO
     };
-    Targets::new().with_target("stt_typer", level)
+    Targets::new().with_target("typeaway", level)
 }
 
 fn console_clamp() -> Targets {
@@ -169,7 +169,7 @@ fn console_targets_from(rust_log: Option<&str>) -> Targets {
         .unwrap_or_else(|| {
             Targets::new()
                 .with_default(LevelFilter::WARN)
-                .with_target("stt_typer", LevelFilter::INFO)
+                .with_target("typeaway", LevelFilter::INFO)
         })
 }
 
@@ -229,7 +229,7 @@ fn append_direct_to(dir: &Path, level: &str, target: &str, message: &str) {
         return;
     }
     let date = Timestamp::now().to_zoned_datetime(TimeZone::UTC).date();
-    let path = dir.join(format!("stt-typer.{date}.log"));
+    let path = dir.join(format!("typeaway.{date}.log"));
     let line = format!(
         "{} {level} {target}: {message}\n",
         ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
@@ -277,7 +277,7 @@ mod tests {
     impl TempDir {
         fn new(name: &str) -> Self {
             let path = std::env::temp_dir().join(format!(
-                "stt-typer-{name}-{}-{}",
+                "typeaway-{name}-{}-{}",
                 std::process::id(),
                 Timestamp::now().as_nanosecond()
             ));
@@ -293,18 +293,18 @@ mod tests {
     }
 
     #[test]
-    fn file_filter_restricts_to_stt_typer_and_toggles_debug() {
+    fn file_filter_restricts_to_typeaway_and_toggles_debug() {
         let info_only = file_targets(false);
-        assert!(info_only.would_enable("stt_typer", &Level::INFO));
-        assert!(info_only.would_enable("stt_typer::session", &Level::INFO));
-        assert!(!info_only.would_enable("stt_typer", &Level::DEBUG));
+        assert!(info_only.would_enable("typeaway", &Level::INFO));
+        assert!(info_only.would_enable("typeaway::session", &Level::INFO));
+        assert!(!info_only.would_enable("typeaway", &Level::DEBUG));
         assert!(!info_only.would_enable("reqwest", &Level::ERROR));
         assert!(!info_only.would_enable("tokio_tungstenite", &Level::INFO));
 
         let with_debug = file_targets(true);
-        assert!(with_debug.would_enable("stt_typer", &Level::DEBUG));
-        assert!(with_debug.would_enable("stt_typer::audio", &Level::DEBUG));
-        assert!(!with_debug.would_enable("stt_typer", &Level::TRACE));
+        assert!(with_debug.would_enable("typeaway", &Level::DEBUG));
+        assert!(with_debug.would_enable("typeaway::audio", &Level::DEBUG));
+        assert!(!with_debug.would_enable("typeaway", &Level::TRACE));
         assert!(!with_debug.would_enable("hyper", &Level::ERROR));
     }
 
@@ -341,7 +341,7 @@ mod tests {
             tracing::trace!(target: "tokio_tungstenite", "t");
             tracing::debug!(target: "tokio_tungstenite", "d");
             tracing::info!(target: "tokio_tungstenite", "i");
-            tracing::debug!(target: "stt_typer", "app debug");
+            tracing::debug!(target: "typeaway", "app debug");
         });
 
         let events = capture.take();
@@ -356,7 +356,7 @@ mod tests {
                 "tungstenite:INFO",
                 "tungstenite::protocol:INFO",
                 "tokio_tungstenite:INFO",
-                "stt_typer:DEBUG",
+                "typeaway:DEBUG",
             ]
         );
     }
@@ -366,7 +366,7 @@ mod tests {
         let temp = TempDir::new("crash-writer");
         let appender = RollingFileAppender::builder()
             .rotation(Rotation::DAILY)
-            .filename_prefix("stt-typer")
+            .filename_prefix("typeaway")
             .filename_suffix("log")
             .max_log_files(14)
             .build(&temp.0)
@@ -408,7 +408,7 @@ mod tests {
         std::panic::set_hook(Box::new(move |info| prev_hook(info)));
 
         let utc_date = Timestamp::now().to_zoned_datetime(TimeZone::UTC).date();
-        let log_path = temp.0.join(format!("stt-typer.{utc_date}.log"));
+        let log_path = temp.0.join(format!("typeaway.{utc_date}.log"));
         let content = fs::read_to_string(&log_path).expect("read crash log");
         assert!(content.contains("ERROR panic: thread 'crash-test-worker' panicked at "));
         assert!(content.contains("logging.rs:"));

@@ -1,8 +1,8 @@
 {
-  "name": "STT Typer",
+  "name": "Typeaway",
   "themes": [
     {
-      "name": "STT Typer Dark",
+      "name": "Typeaway Dark",
       "mode": "dark",
       "colors": {
         "background": "#0d0f14",

@@ -382,7 +382,7 @@ impl History {
 }
 
 fn data_dir() -> Result<PathBuf, Error> {
-    let dirs = ProjectDirs::from("", "", "stt-typer").ok_or(Error::NoHome)?;
+    let dirs = ProjectDirs::from("", "", "typeaway").ok_or(Error::NoHome)?;
     Ok(dirs.data_dir().into())
 }
 
@@ -467,7 +467,7 @@ mod tests {
 
     /// A fresh history in its own temporary folder.
     fn history(name: &str) -> History {
-        let dir: PathBuf = std::env::temp_dir().join(format!("stt-typer-test-{name}"));
+        let dir: PathBuf = std::env::temp_dir().join(format!("typeaway-test-{name}"));
         fs::remove_dir_all(&dir).ok();
         History::load_from(&dir).expect("empty history loads")
     }

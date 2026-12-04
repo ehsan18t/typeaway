@@ -192,7 +192,7 @@ pub fn set_key(cx: &mut App, key: Option<ApiKey>) {
 }
 
 fn path() -> Result<PathBuf, Error> {
-    let dirs = ProjectDirs::from("", "", "stt-typer").ok_or(Error::NoHome)?;
+    let dirs = ProjectDirs::from("", "", "typeaway").ok_or(Error::NoHome)?;
     Ok(dirs.config_dir().join("config.toml"))
 }
 
@@ -204,7 +204,7 @@ mod tests {
     use super::Config;
 
     fn test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("stt-typer-config-test-{name}"));
+        let dir = std::env::temp_dir().join(format!("typeaway-config-test-{name}"));
         fs::remove_dir_all(&dir).ok();
         dir
     }

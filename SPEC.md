@@ -1,4 +1,4 @@
-# STT Typer — Spec
+# Typeaway — Spec
 
 > Draft v4 · 2026-12-04 · Facts, model IDs and versions were checked against official docs on this
 > date (sources at the end).

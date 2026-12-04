@@ -9,7 +9,7 @@ use std::thread;
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{GenericNamespaced, Listener, ListenerOptions, Stream};
 
-const NAME: &str = "stt-typer.instance";
+const NAME: &str = "typeaway.instance";
 
 /// Claims the name for this copy. When another copy already holds it, tells that copy to open
 /// its window and returns `None`, and this copy should exit.

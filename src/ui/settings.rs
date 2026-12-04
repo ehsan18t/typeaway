@@ -320,7 +320,7 @@ fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) ->
     };
     SettingPage::new("General")
         .icon(Icon::new(IconName::Settings))
-        .description("How STT Typer runs and what it shows while you dictate.")
+        .description("How Typeaway runs and what it shows while you dictate.")
         .group(
             SettingGroup::new().items([
                 SettingItem::new(

@@ -2,7 +2,7 @@ use std::fmt;
 
 use keyring_core::{Entry, Error};
 
-const SERVICE: &str = "stt-typer";
+const SERVICE: &str = "typeaway";
 
 /// An API key that never shows up in logs or debug output.
 #[derive(Clone, PartialEq)]

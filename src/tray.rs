@@ -19,7 +19,7 @@ impl Tray {
         let menu = Menu::new();
         let mut items = Vec::new();
         for (label, action) in [
-            ("Open STT Typer", Action::Open),
+            ("Open Typeaway", Action::Open),
             ("Paste last", Action::PasteLast),
             ("Retry last", Action::Retry),
         ] {
@@ -36,7 +36,7 @@ impl Tray {
             .with_menu(Box::new(menu))
             // Left click opens the window; the menu is on right click.
             .with_menu_on_left_click(false)
-            .with_tooltip("STT Typer")
+            .with_tooltip("Typeaway")
             .with_icon(icon()?)
             .build()?;
         Ok(Self { _icon: icon, items })

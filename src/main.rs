@@ -43,7 +43,9 @@ struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         if path == APP_ICON {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icon.svg"))));
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/icon-small.svg"
+            ))));
         }
         match ExtraIcons.load(path)? {
             Some(bytes) => Ok(Some(bytes)),
@@ -65,7 +67,7 @@ fn main() -> anyhow::Result<()> {
         Err(err) => {
             logging::append_direct(
                 "ERROR",
-                "stt_typer::main",
+                "typeaway::main",
                 &format!("failed to claim single-instance lock: {err}"),
             );
             return Err(err.into());
@@ -77,7 +79,7 @@ fn main() -> anyhow::Result<()> {
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
         logs_available = logging::dir().is_ok(),
-        "starting stt-typer"
+        "starting typeaway"
     );
     // reqwest is built without a crypto provider, so both it and the WebSocket use ring.
     #[allow(

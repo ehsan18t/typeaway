@@ -16,7 +16,7 @@ fn entry() -> Result<AutoLaunch, Error> {
     let exe = std::env::current_exe()?;
     let mut builder = AutoLaunchBuilder::new();
     builder
-        .set_app_name("STT Typer")
+        .set_app_name("Typeaway")
         .set_app_path(&exe.to_string_lossy());
     #[cfg(windows)]
     builder.set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser);
