@@ -23,7 +23,7 @@
 5. **Free-tier honesty.** Under Google's current terms (effective 2026-03-23), content sent on the
    unpaid tier is used by Google to improve its products. Paid use (a project with active
    billing) is not. The user marks each key as free or paid when adding it. While a key is marked
-   free, Settings shows a warning banner saying so. First run opens Settings, so it is seen before
+   free, Settings shows a warning saying so at the top of the Speech service page. First run opens Settings, so it is seen before
    anything is sent.
 6. **Connected only while talking.** The WebSocket opens when a session starts and closes when it
    ends. Sessions are capped at 10 minutes, which is also the API's limit.
@@ -317,6 +317,13 @@ Found while getting there:
 
 Added after the first working build: masked key field, microphone picker, focus check before
 paste, free-tier banner in Settings.
+
+UI pass: Settings follows the system light/dark theme, draws its own title bar, and splits into
+four pages (Speech service, Dictation, Microphone, Shortcuts) with outlined cards. Shortcuts show
+as keycaps. Text fields sit under their label, because the stock side-by-side layout pushes a
+field past the card edge once the description wraps. The pill shows a pulsing dot while
+listening, a spinner while transcribing and a warning icon on messages, and long live text loses
+its start rather than its newest words.
 
 ### Still to run
 Linux X11.

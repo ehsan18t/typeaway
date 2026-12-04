@@ -64,30 +64,32 @@ impl Shortcut {
     fn uses_win(&self) -> bool {
         self.contains(Key::MetaLeft) || self.contains(Key::MetaRight)
     }
+
+    /// Key names in display order, for showing each key on its own.
+    pub fn names(&self) -> impl Iterator<Item = String> {
+        self.0.iter().map(|key| match key {
+            Key::ControlLeft => "Ctrl".into(),
+            Key::ControlRight => "Right Ctrl".into(),
+            Key::AltLeft => "Alt".into(),
+            Key::AltRight => "Right Alt".into(),
+            Key::ShiftLeft => "Shift".into(),
+            Key::ShiftRight => "Right Shift".into(),
+            Key::MetaLeft => "Win".into(),
+            Key::MetaRight => "Right Win".into(),
+            other => {
+                let name = format!("{other:?}");
+                match name.strip_prefix("Digit") {
+                    Some(digit) => digit.into(),
+                    None => name,
+                }
+            }
+        })
+    }
 }
 
 impl fmt::Display for Shortcut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, key) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str("+")?;
-            }
-            match key {
-                Key::ControlLeft => f.write_str("Ctrl"),
-                Key::ControlRight => f.write_str("Right Ctrl"),
-                Key::AltLeft => f.write_str("Alt"),
-                Key::AltRight => f.write_str("Right Alt"),
-                Key::ShiftLeft => f.write_str("Shift"),
-                Key::ShiftRight => f.write_str("Right Shift"),
-                Key::MetaLeft => f.write_str("Win"),
-                Key::MetaRight => f.write_str("Right Win"),
-                other => {
-                    let name = format!("{other:?}");
-                    f.write_str(name.strip_prefix("Digit").unwrap_or(&name))
-                }
-            }?;
-        }
-        Ok(())
+        f.write_str(&self.names().collect::<Vec<_>>().join("+"))
     }
 }
 

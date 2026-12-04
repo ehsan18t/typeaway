@@ -131,10 +131,12 @@ impl Controller {
                 tracing::debug!("settings active; hotkeys paused");
                 self.hotkeys = None;
             }
-            Event::SettingsActive(false) => {
+            // Closing Settings reports this twice: once on deactivation, once on release.
+            Event::SettingsActive(false) if self.hotkeys.is_none() => {
                 tracing::debug!("settings inactive; hotkeys restored");
                 self.apply_hotkeys(cx);
             }
+            Event::SettingsActive(false) => {}
             Event::Interim(text) => {
                 if matches!(self.session, Session::Holding | Session::Toggled) {
                     self.show(State::Listening(text.into()), cx);

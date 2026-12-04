@@ -1,17 +1,23 @@
-use gpui_kit::component::Selectable as _;
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::setting::{
     RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Theme, TitleBar, h_flex,
+    v_flex,
+};
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowOptions, div, px, size,
+    AnyWindowHandle, App, AppContext as _, Axis, Bounds, Context, Entity, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, WeakEntity, Window,
+    WindowBounds, WindowOptions, div, px, size,
 };
 use keytap::{EventKind, Key, Tap};
 
@@ -26,14 +32,11 @@ pub fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(760.), px(560.)),
+            size(px(900.), px(640.)),
             cx,
         ))),
-        titlebar: Some(TitlebarOptions {
-            title: Some("STT Typer Settings".into()),
-            ..TitlebarOptions::default()
-        }),
-        ..WindowOptions::default()
+        window_min_size: Some(size(px(820.), px(520.))),
+        ..TitleBar::window_options()
     };
     let mut microphones = vec![(SharedString::default(), "System default".into())];
     match audio::microphones() {
@@ -43,17 +46,21 @@ pub fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
         Err(err) => tracing::warn!("listing microphones failed: {err}"),
     }
     let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
+        Theme::sync_system_appearance(Some(window), cx);
         cx.new(|cx| {
             // Global hotkeys would swallow the keys the shortcut fields are recording.
             let activation = cx.observe_window_activation(window, |_, window, cx| {
                 cx.global::<Events>()
                     .send(Event::SettingsActive(window.is_window_active()));
             });
+            let appearance = cx.observe_window_appearance(window, |_, window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+            });
             cx.on_release(|_, cx| cx.global::<Events>().send(Event::SettingsActive(false)))
                 .detach();
             SettingsView {
                 microphones,
-                _activation: activation,
+                _subscriptions: [activation, appearance],
             }
         })
     })?;
@@ -61,35 +68,44 @@ pub fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
 }
 
 /// Google's terms (effective 2026-03-23) let it use unpaid-tier content to improve its products.
-const FREE_TIER_NOTICE: &str = "Free tier: Google may use what you dictate to improve its products. \
+const FREE_TIER_NOTICE: &str = "Google may use what you dictate to improve its products. \
      Turn off \"Free tier key\" if billing is enabled on the key's project.";
 
 struct SettingsView {
     /// `(id, name)` pairs, listed once when the window opens.
     microphones: Vec<(SharedString, SharedString)>,
-    _activation: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = Settings::new("settings").page(SettingPage::new("General").groups([
-            service_group(cx.global::<Config>().provider()),
-            dictation_group(),
-            microphone_group(self.microphones.clone()),
-            hotkeys_group(),
-        ]));
+        let config = cx.global::<Config>();
+        let settings = Settings::new("settings")
+            .sidebar_width(px(210.))
+            .with_group_variant(GroupBoxVariant::Outline)
+            .pages([
+                service_page(config.provider(), config.free_tier),
+                dictation_page(),
+                microphone_page(self.microphones.clone()),
+                shortcuts_page(),
+            ]);
         v_flex()
             .size_full()
+            .bg(cx.theme().background)
             .child(
-                Alert::warning("free-tier", FREE_TIER_NOTICE)
-                    .banner()
-                    .visible(cx.global::<Config>().free_tier),
+                TitleBar::new().child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(Icon::new(IconName::Mic).small())
+                        .child("STT Typer Settings"),
+                ),
             )
             .child(div().flex_1().min_h_0().child(settings))
     }
 }
 
-fn service_group(provider: &dyn Provider) -> SettingGroup {
+fn service_page(provider: &dyn Provider, free_tier: bool) -> SettingPage {
     let providers = provider::ALL
         .iter()
         .map(|p| (p.id().into(), p.name().into()))
@@ -99,7 +115,13 @@ fn service_group(provider: &dyn Provider) -> SettingGroup {
         .iter()
         .map(|m| (m.id.into(), m.name.into()))
         .collect();
-    SettingGroup::new().title("Speech service").items([
+    let mut items = Vec::new();
+    if free_tier {
+        items.push(SettingItem::render(|_, _, _| {
+            Alert::warning("free-tier", FREE_TIER_NOTICE).title("Free tier key")
+        }));
+    }
+    items.extend([
         SettingItem::new(
             "Provider",
             SettingField::dropdown(
@@ -119,10 +141,12 @@ fn service_group(provider: &dyn Provider) -> SettingGroup {
                 |value, cx| config::update(cx, |c| c.model = value.into()),
             ),
         ),
-        SettingItem::new("API key", SettingField::render(api_key_input)).description(format!(
-            "{} Stored in the system keychain.",
-            provider.key_hint()
-        )),
+        SettingItem::new("API key", SettingField::render(api_key_input))
+            .description(format!(
+                "{} Stored in the system keychain.",
+                provider.key_hint()
+            ))
+            .layout(Axis::Vertical),
         SettingItem::new(
             "Free tier key",
             SettingField::switch(
@@ -131,72 +155,93 @@ fn service_group(provider: &dyn Provider) -> SettingGroup {
             ),
         )
         .description("Turn this off if billing is enabled on the key's Google Cloud project."),
-    ])
+    ]);
+    SettingPage::new("Speech service")
+        .icon(Icon::new(Lucide::AudioLines))
+        .description("Where your voice is sent to be turned into text.")
+        .group(SettingGroup::new().items(items))
 }
 
-fn dictation_group() -> SettingGroup {
-    SettingGroup::new().title("Dictation").items([
-        SettingItem::new(
-            "Smart formatting",
-            SettingField::switch(
-                |cx| cx.global::<Config>().smart,
-                |on, cx| config::update(cx, |c| c.smart = on),
-            ),
+fn dictation_page() -> SettingPage {
+    SettingPage::new("Dictation")
+        .icon(Icon::new(Lucide::WandSparkles))
+        .description("How the text comes out.")
+        .group(
+            SettingGroup::new().items([
+                SettingItem::new(
+                    "Smart formatting",
+                    SettingField::switch(
+                        |cx| cx.global::<Config>().smart,
+                        |on, cx| config::update(cx, |c| c.smart = on),
+                    ),
+                )
+                .description(
+                    "Removes filler words, handles self-corrections and formats punctuation.",
+                ),
+                SettingItem::new(
+                    "Language",
+                    SettingField::input(
+                        |cx| cx.global::<Config>().language.clone().into(),
+                        |value, cx| config::update(cx, |c| c.language = value.trim().into()),
+                    ),
+                )
+                .description("Leave empty to detect automatically, or enter a code like en-US.")
+                .layout(Axis::Vertical),
+                SettingItem::new(
+                    "Vocabulary",
+                    SettingField::input(
+                        |cx| cx.global::<Config>().vocabulary.clone().into(),
+                        |value, cx| config::update(cx, |c| c.vocabulary = value.into()),
+                    ),
+                )
+                .description("Comma-separated names and terms to recognise.")
+                .layout(Axis::Vertical),
+            ]),
         )
-        .description("Removes filler words, handles self-corrections and formats punctuation."),
-        SettingItem::new(
-            "Language",
-            SettingField::input(
-                |cx| cx.global::<Config>().language.clone().into(),
-                |value, cx| config::update(cx, |c| c.language = value.trim().into()),
-            ),
-        )
-        .description("Leave empty to detect automatically, or enter a code like en-US."),
-        SettingItem::new(
-            "Vocabulary",
-            SettingField::input(
-                |cx| cx.global::<Config>().vocabulary.clone().into(),
-                |value, cx| config::update(cx, |c| c.vocabulary = value.into()),
-            ),
-        )
-        .description("Comma-separated names and terms to recognise."),
-    ])
 }
 
-fn microphone_group(microphones: Vec<(SharedString, SharedString)>) -> SettingGroup {
-    SettingGroup::new()
-        .title("Microphone")
-        .items([SettingItem::new(
+fn microphone_page(microphones: Vec<(SharedString, SharedString)>) -> SettingPage {
+    SettingPage::new("Microphone")
+        .icon(Icon::new(IconName::Mic))
+        .description("The device that records you.")
+        .group(SettingGroup::new().items([SettingItem::new(
             "Input device",
             SettingField::dropdown(
                 microphones,
                 |cx| cx.global::<Config>().microphone.clone().into(),
                 |value, cx| config::update(cx, |c| c.microphone = value.into()),
             ),
-        )])
+        )]))
 }
 
-fn hotkeys_group() -> SettingGroup {
-    SettingGroup::new().title("Hotkeys").items([
-        SettingItem::new(
-            "Hold to talk",
-            hotkey_field(
-                "hold-hotkey",
-                |c| &c.hold_keys,
-                |c, keys| c.hold_keys = keys,
-            ),
+fn shortcuts_page() -> SettingPage {
+    SettingPage::new("Shortcuts")
+        .icon(Icon::new(Lucide::Keyboard))
+        .description("Click a shortcut, press the new keys, then let go. Modifier-only shortcuts like              Ctrl+Win work.")
+        .group(
+            SettingGroup::new().items([
+                SettingItem::new(
+                    "Hold to talk",
+                    hotkey_field(
+                        "hold-hotkey",
+                        |c| &c.hold_keys,
+                        |c, keys| c.hold_keys = keys,
+                    ),
+                )
+                .description(
+                    "Dictate while the keys are held.",
+                ),
+                SettingItem::new(
+                    "Toggle dictation",
+                    hotkey_field(
+                        "toggle-hotkey",
+                        |c| &c.toggle_keys,
+                        |c, keys| c.toggle_keys = keys,
+                    ),
+                )
+                .description("Press once to start, again to stop. Esc cancels."),
+            ]),
         )
-        .description("Click, press the keys, then let go. Ctrl+Win works too."),
-        SettingItem::new(
-            "Toggle dictation",
-            hotkey_field(
-                "toggle-hotkey",
-                |c| &c.toggle_keys,
-                |c, keys| c.toggle_keys = keys,
-            ),
-        )
-        .description("Press once to start and again to stop. Esc cancels."),
-    ])
 }
 
 /// The stock input field can't mask its text, so the key gets its own masked input.
@@ -223,7 +268,7 @@ fn api_key_input(_: &RenderOptions, window: &mut Window, cx: &mut App) -> Input 
         .detach();
         input
     });
-    Input::new(input.read(cx)).mask_toggle().w_64()
+    Input::new(input.read(cx)).mask_toggle().w_full()
 }
 
 fn set_api_key(provider: &dyn Provider, value: &str, cx: &mut App) {
@@ -272,17 +317,24 @@ fn hotkey_field(
         });
         let recorder = state.read(cx);
         let recording = recorder.recording.is_some();
-        let label = match &recorder.error {
-            Some(error) => error.clone(),
-            None if recording => "Press the keys, then let go. Esc cancels.".into(),
-            None => value(cx.global::<Config>()).to_string().into(),
+        let content = match &recorder.error {
+            Some(error) => Label::new(error.clone())
+                .text_color(cx.theme().danger)
+                .into_any_element(),
+            None if recording => Label::new("Press the keys, then let go")
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element(),
+            None => h_flex()
+                .gap_1()
+                .children(value(cx.global::<Config>()).names().map(Kbd::label))
+                .into_any_element(),
         };
         Button::new(id)
-            .label(label)
+            .child(content)
             .outline()
             .selected(recording)
             .tab_stop(false)
-            .w_64()
+            .w_48()
             .on_click(move |_, window, cx| record(&state, set, window, cx))
     })
 }
