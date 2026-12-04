@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, App, Global, SharedString, WindowHandle};
+use interprocess::local_socket::Listener;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -19,7 +20,7 @@ use crate::pill::{self, Pill, State};
 use crate::provider::{self, Outcome, Provider};
 use crate::session::{Command, Input, Session};
 use crate::tray::{Action, Tray};
-use crate::{keys, paste, ui};
+use crate::{instance, keys, paste, ui};
 
 /// How long a message such as an error stays on screen.
 const MESSAGE_DURATION: Duration = Duration::from_secs(4);
@@ -51,7 +52,8 @@ impl Events {
 
 impl Global for Events {}
 
-pub fn start(cx: &mut App) -> anyhow::Result<()> {
+/// `instance` is this copy's claim from [`instance::claim`]; a later launch opens the window.
+pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     keys::init()?;
     let mut config = Config::load()?;
     config.key = keys::load(config.provider().id())?;
@@ -79,6 +81,8 @@ pub fn start(cx: &mut App) -> anyhow::Result<()> {
             tray_events.send(Event::OpenWindow);
         }
     }));
+    let launch_events = events.clone();
+    instance::watch(instance, move || launch_events.send(Event::OpenWindow));
 
     let mut controller = Controller {
         runtime: tokio::runtime::Builder::new_multi_thread()

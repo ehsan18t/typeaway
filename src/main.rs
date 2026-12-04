@@ -6,6 +6,7 @@ mod autostart;
 mod config;
 mod history;
 mod hotkeys;
+mod instance;
 mod keys;
 mod os_window;
 mod paste;
@@ -56,8 +57,12 @@ impl AssetSource for Assets {
     }
 }
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
+    let Some(instance) = instance::claim()? else {
+        tracing::info!("already running, so asked that copy to open its window");
+        return Ok(());
+    };
     // reqwest is built without a crypto provider, so both it and the WebSocket use ring.
     #[allow(
         deprecated,
@@ -70,9 +75,10 @@ fn main() {
         gpui_kit::init(cx);
         ui::init(cx);
         cx.set_quit_mode(QuitMode::Explicit);
-        if let Err(err) = app::start(cx) {
+        if let Err(err) = app::start(cx, instance) {
             tracing::error!("startup failed: {err:#}");
             cx.quit();
         }
     });
+    Ok(())
 }

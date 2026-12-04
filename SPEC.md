@@ -287,6 +287,7 @@ src/
   pill.rs        overlay window
   history.rs     history folder: dictations, WAV recordings, usage totals
   autostart.rs   start with the OS session (auto-launch)
+  instance.rs    one running copy; a second launch opens the first copy's window
   os_window.rs   hide/show native windows (per-platform modules)
   ui.rs          app window: screens, title bar, theme
   ui/
