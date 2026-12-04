@@ -182,29 +182,40 @@ impl Hotkeys {
             return Err(Error::Duplicate(hold));
         }
         let tap = Tap::new()?;
+        tracing::debug!(hold = %hold, toggle = %toggle, "hotkeys started");
         let (stop, stopped) = mpsc::channel();
         let mut matcher = Matcher::new(hold, toggle);
-        thread::spawn(move || {
-            loop {
-                let event = tap.recv_timeout(STOP_POLL);
-                // Check stop before handling an event so dropping Hotkeys never emits a ghost input.
-                if matches!(stopped.try_recv(), Err(TryRecvError::Disconnected)) {
-                    return;
-                }
-                match event {
-                    Ok(event) => {
-                        if let Some(input) = matcher.process(event.kind) {
-                            if matcher.fired_with_win(input) {
-                                mask_start_menu();
+        thread::Builder::new()
+            .name("hotkeys".into())
+            .spawn(move || {
+                loop {
+                    let event = tap.recv_timeout(STOP_POLL);
+                    // Check stop before handling an event so dropping Hotkeys never emits a ghost input.
+                    if matches!(stopped.try_recv(), Err(TryRecvError::Disconnected)) {
+                        return;
+                    }
+                    match event {
+                        Ok(event) => {
+                            if let Some(input) = matcher.process(event.kind) {
+                                if matches!(input, Input::HoldDown | Input::HoldUp | Input::Toggle)
+                                {
+                                    tracing::debug!(?input, "hotkey matched");
+                                }
+                                if matcher.fired_with_win(input) {
+                                    mask_start_menu();
+                                }
+                                on_input(input);
                             }
-                            on_input(input);
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {
+                            tracing::warn!("keyboard tap disconnected unexpectedly");
+                            return;
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-            }
-        });
+            })
+            .expect("spawn hotkeys thread");
         Ok(Self { _stop: stop })
     }
 }

@@ -4,6 +4,7 @@
 //! to open its window.
 
 use std::io;
+use std::thread;
 
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{GenericNamespaced, Listener, ListenerOptions, Stream};
@@ -25,9 +26,21 @@ pub fn claim() -> io::Result<Option<Listener>> {
 
 /// Calls `on_launch` each time another copy is started, until the app exits.
 pub fn watch(listener: Listener, on_launch: impl Fn() + Send + 'static) {
-    std::thread::spawn(move || {
-        for _ in listener.incoming().filter_map(Result::ok) {
-            on_launch();
-        }
-    });
+    thread::Builder::new()
+        .name("instance".into())
+        .spawn(move || {
+            for conn in listener.incoming() {
+                match conn {
+                    Ok(_) => {
+                        tracing::debug!("second instance requested app window");
+                        on_launch();
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "single-instance listener failed");
+                        break;
+                    }
+                }
+            }
+        })
+        .expect("spawn instance thread");
 }
