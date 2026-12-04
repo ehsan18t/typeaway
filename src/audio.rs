@@ -64,6 +64,7 @@ impl Recorder {
     /// `microphone` is an id from [`microphones`], or empty for the system default.
     /// Stream errors are delivered to `on_error` off the real-time audio callback.
     pub fn start_with_error(
+        job_id: u64,
         microphone: &str,
         chunks: UnboundedSender<Chunk>,
         on_error: impl FnOnce(Error) + Send + 'static,
@@ -80,7 +81,7 @@ impl Recorder {
         .ok_or(Error::NoDevice)?;
         let supported = device.default_input_config()?;
         let rate = supported.sample_rate() as usize;
-        let converter = Converter::new(rate, supported.channels(), chunks)?;
+        let converter = Converter::new(job_id, rate, supported.channels(), chunks)?;
 
         let (raw_tx, raw_rx) = mpsc::channel();
         let config = supported.config();
@@ -92,12 +93,23 @@ impl Recorder {
             other => return Err(Error::Format(other)),
         };
 
-        let worker = thread::spawn(move || run_converter(&raw_rx, converter, on_error));
+        let worker = thread::Builder::new()
+            .name("audio-convert".into())
+            .spawn(move || run_converter(&raw_rx, converter, on_error))
+            .expect("spawn audio-convert thread");
         if let Err(err) = stream.play() {
             drop(stream);
             let _ = worker.join();
             return Err(err.into());
         }
+        tracing::debug!(
+            job_id,
+            sample_rate = rate,
+            channels = supported.channels(),
+            format = ?supported.sample_format(),
+            resampled = rate != SAMPLE_RATE,
+            "audio capture started"
+        );
         Ok(Self {
             stream: Some(stream),
             worker: Some(worker),
@@ -145,7 +157,6 @@ fn run_converter(
         match event {
             RawEvent::Samples(samples) => converter.push(&samples),
             RawEvent::Error(err) => {
-                tracing::error!(error = %err, "microphone stream failed");
                 if let Some(cb) = on_error.take() {
                     cb(Error::Device(err));
                 }
@@ -156,11 +167,13 @@ fn run_converter(
 }
 
 struct Converter {
+    job_id: u64,
     channels: usize,
     channel_scale: f32,
     rate: usize,
     chunks: UnboundedSender<Chunk>,
     pcm_pending: Vec<u8>,
+    output_bytes: usize,
     mode: Mode,
 }
 
@@ -188,7 +201,7 @@ impl ResamplerState {
         max_total_frames: usize,
         pcm_pending: &mut Vec<u8>,
         chunks: &UnboundedSender<Chunk>,
-    ) {
+    ) -> usize {
         let input = InterleavedSlice::new(frames, 1, frames.len())
             .expect("slice holds `frames.len()` mono frames");
         let capacity = self.buffer.len();
@@ -206,12 +219,17 @@ impl ResamplerState {
             .len()
             .min(max_total_frames.saturating_sub(self.emitted_frames));
         self.emitted_frames += take;
-        push_pcm(&valid[..take], pcm_pending, chunks);
+        push_pcm(&valid[..take], pcm_pending, chunks)
     }
 }
 
 impl Converter {
-    fn new(rate: usize, channels: u16, chunks: UnboundedSender<Chunk>) -> Result<Self, Error> {
+    fn new(
+        job_id: u64,
+        rate: usize,
+        channels: u16,
+        chunks: UnboundedSender<Chunk>,
+    ) -> Result<Self, Error> {
         let mode = if rate == SAMPLE_RATE {
             Mode::Passthrough
         } else {
@@ -232,11 +250,13 @@ impl Converter {
             }
         };
         Ok(Self {
+            job_id,
             channels: usize::from(channels),
             channel_scale: 1.0 / f32::from(channels),
             rate,
             chunks,
             pcm_pending: Vec::with_capacity(CHUNK_BYTES * 2),
+            output_bytes: 0,
             mode,
         })
     }
@@ -245,7 +265,7 @@ impl Converter {
         match &mut self.mode {
             Mode::Passthrough => {
                 if self.channels == 1 {
-                    push_pcm(samples, &mut self.pcm_pending, &self.chunks);
+                    self.output_bytes += push_pcm(samples, &mut self.pcm_pending, &self.chunks);
                 } else {
                     self.pcm_pending.extend(
                         samples
@@ -253,7 +273,7 @@ impl Converter {
                             .map(|frame| frame.iter().sum::<f32>() * self.channel_scale)
                             .flat_map(sample_to_le_bytes),
                     );
-                    drain_pcm(&mut self.pcm_pending, &self.chunks);
+                    self.output_bytes += drain_pcm(&mut self.pcm_pending, &self.chunks);
                 }
             }
             Mode::Resample { state, mono } => {
@@ -271,7 +291,7 @@ impl Converter {
 
                 while mono.len() >= state.resampler.input_frames_next() {
                     let needed = state.resampler.input_frames_next();
-                    state.process_block(
+                    self.output_bytes += state.process_block(
                         &mono[..needed],
                         None,
                         usize::MAX,
@@ -295,7 +315,7 @@ impl Converter {
                     partial_len: Some(mono.len()),
                     ..Indexing::default()
                 };
-                state.process_block(
+                self.output_bytes += state.process_block(
                     mono,
                     Some(&indexing),
                     expected,
@@ -310,7 +330,7 @@ impl Converter {
                 ..Indexing::default()
             };
             while state.emitted_frames < expected {
-                state.process_block(
+                self.output_bytes += state.process_block(
                     &[],
                     Some(&zero_indexing),
                     expected,
@@ -321,8 +341,14 @@ impl Converter {
         }
 
         if !self.pcm_pending.is_empty() {
+            self.output_bytes += self.pcm_pending.len();
             let _ = self.chunks.send(self.pcm_pending);
         }
+        tracing::debug!(
+            job_id = self.job_id,
+            output_bytes = self.output_bytes,
+            "audio capture finished"
+        );
     }
 }
 
@@ -338,16 +364,19 @@ fn sample_to_le_bytes(sample: f32) -> [u8; 2] {
     ((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).to_le_bytes()
 }
 
-fn push_pcm(samples: &[f32], pcm_pending: &mut Vec<u8>, chunks: &UnboundedSender<Chunk>) {
+fn push_pcm(samples: &[f32], pcm_pending: &mut Vec<u8>, chunks: &UnboundedSender<Chunk>) -> usize {
     pcm_pending.extend(samples.iter().copied().flat_map(sample_to_le_bytes));
-    drain_pcm(pcm_pending, chunks);
+    drain_pcm(pcm_pending, chunks)
 }
 
-fn drain_pcm(pcm_pending: &mut Vec<u8>, chunks: &UnboundedSender<Chunk>) {
+fn drain_pcm(pcm_pending: &mut Vec<u8>, chunks: &UnboundedSender<Chunk>) -> usize {
+    let mut sent = 0;
     while pcm_pending.len() >= CHUNK_BYTES {
         let chunk: Chunk = pcm_pending.drain(..CHUNK_BYTES).collect();
+        sent += chunk.len();
         let _ = chunks.send(chunk);
     }
+    sent
 }
 
 #[cfg(test)]
@@ -447,7 +476,7 @@ mod tests {
     #[test]
     fn flushes_90ms_at_48khz() {
         let (tx, rx) = unbounded_channel();
-        let mut converter = Converter::new(48_000, 1, tx).expect("valid converter");
+        let mut converter = Converter::new(1, 48_000, 1, tx).expect("valid converter");
         let input = sine_wave(48_000, 4_320, 440.0, 0.5);
         for block in input.chunks(480) {
             converter.push(block);
@@ -464,7 +493,7 @@ mod tests {
     #[test]
     fn flushes_199ms_at_48khz_preserving_tail() {
         let (tx, rx) = unbounded_channel();
-        let mut converter = Converter::new(48_000, 2, tx).expect("valid converter");
+        let mut converter = Converter::new(1, 48_000, 2, tx).expect("valid converter");
         // 100 ms silence followed by 99 ms tone in stereo, verifying downmix and tail flush.
         let mut mono = vec![0.0; 4_800];
         mono.extend(sine_wave(48_000, 4_752, 440.0, 0.5));
@@ -489,7 +518,7 @@ mod tests {
     #[test]
     fn passthrough_at_16khz_emits_exact_pcm_without_resampling() {
         let (tx, rx) = unbounded_channel();
-        let mut converter = Converter::new(16_000, 1, tx).expect("valid converter");
+        let mut converter = Converter::new(1, 16_000, 1, tx).expect("valid converter");
         assert!(matches!(converter.mode, Mode::Passthrough));
 
         let input = sine_wave(16_000, 2_000, 440.0, 0.6);
@@ -510,7 +539,7 @@ mod tests {
         let (chunks_tx, mut chunks_rx) = unbounded_channel();
         let (raw_tx, raw_rx) = mpsc::channel();
         let (err_tx, err_rx) = mpsc::channel();
-        let converter = Converter::new(16_000, 1, chunks_tx).expect("valid converter");
+        let converter = Converter::new(1, 16_000, 1, chunks_tx).expect("valid converter");
 
         let worker = std::thread::spawn(move || {
             run_converter(&raw_rx, converter, move |err| {

@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{AnyWindowHandle, App, Global, SharedString, WindowHandle};
 use interprocess::local_socket::Listener;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
+use tracing::Instrument as _;
 use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
@@ -39,7 +40,7 @@ pub enum Event {
     Ended(u64, Outcome),
     MicFailed(u64, audio::Error),
     SessionLimit(u64),
-    Pasted(Result<(), paste::Error>),
+    Pasted(Option<u64>, Result<(), paste::Error>),
     HideMessage(u64),
 }
 
@@ -60,6 +61,7 @@ impl Global for Events {}
 pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     keys::init()?;
     let (mut config, config_warning) = Config::load_or_recover()?;
+    crate::logging::set_debug(config.debug_logging);
     config.key = keys::load(config.provider().id())?;
     let needs_key = config.key.is_none();
     let (mut history, history_warning) = History::load_or_recover()?;
@@ -91,6 +93,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     let mut controller = Controller {
         runtime: tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .thread_name("tokio")
             .enable_all()
             .build()?,
         events,
@@ -105,6 +108,26 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         last: LastDictation::default(),
     };
     controller.apply_hotkeys(cx);
+    {
+        let config = cx.global::<Config>();
+        let provider = config.provider();
+        let model = provider.model(&config.model);
+        tracing::info!(
+            provider = provider.id(),
+            model = model.id,
+            live = model.live,
+            overlay = ?config.overlay,
+            custom_mic = !config.microphone.is_empty(),
+            has_key = !needs_key,
+            keep_history = config.keep_history,
+            save_audio = ?config.save_audio,
+            retention = ?config.history_retention,
+            hold = %config.hold_keys,
+            toggle = %config.toggle_keys,
+            debug_logging = config.debug_logging,
+            "controller started"
+        );
+    }
     if needs_key {
         controller.open_window(cx);
     }
@@ -144,6 +167,7 @@ struct Controller {
 struct ActiveJob {
     id: u64,
     kind: Job,
+    started_at: Instant,
     recorder: Option<Recorder>,
     task: JoinHandle<()>,
     /// Where the current dictation should be pasted; `None` when it wasn't started by a hotkey.
@@ -237,11 +261,14 @@ impl Controller {
             Event::Menu(id) => match self.tray.action(&id) {
                 Some(Action::Open) => self.open_window(cx),
                 Some(Action::PasteLast) => match self.last.text.clone() {
-                    Some(text) => self.paste(text, None),
+                    Some(text) => self.paste(None, text, None),
                     None => self.message("Nothing to paste yet".into(), cx),
                 },
                 Some(Action::Retry) => self.input(Input::Retry, cx),
-                Some(Action::Quit) => cx.quit(),
+                Some(Action::Quit) => {
+                    tracing::info!("quit requested");
+                    cx.quit();
+                }
                 None => {}
             },
             Event::RecordingShortcut(true) => {
@@ -262,8 +289,10 @@ impl Controller {
             Event::Ended(job_id, outcome) => self.ended(job_id, outcome, cx),
             Event::MicFailed(job_id, err) => {
                 let Some(mut job) = self.active.take_if(|j| j.id == job_id) else {
+                    tracing::debug!(job_id, "ignoring stale microphone error");
                     return;
                 };
+                tracing::error!(job_id, error = %err, "microphone stream failed");
                 job.recorder = None;
                 job.task.abort();
                 self.fail(err.to_string(), cx);
@@ -274,8 +303,42 @@ impl Controller {
                     self.hide(cx);
                 }
             }
-            Event::Pasted(Ok(())) => {}
-            Event::Pasted(Err(err)) => self.message(paste_error_message(&err), cx),
+            Event::Pasted(job_id, Ok(())) => {
+                tracing::info!(job_id, outcome = "shortcut_sent", "paste finished");
+            }
+            Event::Pasted(job_id, Err(err)) => {
+                let category = match &err {
+                    paste::Error::Clipboard(_) => "clipboard",
+                    paste::Error::Connect(_) => "input_connect",
+                    paste::Error::Input(_) => "input_send",
+                    paste::Error::WindowChanged => {
+                        tracing::info!(
+                            job_id,
+                            outcome = "clipboard_only",
+                            reason = "window_changed",
+                            "paste skipped; copied to clipboard"
+                        );
+                        return self.message(paste_error_message(&err), cx);
+                    }
+                    paste::Error::Elevated => {
+                        tracing::info!(
+                            job_id,
+                            outcome = "clipboard_only",
+                            reason = "elevated",
+                            "paste skipped; copied to clipboard"
+                        );
+                        return self.message(paste_error_message(&err), cx);
+                    }
+                };
+                tracing::warn!(
+                    job_id,
+                    outcome = "failed",
+                    category,
+                    error = %err,
+                    "paste failed"
+                );
+                self.message(paste_error_message(&err), cx);
+            }
             Event::HideMessage(id) => {
                 if id == self.message_id {
                     self.hide(cx);
@@ -290,6 +353,7 @@ impl Controller {
             Some(Command::Stop) => {
                 // Dropping the recorder closes the audio channel, which ends the turn.
                 if let Some(job) = self.active.as_mut() {
+                    tracing::debug!(job_id = job.id, "stopping recording");
                     job.recorder = None;
                 }
                 // The overlay is only for while the user speaks; the text arrives by pasting.
@@ -297,6 +361,13 @@ impl Controller {
             }
             Some(Command::Abort) => {
                 if let Some(mut job) = self.active.take() {
+                    let elapsed_ms = job.started_at.elapsed().as_millis();
+                    tracing::info!(
+                        job_id = job.id,
+                        kind = ?job.kind,
+                        elapsed_ms,
+                        "job aborted"
+                    );
                     job.recorder = None;
                     job.task.abort();
                 }
@@ -325,19 +396,38 @@ impl Controller {
         let job_id = self.allocate_job_id();
         let (chunks, audio) = mpsc::unbounded_channel();
         let mic_events = self.events.clone();
-        let recorder = match Recorder::start_with_error(
-            &cx.global::<Config>().microphone,
-            chunks,
-            move |err| mic_events.send(Event::MicFailed(job_id, err)),
-        ) {
+        let mic = &cx.global::<Config>().microphone;
+        let custom_mic = !mic.is_empty();
+        let recorder = match Recorder::start_with_error(job_id, mic, chunks, move |err| {
+            mic_events.send(Event::MicFailed(job_id, err));
+        }) {
             Ok(recorder) => recorder,
-            Err(err) => return self.fail(err.to_string(), cx),
+            Err(err) => {
+                tracing::warn!(
+                    job_id,
+                    custom_mic,
+                    error = %err,
+                    "microphone failed to start"
+                );
+                return self.fail(err.to_string(), cx);
+            }
         };
         let target = paste::Target::focused();
-        let task = self.spawn_transcribe(job_id, provider, request, audio);
+        tracing::info!(
+            job_id,
+            kind = ?Job::Dictation,
+            provider = provider.id(),
+            model = request.model,
+            smart = request.smart,
+            vocab_count = request.vocabulary.len(),
+            has_target = target.is_some(),
+            "job started"
+        );
+        let task = self.spawn_transcribe(job_id, Job::Dictation, provider, request, audio);
         self.active = Some(ActiveJob {
             id: job_id,
             kind: Job::Dictation,
+            started_at: Instant::now(),
             recorder: Some(recorder),
             task,
             target,
@@ -367,7 +457,14 @@ impl Controller {
                 self.session.handle(Input::Retry);
                 self.retry(&audio, Job::RetryEntry(id), cx);
             }
-            Err(err) => self.message(format!("Can't read the recording: {err}"), cx),
+            Err(err) => {
+                tracing::warn!(
+                    entry_id = id,
+                    error = %err,
+                    "failed to read saved recording for retry"
+                );
+                self.message(format!("Can't read the recording: {err}"), cx);
+            }
         }
     }
 
@@ -381,10 +478,21 @@ impl Controller {
             chunks.send(chunk.to_vec()).ok();
         }
         drop(chunks);
-        let task = self.spawn_transcribe(job_id, provider, request, audio);
+        tracing::info!(
+            job_id,
+            kind = ?job,
+            provider = provider.id(),
+            model = request.model,
+            smart = request.smart,
+            vocab_count = request.vocabulary.len(),
+            has_target = false,
+            "job started"
+        );
+        let task = self.spawn_transcribe(job_id, job, provider, request, audio);
         self.active = Some(ActiveJob {
             id: job_id,
             kind: job,
+            started_at: Instant::now(),
             recorder: None,
             task,
             target: None,
@@ -400,6 +508,10 @@ impl Controller {
         let config = cx.global::<Config>();
         let provider = config.provider();
         let Some(key) = config.key.clone() else {
+            tracing::warn!(
+                provider = provider.id(),
+                "dictation blocked: no API key configured"
+            );
             let message = format!("Add your {} API key in Settings", provider.name());
             self.fail(message, cx);
             return None;
@@ -417,23 +529,36 @@ impl Controller {
     fn spawn_transcribe(
         &self,
         job_id: u64,
+        kind: Job,
         provider: &'static dyn Provider,
         request: provider::Request,
         audio: UnboundedReceiver<Chunk>,
     ) -> JoinHandle<()> {
         let events = self.events.clone();
-        self.runtime.spawn(async move {
-            let interim = events.clone();
-            let on_interim = Box::new(move |text| interim.send(Event::Interim(job_id, text)));
-            let outcome = provider::transcribe(provider, request, audio, on_interim).await;
-            events.send(Event::Ended(job_id, outcome));
-        })
+        let span = tracing::info_span!(
+            "job",
+            job_id,
+            kind = ?kind,
+            provider = provider.id(),
+            model = request.model
+        );
+        self.runtime.spawn(
+            async move {
+                let interim = events.clone();
+                let on_interim = Box::new(move |text| interim.send(Event::Interim(job_id, text)));
+                let outcome = provider::transcribe(provider, request, audio, on_interim).await;
+                events.send(Event::Ended(job_id, outcome));
+            }
+            .instrument(span),
+        )
     }
 
     fn ended(&mut self, job_id: u64, outcome: Outcome, cx: &mut App) {
         let Some(job) = take_if_ended(&mut self.session, &mut self.active, job_id) else {
+            tracing::debug!(job_id, "ignoring stale transcription result");
             return;
         };
+        let elapsed_ms = job.started_at.elapsed().as_millis();
         #[allow(
             clippy::cast_precision_loss,
             reason = "recordings are far below 2^52 bytes"
@@ -446,17 +571,22 @@ impl Controller {
                     self.last.entry = None;
                     self.last.counted = false;
                 }
+                tracing::info!(
+                    job_id,
+                    kind = ?job.kind,
+                    empty = true,
+                    audio_secs = seconds,
+                    elapsed_ms,
+                    "job ended"
+                );
                 return self.message("Didn't catch anything".into(), cx);
             }
             Ok(text) => Ok(text),
-            Err(err) => {
-                tracing::warn!("transcription failed: {err}");
-                Err(err.to_string())
-            }
+            Err(err) => Err((err.category(), err.to_string())),
         };
         let transcript = match &result {
             Ok(text) => Transcript::Text(text.clone()),
-            Err(err) => Transcript::Failed(err.clone()),
+            Err((_, msg)) => Transcript::Failed(msg.clone()),
         };
         let recorded_id = match self.last.action_for(job.kind) {
             HistoryAction::Record => history::record(cx, transcript, &outcome.audio, seconds),
@@ -471,9 +601,18 @@ impl Controller {
                 .apply_outcome(job.kind, result.is_ok(), outcome.audio, recorded_id);
         match result {
             Ok(text) => {
+                tracing::info!(
+                    job_id,
+                    kind = ?job.kind,
+                    empty = false,
+                    audio_secs = seconds,
+                    elapsed_ms,
+                    word_count = text.split_whitespace().count(),
+                    "job ended"
+                );
                 self.last.text = Some(text.clone());
                 if !matches!(job.kind, Job::RetryEntry(_)) {
-                    self.paste(text, job.target);
+                    self.paste(Some(job.id), text, job.target);
                 }
                 if job.limit_hit {
                     self.message("Session limit reached".into(), cx);
@@ -481,12 +620,21 @@ impl Controller {
                     self.hide(cx);
                 }
             }
-            Err(err) => {
+            Err((category, err)) => {
                 let has_saved_audio = retryable_id.is_some_and(|id| {
                     cx.global::<History>()
                         .entries()
                         .any(|e| e.id == id && e.has_audio)
                 });
+                tracing::warn!(
+                    job_id,
+                    kind = ?job.kind,
+                    category,
+                    audio_secs = seconds,
+                    elapsed_ms,
+                    saved_audio = has_saved_audio,
+                    "transcription failed"
+                );
                 let message = if has_saved_audio {
                     format!("{err} · You can retry it from History")
                 } else {
@@ -502,19 +650,24 @@ impl Controller {
         self.message(message, cx);
     }
 
-    fn paste(&self, text: String, target: Option<paste::Target>) {
+    fn paste(&self, job_id: Option<u64>, text: String, target: Option<paste::Target>) {
         let events = self.events.clone();
-        thread::spawn(move || events.send(Event::Pasted(paste::paste(&text, target))));
+        thread::spawn(move || {
+            events.send(Event::Pasted(job_id, paste::paste(job_id, &text, target)));
+        });
     }
 
     fn show(&mut self, state: State, cx: &mut App) {
         self.message_id += 1;
-        match self.pill {
-            Some(handle) => pill::set(handle, state, cx),
-            None => match pill::open(state, cx) {
-                Ok(handle) => self.pill = Some(handle),
-                Err(err) => tracing::error!("can't show the overlay: {err:#}"),
-            },
+        if let Some(handle) = self.pill {
+            if pill::set(handle, state.clone(), cx) {
+                return;
+            }
+            self.pill = None;
+        }
+        match pill::open(state, cx) {
+            Ok(handle) => self.pill = Some(handle),
+            Err(err) => tracing::error!("can't show the overlay: {err:#}"),
         }
     }
 
@@ -530,8 +683,10 @@ impl Controller {
     }
 
     fn hide(&mut self, cx: &mut App) {
-        if let Some(handle) = self.pill {
-            pill::hide(handle, cx);
+        if let Some(handle) = self.pill
+            && !pill::hide(handle, cx)
+        {
+            self.pill = None;
         }
     }
 
@@ -547,7 +702,10 @@ impl Controller {
         );
         match started {
             Ok(hotkeys) => self.hotkeys = Some(hotkeys),
-            Err(err) => self.message(err.to_string(), cx),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to start global hotkeys");
+                self.message(err.to_string(), cx);
+            }
         }
     }
 
@@ -595,6 +753,8 @@ fn paste_error_message(err: &paste::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use tokio::sync::oneshot;
 
     use super::{
@@ -613,6 +773,7 @@ mod tests {
         let job = ActiveJob {
             id,
             kind: Job::Dictation,
+            started_at: Instant::now(),
             recorder: None,
             task,
             target: None,

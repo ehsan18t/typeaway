@@ -10,7 +10,13 @@ pub fn set_unrecorded(clipboard: &mut Clipboard, text: &str) -> Result<(), arboa
 
 // TODO(M2): Wayland can't report the focused window; this only sees XWayland windows.
 pub fn focused_window() -> Option<usize> {
-    let (connection, screen) = x11rb::connect(None).ok()?;
+    let (connection, screen) = match x11rb::connect(None) {
+        Ok(conn) => conn,
+        Err(err) => {
+            tracing::debug!(error = %err, "x11rb connection unavailable");
+            return None;
+        }
+    };
     let root = connection.setup().roots[screen].root;
     let active = connection
         .intern_atom(true, b"_NET_ACTIVE_WINDOW")
@@ -31,8 +37,12 @@ pub fn focused_window() -> Option<usize> {
 }
 
 pub fn modifiers_held() -> bool {
-    let Ok((connection, screen)) = x11rb::connect(None) else {
-        return false;
+    let (connection, screen) = match x11rb::connect(None) {
+        Ok(conn) => conn,
+        Err(err) => {
+            tracing::debug!(error = %err, "x11rb connection unavailable");
+            return false;
+        }
     };
     let root = connection.setup().roots[screen].root;
     let Ok(cookie) = connection.query_pointer(root) else {

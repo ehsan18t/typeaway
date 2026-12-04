@@ -126,19 +126,27 @@ pub fn open(state: State, cx: &mut App) -> anyhow::Result<WindowHandle<Pill>> {
 }
 
 /// Shows `state`, bringing the pill back if it was hidden.
-pub fn set(handle: WindowHandle<Pill>, state: State, cx: &mut App) {
-    handle
-        .update(cx, |pill, window, cx| {
-            pill.state = state;
-            os_window::show_inactive(window);
-            cx.notify();
-        })
-        .ok();
+pub fn set(handle: WindowHandle<Pill>, state: State, cx: &mut App) -> bool {
+    match handle.update(cx, |pill, window, cx| {
+        pill.state = state;
+        os_window::show_inactive(window);
+        cx.notify();
+    }) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(error = %err, "overlay pill handle is stale");
+            false
+        }
+    }
 }
 
 /// Hides the pill; it is reused for the next dictation rather than recreated.
-pub fn hide(handle: WindowHandle<Pill>, cx: &mut App) {
-    handle
-        .update(cx, |_, window, _| os_window::hide(window))
-        .ok();
+pub fn hide(handle: WindowHandle<Pill>, cx: &mut App) -> bool {
+    match handle.update(cx, |_, window, _| os_window::hide(window)) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(error = %err, "overlay pill handle is stale");
+            false
+        }
+    }
 }

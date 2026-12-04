@@ -40,6 +40,7 @@ impl Target {
 }
 
 struct PasteRequest {
+    job_id: Option<u64>,
     text: String,
     target: Option<Target>,
     reply: mpsc::SyncSender<Result<(), Error>>,
@@ -47,7 +48,10 @@ struct PasteRequest {
 
 static PASTE_TX: LazyLock<mpsc::Sender<PasteRequest>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || worker_loop(&rx));
+    thread::Builder::new()
+        .name("paste".into())
+        .spawn(move || worker_loop(&rx))
+        .expect("spawn paste thread");
     tx
 });
 
@@ -55,10 +59,11 @@ static PASTE_TX: LazyLock<mpsc::Sender<PasteRequest>> = LazyLock::new(|| {
 /// then restores the previous clipboard text. If focus
 /// moved away from `target`, the text is only copied, so it never lands in the wrong window.
 /// Blocks for a few hundred milliseconds, so call it off the UI thread.
-pub fn paste(text: &str, target: Option<Target>) -> Result<(), Error> {
+pub fn paste(job_id: Option<u64>, text: &str, target: Option<Target>) -> Result<(), Error> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     PASTE_TX
         .send(PasteRequest {
+            job_id,
             text: text.to_owned(),
             target,
             reply: reply_tx,
@@ -80,7 +85,9 @@ fn run_worker(
     mut handler: impl FnMut(&str, Option<Target>) -> Result<(), Error>,
 ) {
     while let Ok(req) = rx.recv() {
-        let _ = req.reply.send(handler(&req.text, req.target));
+        let result = tracing::info_span!("paste", job_id = req.job_id)
+            .in_scope(|| handler(&req.text, req.target));
+        let _ = req.reply.send(result);
     }
 }
 
@@ -89,10 +96,21 @@ fn paste_with_clipboard(
     text: &str,
     target: Option<Target>,
 ) -> Result<(), Error> {
+    let started = Instant::now();
     // A modifier still held from the hotkey would turn Ctrl+V into another shortcut.
-    let deadline = Instant::now() + MODIFIER_WAIT_LIMIT;
+    let deadline = started + MODIFIER_WAIT_LIMIT;
+    let mut waited = false;
     while platform::modifiers_held() && Instant::now() < deadline {
+        waited = true;
         thread::sleep(Duration::from_millis(10));
+    }
+    if platform::modifiers_held() {
+        tracing::warn!("modifier wait hit 2 s limit; pasting anyway");
+    } else if waited {
+        tracing::debug!(
+            wait_ms = started.elapsed().as_millis(),
+            "waited for modifiers to release"
+        );
     }
 
     if let Some(target) = target
@@ -118,14 +136,21 @@ fn paste_with_clipboard(
     release?;
 
     thread::sleep(RESTORE_DELAY);
+    let mut restored = false;
     if let Some(previous) = previous {
         let current = clipboard.as_mut().and_then(|cb| cb.get_text().ok());
-        if should_restore(current.as_deref(), text)
-            && let Err(err) = set_clipboard(clipboard, &previous, true)
-        {
-            tracing::warn!(%err, "failed to restore previous clipboard text");
+        if should_restore(current.as_deref(), text) {
+            match set_clipboard(clipboard, &previous, true) {
+                Ok(()) => restored = true,
+                Err(err) => tracing::warn!(%err, "failed to restore previous clipboard text"),
+            }
         }
     }
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis(),
+        restored,
+        "paste sequence finished"
+    );
     Ok(())
 }
 
@@ -148,9 +173,10 @@ fn set_clipboard(
     } else {
         cb.set_text(text)
     };
-    if result.is_err() {
+    if let Err(ref err) = result {
         *clipboard = None;
         if was_cached {
+            tracing::debug!(error = %err, "cached clipboard failed; retrying with fresh handle");
             return set_clipboard(clipboard, text, unrecorded);
         }
     }
@@ -210,6 +236,7 @@ mod tests {
                 thread::spawn(move || {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                     tx.send(PasteRequest {
+                        job_id: Some(1),
                         text: item.to_owned(),
                         target: Some(Target(1)),
                         reply: reply_tx,
