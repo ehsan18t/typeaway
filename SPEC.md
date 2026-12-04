@@ -99,8 +99,9 @@ doesn't work on Linux), **Slint / iced** (no advantage here over gpui-kit's comp
 
 | Use | Model ID | API | Notes |
 |---|---|---|---|
-| Dictation (default) | `gemini-3.5-transcribe-live` | Live API, WebSocket (`BidiGenerateContent`, `v1beta`) | GA. Input: raw 16-bit PCM, 16 kHz, mono, little-endian (`audio/pcm;rate=16000`), sent in ~100 ms chunks. Interim text arrives in `interimInputTranscription`, final text in `inputTranscription`. Up to 10 minutes of streaming per session. |
-| Retry / later batch | `gemini-3.5-transcribe` | Interactions API (`POST /v1beta/interactions`) | GA. Up to 1 hour of audio. Not needed for the MVP. |
+| Dictation, text as you speak | `gemini-3.5-transcribe-live` | Live API, WebSocket (`BidiGenerateContent`, `v1beta`) | GA. Input: raw 16-bit PCM, 16 kHz, mono, little-endian (`audio/pcm;rate=16000`), sent in ~100 ms chunks. Interim text arrives in `interimInputTranscription`, final text in `inputTranscription`. Up to 10 minutes of streaming per session. |
+| Dictation (default) | `gemini-3.5-transcribe` | `POST /v1beta/models/{model}:generateContent`, key in `x-goog-api-key` | Stable. The whole recording is sent as inline `audio/wav` once the user stops. Settings go in `generationConfig.audioTranscriptionConfig` (`mode`, `languageCodes`, `customVocabulary`), the same as the Live model's. 7 s of speech took about 5 s. |
+| Dictation, other models | `gemini-3.5-flash-lite`, `gemini-3.6-flash`, `gemini-3.8-flash` | `generateContent` with a transcription prompt | Stable general models. Smart/verbatim, language and vocabulary go in the prompt, and `thinkingConfig.thinkingLevel` is set to their lowest level. Flash-Lite took about 4 s for the same 7 s clip, while the Flash models took 45-50 s even at their lowest level, so Settings labels them slow. |
 | Translate-to-type | `gemini-4-live-translate` | Live API, WebSocket | Stable, released 2026-12-02. Speech-to-speech: it always produces translated audio. We turn on `outputAudioTranscription` and use only the text. Target language: `translationConfig.targetLanguageCode`. Source language is detected automatically. |
 
 Features we get from the API instead of building them:
@@ -147,8 +148,11 @@ Any failure goes to `Error`. The overlay shows the message, and the audio and an
 for **Retry** / **Paste last**.
 
 ### Overlay, sounds, tray
-- **Overlay:** a small pill at the bottom of the screen showing listening / processing / error and
-  the live text. It must never take focus, or the paste lands in the wrong place.
+- **Overlay:** a small pill at the bottom of the screen, shown only while the user speaks. Setting:
+  Off, Status only ("Listening…"), or Live text (with a live model; otherwise like Status). It
+  hides as soon as speaking stops. Results arrive by pasting, and errors and "Didn't catch
+  anything" show in it either way. It must never take focus, or the paste lands in the wrong
+  place.
 - **Sounds:** short start, stop and error sounds, on by default.
 - **Tray:** the app icon. Left click opens the window; right click shows Open, Paste last, Retry,
   Quit.
@@ -163,8 +167,8 @@ tray (GPUI keeps working for minimized windows and leaks memory for destroyed on
   recording was saved) and Remove (with its recording). Failed dictations are kept too, so they
   can be retried. Clear all asks first. Usage totals are kept even with history off, as numbers
   only.
-- **Settings** (its own sidebar): General (start with Windows), Speech service (provider, model,
-  key, free tier), Dictation, Microphone, Shortcuts, History settings (save transcripts, save
+- **Settings** (its own sidebar): General (overlay, start with Windows), Speech service (provider,
+  model, key, free tier), Dictation, Microphone, Shortcuts, History (save transcripts, save
   recordings, how long, open folder, clear). Still to add: key test, level meter, paste method.
 - **Theme:** always dark, `assets/theme.json` on top of gpui-kit's dark defaults, with the icon's
   violet as the accent.
@@ -233,7 +237,7 @@ and cleared on quit.
 | Keys | `keyring-core` + `windows-native-keyring-store` / `dbus-secret-service-keyring-store` | 1.1.0 / 1.1.0 / 1.1.0 |
 | Async runtime (network) | `tokio` | 1.54.1 |
 | WebSocket | `tokio-tungstenite` with rustls | 0.30.0 |
-| HTTP (key test, batch later) | `reqwest` with rustls | 0.13.5 |
+| HTTP (batch transcription) | `reqwest` (`rustls-no-provider`, `json`), sharing the ring provider installed in `main` | 0.13.5 |
 | Channels between threads | `tokio::sync::mpsc` (works from any thread, awaited by GPUI) | — |
 | Microphone | `cpal` | 0.18.2 |
 | Resample to 16 kHz | `rubato` | 5.1.0 |

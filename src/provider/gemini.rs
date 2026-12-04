@@ -1,4 +1,5 @@
-//! Gemini Live API client, using push-to-talk activity signals.
+//! Gemini: the Live API for text while you speak (push-to-talk activity signals), and
+//! `generateContent` for transcribing the whole recording once you stop.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -13,8 +14,32 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use super::{Model, OnInterim, Provider, Request};
-use crate::audio::Chunk;
+use crate::audio::{self, Chunk};
 
+const LIVE_MODEL: &str = "gemini-3.5-transcribe-live";
+
+/// The first is the default: it transcribes the whole recording once the user stops. A 7 s clip
+/// took about 5 s with Transcribe and 4 s with Flash-Lite, but 45-50 s with the Flash models even
+/// at their lowest thinking level (free tier, 2026-12-04), hence their labels.
+static MODELS: &[Model] = &[
+    model("gemini-3.5-transcribe", "Gemini 3.5 Transcribe", false),
+    model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", false),
+    model("gemini-3.6-flash", "Gemini 3.6 Flash (slow)", false),
+    model("gemini-3.8-flash", "Gemini 3.8 Flash (slow)", false),
+    model(
+        LIVE_MODEL,
+        "Gemini 3.5 Transcribe Live (text as you speak)",
+        true,
+    ),
+];
+
+const fn model(id: &'static str, name: &'static str, live: bool) -> Model {
+    Model { id, name, live }
+}
+/// The dedicated transcription model; other non-live models are general and get a prompt.
+const TRANSCRIBE_MODEL: &str = "gemini-3.5-transcribe";
+
+const REST_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 pub struct Gemini;
@@ -33,10 +58,7 @@ impl Provider for Gemini {
     }
 
     fn models(&self) -> &'static [Model] {
-        &[Model {
-            id: "gemini-3.5-transcribe-live",
-            name: "Gemini 3.5 Transcribe (live)",
-        }]
+        MODELS
     }
 
     fn transcribe(
@@ -45,7 +67,14 @@ impl Provider for Gemini {
         audio: UnboundedReceiver<Chunk>,
         on_interim: OnInterim,
     ) -> BoxFuture<'static, Result<String, super::Error>> {
-        async move { Ok(run(&request, audio, &on_interim).await?) }.boxed()
+        async move {
+            Ok(if request.model == LIVE_MODEL {
+                run(&request, audio, &on_interim).await?
+            } else {
+                batch(&request, audio).await?
+            })
+        }
+        .boxed()
     }
 }
 
@@ -61,6 +90,8 @@ pub enum Error {
     Closed(String),
     #[error("unexpected reply from Gemini: {0}")]
     Protocol(#[from] serde_json::Error),
+    #[error("can't reach Gemini: {0}")]
+    Http(#[from] reqwest::Error),
 }
 
 async fn run(
@@ -116,17 +147,145 @@ async fn run(
     Ok(transcript.into_text())
 }
 
+/// Sends the whole recording once the user stops talking.
+async fn batch(request: &Request, mut audio: UnboundedReceiver<Chunk>) -> Result<String, Error> {
+    let mut pcm = Vec::new();
+    while let Some(chunk) = audio.recv().await {
+        pcm.extend_from_slice(&chunk);
+    }
+    if pcm.is_empty() {
+        return Ok(String::new());
+    }
+    let response = reqwest::Client::new()
+        .post(format!("{REST_URL}/{}:generateContent", request.model))
+        .header("x-goog-api-key", request.key.expose())
+        .json(&batch_body(request, &pcm))
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.bytes().await?;
+    if !status.is_success() {
+        let message = serde_json::from_slice::<ErrorReply>(&body)
+            .map_or_else(|_| status.to_string(), |reply| reply.error.message);
+        return Err(Error::Refused(message));
+    }
+    Ok(serde_json::from_slice::<GenerateReply>(&body)?.into_text())
+}
+
+fn batch_body(request: &Request, pcm: &[u8]) -> Value {
+    let recording = json!({
+        "inlineData": { "mimeType": "audio/wav", "data": BASE64.encode(audio::wav(pcm)) }
+    });
+    if request.model == TRANSCRIBE_MODEL {
+        json!({
+            "contents": [{ "parts": [recording] }],
+            "generationConfig": { "audioTranscriptionConfig": transcription_config(request) },
+        })
+    } else {
+        // General models think by default, which only adds seconds to a transcription.
+        let thinking = if request.model == "gemini-3.8-flash" {
+            "low"
+        } else {
+            "minimal"
+        };
+        json!({
+            "contents": [{ "parts": [{ "text": prompt(request) }, recording] }],
+            "generationConfig": {
+                "temperature": 0,
+                "thinkingConfig": { "thinkingLevel": thinking },
+            },
+        })
+    }
+}
+
+/// The dedicated transcription models take these settings as config; general models get a prompt.
+fn transcription_config(request: &Request) -> Value {
+    json!({
+        "mode": if request.smart { "SMART" } else { "VERBATIM" },
+        "languageCodes": request.language.as_slice(),
+        "customVocabulary": request.vocabulary,
+    })
+}
+
+fn prompt(request: &Request) -> String {
+    let mut prompt = String::from(
+        "Transcribe the speech in this recording. Reply with the transcript only, with no introduction or commentary. If nobody speaks, reply with nothing.",
+    );
+    prompt.push_str(if request.smart {
+        " Clean it up: drop filler words and false starts, apply the speaker's self-corrections, and punctuate and capitalise it properly."
+    } else {
+        " Keep every word as spoken, including filler words."
+    });
+    if let Some(language) = &request.language {
+        prompt += &[" The speech is in ", language, "."].concat();
+    }
+    if !request.vocabulary.is_empty() {
+        let terms = request.vocabulary.join(", ");
+        prompt += &[" These names and terms may come up: ", &terms, "."].concat();
+    }
+    prompt
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorReply {
+    error: ErrorDetail,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorDetail {
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateReply {
+    #[serde(default)]
+    candidates: Vec<Candidate>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Candidate {
+    /// Missing when the model returns nothing, e.g. for silence.
+    content: Option<CandidateContent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CandidateContent {
+    #[serde(default)]
+    parts: Vec<Part>,
+}
+
+/// General models answer with `text`; the transcription model with `audioTranscription`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Part {
+    text: Option<String>,
+    audio_transcription: Option<Transcription>,
+}
+
+impl GenerateReply {
+    fn into_text(self) -> String {
+        let parts = self
+            .candidates
+            .into_iter()
+            .next()
+            .and_then(|candidate| candidate.content)
+            .map(|content| content.parts)
+            .unwrap_or_default();
+        let text: String = parts
+            .into_iter()
+            .filter_map(|part| part.audio_transcription.map(|t| t.text).or(part.text))
+            .collect();
+        text.trim().to_owned()
+    }
+}
+
 fn setup(request: &Request) -> Value {
     json!({
         "setup": {
             "model": format!("models/{}", request.model),
             "generationConfig": { "responseModalities": ["TEXT"] },
             "realtimeInputConfig": { "automaticActivityDetection": { "disabled": true } },
-            "inputAudioTranscription": {
-                "mode": if request.smart { "SMART" } else { "VERBATIM" },
-                "languageCodes": request.language.as_slice(),
-                "customVocabulary": request.vocabulary,
-            },
+            "inputAudioTranscription": transcription_config(request),
         }
     })
 }
@@ -241,7 +400,40 @@ impl Transcript {
 
 #[cfg(test)]
 mod tests {
-    use super::{ServerMessage, Transcript};
+    use super::{GenerateReply, ServerMessage, Transcript, prompt};
+    use crate::keys::ApiKey;
+    use crate::provider::Request;
+
+    fn reply(json: &str) -> String {
+        serde_json::from_str::<GenerateReply>(json)
+            .expect("valid test reply")
+            .into_text()
+    }
+
+    #[test]
+    fn reads_both_reply_shapes_and_empty_replies() {
+        let general = r#"{"candidates":[{"content":{"parts":[{"text":" Hello there. "}]}}]}"#;
+        let transcribe =
+            r#"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"Hi."}}]}}]}"#;
+        assert_eq!(reply(general), "Hello there.");
+        assert_eq!(reply(transcribe), "Hi.");
+        assert_eq!(reply(r#"{"candidates":[{"finishReason":"STOP"}]}"#), "");
+    }
+
+    #[test]
+    fn prompt_carries_language_and_vocabulary() {
+        let request = Request {
+            key: ApiKey::new(String::new()),
+            model: "gemini-3.8-flash",
+            smart: false,
+            language: Some("de-DE".into()),
+            vocabulary: vec!["Alice".into(), "GPUI".into()],
+        };
+        let prompt = prompt(&request);
+        assert!(prompt.contains("including filler words"));
+        assert!(prompt.contains("The speech is in de-DE."));
+        assert!(prompt.contains("may come up: Alice, GPUI."));
+    }
 
     const INTERIM: &str = r#"{"serverContent":{"interimInputTranscription":{"text":"Hel"}}}"#;
     const END: &str =

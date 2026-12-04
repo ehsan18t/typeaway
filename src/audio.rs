@@ -129,9 +129,50 @@ fn to_pcm(samples: &[f32]) -> Chunk {
         .collect()
 }
 
+/// Bytes before the samples in a [`wav`] file.
+pub const WAV_HEADER: usize = 44;
+
+/// Wraps 16 kHz mono 16-bit PCM in a WAV header, so recordings open in any player.
+pub fn wav(pcm: &[u8]) -> Vec<u8> {
+    #[allow(clippy::cast_possible_truncation, reason = "16 kHz fits a u32")]
+    const RATE: u32 = SAMPLE_RATE as u32;
+    let len = u32::try_from(pcm.len()).expect("recordings are capped well below 4 GB");
+    let mut out = Vec::with_capacity(WAV_HEADER + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    out.extend_from_slice(&RATE.to_le_bytes());
+    out.extend_from_slice(&(RATE * 2).to_le_bytes()); // bytes per second
+    out.extend_from_slice(&2_u16.to_le_bytes()); // bytes per frame
+    out.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::to_pcm;
+    use super::{WAV_HEADER, to_pcm, wav};
+
+    #[test]
+    fn wav_header_describes_the_pcm() {
+        let file = wav(&[1, 2, 3, 4]);
+        assert_eq!(file.len(), WAV_HEADER + 4);
+        assert_eq!(&file[..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(file[4..8].try_into().expect("4 bytes")),
+            40
+        );
+        assert_eq!(
+            u32::from_le_bytes(file[24..28].try_into().expect("4 bytes")),
+            16_000
+        );
+        assert_eq!(&file[WAV_HEADER..], [1, 2, 3, 4]);
+    }
 
     #[test]
     fn pcm_is_little_endian_and_clamped() {

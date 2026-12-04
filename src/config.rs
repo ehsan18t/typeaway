@@ -23,6 +23,30 @@ pub enum Error {
     Serialize(#[from] toml::ser::Error),
 }
 
+/// What the overlay shows while the user speaks. It hides once they stop; errors show either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Overlay {
+    Off,
+    /// "Listening…" only.
+    Status,
+    /// The words as they are recognised, with a live model; otherwise like `Status`.
+    #[default]
+    Live,
+}
+
+impl Overlay {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Status, Self::Live];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Status => "Status only",
+            Self::Live => "Live text",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -40,6 +64,7 @@ pub struct Config {
     pub free_tier: bool,
     /// Device id from `audio::microphones`, or empty for the system default.
     pub microphone: String,
+    pub overlay: Overlay,
     /// Whether dictations are written to the history file.
     pub keep_history: bool,
     pub save_audio: SaveAudio,
@@ -63,6 +88,7 @@ impl Default for Config {
             vocabulary: String::new(),
             free_tier: true,
             microphone: String::new(),
+            overlay: Overlay::default(),
             keep_history: true,
             save_audio: SaveAudio::default(),
             history_retention: Retention::default(),

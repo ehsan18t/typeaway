@@ -41,6 +41,8 @@ impl dyn Provider {
 pub struct Model {
     pub id: &'static str,
     pub name: &'static str,
+    /// Streams text while the user speaks; otherwise the whole recording is sent at the end.
+    pub live: bool,
 }
 
 pub type OnInterim = Box<dyn Fn(String) + Send + Sync>;

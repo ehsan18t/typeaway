@@ -53,10 +53,10 @@ fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1040.), px(720.)),
+            size(px(880.), px(620.)),
             cx,
         ))),
-        window_min_size: Some(size(px(820.), px(560.))),
+        window_min_size: Some(size(px(760.), px(520.))),
         ..TitleBar::window_options()
     };
     let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
@@ -236,10 +236,10 @@ fn page(content: impl IntoElement) -> AnyElement {
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(880.))
+                .max_w(px(760.))
                 .mx_auto()
-                .px_8()
-                .py_8()
+                .px_6()
+                .py_6()
                 .child(content),
         )
         .into_any_element()

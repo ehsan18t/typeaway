@@ -58,6 +58,14 @@ impl AssetSource for Assets {
 
 fn main() {
     tracing_subscriber::fmt::init();
+    // reqwest is built without a crypto provider, so both it and the WebSocket use ring.
+    #[allow(
+        deprecated,
+        reason = "ring lacks post-quantum key exchange; moving to aws-lc-rs is a separate change"
+    )]
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("nothing installs a crypto provider before this");
     gpui_kit::application().with_assets(Assets).run(|cx| {
         gpui_kit::init(cx);
         ui::init(cx);

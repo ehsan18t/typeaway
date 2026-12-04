@@ -13,6 +13,7 @@ use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
+use crate::audio;
 use crate::config::Config;
 
 #[derive(Debug, thiserror::Error)]
@@ -199,7 +200,7 @@ impl History {
     /// The recording of entry `id`, as 16 kHz mono PCM.
     pub fn audio(&self, id: u64) -> io::Result<Vec<u8>> {
         let mut wav = fs::read(self.audio_path(id))?;
-        Ok(wav.split_off(WAV_HEADER.min(wav.len())))
+        Ok(wav.split_off(audio::WAV_HEADER.min(wav.len())))
     }
 
     fn audio_dir(&self) -> PathBuf {
@@ -229,7 +230,7 @@ impl History {
         }
         if save_audio.keeps(&entry.transcript) && !pcm.is_empty() {
             fs::create_dir_all(self.audio_dir())?;
-            fs::write(self.audio_path(entry.id), wav(pcm))?;
+            fs::write(self.audio_path(entry.id), audio::wav(pcm))?;
             entry.has_audio = true;
         }
         let id = entry.id;
@@ -312,29 +313,6 @@ fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
-const WAV_HEADER: usize = 44;
-
-/// Wraps 16 kHz mono 16-bit PCM in a WAV header, so recordings open in any player.
-fn wav(pcm: &[u8]) -> Vec<u8> {
-    const RATE: u32 = 16_000;
-    let len = u32::try_from(pcm.len()).expect("recordings are capped well below 4 GB");
-    let mut out = Vec::with_capacity(WAV_HEADER + pcm.len());
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + len).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16_u32.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1_u16.to_le_bytes()); // mono
-    out.extend_from_slice(&RATE.to_le_bytes());
-    out.extend_from_slice(&(RATE * 2).to_le_bytes()); // bytes per second
-    out.extend_from_slice(&2_u16.to_le_bytes()); // bytes per frame
-    out.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(pcm);
-    out
-}
-
 /// Records a finished dictation: counts it if it succeeded, and keeps it (and maybe its
 /// recording) if history is on. Returns the id of the kept entry.
 pub fn record(cx: &mut App, transcript: Transcript, pcm: &[u8], seconds: f64) -> Option<u64> {
@@ -402,7 +380,8 @@ mod tests {
 
     use jiff::{SignedDuration, Timestamp};
 
-    use super::{Entry, History, Retention, SaveAudio, Transcript, WAV_HEADER, wav};
+    use super::{Entry, History, Retention, SaveAudio, Transcript};
+    use crate::audio::wav;
 
     /// A fresh history in its own temporary folder.
     fn history(name: &str) -> History {
@@ -427,22 +406,6 @@ mod tests {
 
     fn failed() -> Transcript {
         Transcript::Failed("network".into())
-    }
-
-    #[test]
-    fn wav_header_describes_the_pcm() {
-        let file = wav(&[1, 2, 3, 4]);
-        assert_eq!(file.len(), WAV_HEADER + 4);
-        assert_eq!(&file[..4], b"RIFF");
-        assert_eq!(
-            u32::from_le_bytes(file[4..8].try_into().expect("4 bytes")),
-            40
-        );
-        assert_eq!(
-            u32::from_le_bytes(file[24..28].try_into().expect("4 bytes")),
-            16_000
-        );
-        assert_eq!(&file[WAV_HEADER..], [1, 2, 3, 4]);
     }
 
     #[test]

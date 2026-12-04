@@ -21,7 +21,7 @@ use keytap::{EventKind, Key, Tap};
 
 use crate::app::{Event, Events};
 use crate::autostart;
-use crate::config::{self, Config};
+use crate::config::{self, Config, Overlay};
 use crate::history::{self, History, Retention, SaveAudio};
 use crate::hotkeys::{self, Recording, Shortcut};
 use crate::keys::{self, ApiKey};
@@ -43,7 +43,7 @@ pub(super) fn render(
         .sidebar_width(px(220.))
         .with_group_variant(GroupBoxVariant::Outline)
         .pages([
-            general_page(),
+            general_page(config),
             service_page(config.provider(), config.free_tier),
             dictation_page(),
             microphone_page(microphones),
@@ -200,7 +200,7 @@ fn history_page() -> SettingPage {
         .iter()
         .map(|s| (s.label().into(), s.label().into()))
         .collect();
-    SettingPage::new("History settings")
+    SettingPage::new("History")
         .icon(Icon::new(Lucide::Clock))
         .description("What is kept on this computer, and for how long.")
         .group(
@@ -277,30 +277,55 @@ fn history_page() -> SettingPage {
         )
 }
 
-fn general_page() -> SettingPage {
+fn general_page(config: &Config) -> SettingPage {
+    let overlay = Overlay::ALL
+        .iter()
+        .map(|o| (o.label().into(), o.label().into()))
+        .collect();
+    let overlay_hint = if config.provider().model(&config.model).live {
+        "Shows while you talk and hides as soon as you stop. Errors show either way."
+    } else {
+        "Shows while you talk and hides as soon as you stop. Live text needs a live model; this one shows the status only."
+    };
     SettingPage::new("General")
         .icon(Icon::new(IconName::Settings))
-        .description("How STT Typer runs.")
+        .description("How STT Typer runs and what it shows while you dictate.")
         .group(
-            SettingGroup::new().items([SettingItem::new(
-                START_WITH_OS,
-                SettingField::switch(
-                    |_| {
-                        autostart::is_enabled().unwrap_or_else(|err| {
-                            tracing::warn!("reading the start-up setting failed: {err}");
-                            false
-                        })
-                    },
-                    |on, cx| {
-                        if let Err(err) = autostart::set(on) {
-                            tracing::error!("changing the start-up setting failed: {err}");
-                        }
-                        // The switch reads the OS setting, so redraw it.
-                        cx.refresh_windows();
-                    },
-                ),
-            )
-            .description("Starts in the tray when you sign in, ready to dictate.")]),
+            SettingGroup::new().items([
+                SettingItem::new(
+                    "Overlay",
+                    SettingField::dropdown(
+                        overlay,
+                        |cx| cx.global::<Config>().overlay.label().into(),
+                        |value, cx| {
+                            if let Some(&overlay) = Overlay::ALL.iter().find(|o| value == o.label())
+                            {
+                                config::update(cx, |c| c.overlay = overlay);
+                            }
+                        },
+                    ),
+                )
+                .description(overlay_hint),
+                SettingItem::new(
+                    START_WITH_OS,
+                    SettingField::switch(
+                        |_| {
+                            autostart::is_enabled().unwrap_or_else(|err| {
+                                tracing::warn!("reading the start-up setting failed: {err}");
+                                false
+                            })
+                        },
+                        |on, cx| {
+                            if let Err(err) = autostart::set(on) {
+                                tracing::error!("changing the start-up setting failed: {err}");
+                            }
+                            // The switch reads the OS setting, so redraw it.
+                            cx.refresh_windows();
+                        },
+                    ),
+                )
+                .description("Starts in the tray when you sign in, ready to dictate."),
+            ]),
         )
 }
 

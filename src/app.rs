@@ -12,7 +12,7 @@ use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::audio::{BYTES_PER_SECOND, CHUNK_BYTES, Chunk, Recorder};
-use crate::config::Config;
+use crate::config::{Config, Overlay};
 use crate::history::{self, History, Transcript};
 use crate::hotkeys::Hotkeys;
 use crate::pill::{self, Pill, State};
@@ -173,7 +173,8 @@ impl Controller {
                 self.apply_hotkeys(cx);
             }
             Event::Interim(text) => {
-                if matches!(self.session, Session::Holding | Session::Toggled) {
+                let recording = matches!(self.session, Session::Holding | Session::Toggled);
+                if recording && cx.global::<Config>().overlay == Overlay::Live {
                     self.show(State::Listening(text.into()), cx);
                 }
             }
@@ -196,9 +197,10 @@ impl Controller {
         match self.session.handle(input) {
             Some(Command::Start) => self.start(cx),
             Some(Command::Stop) => {
-                // Dropping the recorder closes the audio channel, which ends the Gemini turn.
+                // Dropping the recorder closes the audio channel, which ends the turn.
                 self.recorder = None;
-                self.show(State::Transcribing, cx);
+                // The overlay is only for while the user speaks; the text arrives by pasting.
+                self.hide(cx);
             }
             Some(Command::Abort) => {
                 self.recorder = None;
@@ -230,7 +232,9 @@ impl Controller {
         self.target = paste::Target::focused();
         self.job = Job::Dictation;
         self.transcribe(provider, request, audio);
-        self.show(State::Listening(SharedString::default()), cx);
+        if cx.global::<Config>().overlay != Overlay::Off {
+            self.show(State::Listening(SharedString::default()), cx);
+        }
     }
 
     fn retry_entry(&mut self, id: u64, cx: &mut App) {
@@ -258,7 +262,10 @@ impl Controller {
         self.target = None;
         self.job = job;
         self.transcribe(provider, request, audio);
-        self.show(State::Transcribing, cx);
+        // Nothing is being said, so without this a retry would look like it did nothing.
+        if cx.global::<Config>().overlay != Overlay::Off {
+            self.show(State::Transcribing, cx);
+        }
     }
 
     fn request(&mut self, cx: &mut App) -> Option<(&'static dyn Provider, provider::Request)> {
