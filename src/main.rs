@@ -8,6 +8,7 @@ mod history;
 mod hotkeys;
 mod instance;
 mod keys;
+mod logging;
 mod os_window;
 mod paste;
 mod pill;
@@ -19,9 +20,6 @@ mod ui;
 use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, QuitMode, SharedString};
-use tracing_subscriber::filter::{LevelFilter, Targets};
-use tracing_subscriber::fmt;
-use tracing_subscriber::prelude::*;
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
@@ -60,30 +58,27 @@ impl AssetSource for Assets {
     }
 }
 
-fn init_tracing() {
-    let clamp = Targets::new()
-        .with_default(LevelFilter::TRACE)
-        .with_target("tungstenite", LevelFilter::INFO)
-        .with_target("tokio_tungstenite", LevelFilter::INFO)
-        .with_target("reqwest", LevelFilter::INFO)
-        .with_target("hyper", LevelFilter::INFO);
-    let user_targets = std::env::var("RUST_LOG")
-        .ok()
-        .filter(|var| !var.is_empty())
-        .and_then(|var| var.parse::<Targets>().ok())
-        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO));
-    tracing_subscriber::registry()
-        .with(fmt::layer().with_filter(clamp))
-        .with(user_targets)
-        .init();
-}
-
 fn main() -> anyhow::Result<()> {
-    init_tracing();
-    let Some(instance) = instance::claim()? else {
-        tracing::info!("already running, so asked that copy to open its window");
-        return Ok(());
+    let instance = match instance::claim() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            logging::append_direct(
+                "ERROR",
+                "stt_typer::main",
+                &format!("failed to claim single-instance lock: {err}"),
+            );
+            return Err(err.into());
+        }
     };
+    let _log_guard = logging::init();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        logs_available = logging::dir().is_ok(),
+        "starting stt-typer"
+    );
     // reqwest is built without a crypto provider, so both it and the WebSocket use ring.
     #[allow(
         deprecated,
@@ -98,7 +93,10 @@ fn main() -> anyhow::Result<()> {
         cx.set_quit_mode(QuitMode::Explicit);
         if let Err(err) = app::start(cx, instance) {
             tracing::error!("startup failed: {err:#}");
-            cx.quit();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
         }
     });
     Ok(())
