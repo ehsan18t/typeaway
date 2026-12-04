@@ -89,10 +89,6 @@ pub fn dir() -> Result<&'static Path, &'static str> {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "used by settings/UI chunks to open the logs folder"
-)]
 pub fn ensure_dir() -> io::Result<PathBuf> {
     let dir = match LOG_DIR.get() {
         Some(Ok(path)) => path.clone(),
@@ -103,10 +99,6 @@ pub fn ensure_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-#[allow(
-    dead_code,
-    reason = "used by config/app chunks to toggle debug logging"
-)]
 pub fn set_debug(enabled: bool) {
     if let Some(handle) = RELOAD.get() {
         let _ = handle.reload(file_targets(enabled));
