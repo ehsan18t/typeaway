@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use directories::ProjectDirs;
@@ -100,20 +100,47 @@ impl Default for Config {
 impl Global for Config {}
 
 impl Config {
-    pub fn load() -> Result<Self, Error> {
-        match fs::read_to_string(path()?) {
+    pub fn load_or_recover() -> Result<(Self, Option<String>), Error> {
+        Self::load_or_recover_from(&path()?)
+    }
+
+    fn load_from(path: &Path) -> Result<Self, Error> {
+        match fs::read_to_string(path) {
             Ok(text) => Ok(toml::from_str(&text)?),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(err.into()),
         }
     }
 
+    fn load_or_recover_from(path: &Path) -> Result<(Self, Option<String>), Error> {
+        match Self::load_from(path) {
+            Ok(config) => Ok((config, None)),
+            Err(Error::Parse(err)) => {
+                let _ = fs::rename(path, path.with_added_extension("corrupt"));
+                tracing::warn!("settings file was invalid and backed up: {err}");
+                Ok((
+                    Self::default(),
+                    Some(format!("Settings file was invalid and reset ({err})")),
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn save(&self) -> Result<(), Error> {
-        let path = path()?;
+        self.save_to(&path()?)
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), Error> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        fs::write(path, toml::to_string(self)?)?;
+        let tmp = path.with_added_extension("tmp");
+        fs::write(&tmp, toml::to_string(self)?)?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -141,7 +168,72 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Config)) {
     });
 }
 
+/// Updates the in-memory API key without writing `config.toml`.
+pub fn set_key(cx: &mut App, key: Option<ApiKey>) {
+    cx.update_global::<Config, _>(|config, _| {
+        config.key = key;
+    });
+}
+
 fn path() -> Result<PathBuf, Error> {
     let dirs = ProjectDirs::from("", "", "stt-typer").ok_or(Error::NoHome)?;
     Ok(dirs.config_dir().join("config.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::Config;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("stt-typer-config-test-{name}"));
+        fs::remove_dir_all(&dir).ok();
+        dir
+    }
+
+    #[test]
+    fn saves_atomically_without_leaving_temp_file() {
+        let dir = test_dir("atomic-save");
+        let path = dir.join("config.toml");
+        let first = Config {
+            smart: false,
+            language: "en".into(),
+            ..Config::default()
+        };
+        first.save_to(&path).expect("first save");
+        assert!(!path.with_added_extension("tmp").exists());
+        let loaded = Config::load_from(&path).expect("loads saved");
+        assert!(!loaded.smart);
+        assert_eq!(loaded.language, "en");
+
+        let second = Config {
+            language: "fr".into(),
+            ..loaded
+        };
+        second.save_to(&path).expect("second save");
+        assert!(!path.with_added_extension("tmp").exists());
+        assert_eq!(
+            Config::load_from(&path).expect("loads updated").language,
+            "fr"
+        );
+    }
+
+    #[test]
+    fn load_or_recover_backs_up_corrupt_file_and_returns_defaults() {
+        let dir = test_dir("corrupt-recover");
+        let path = dir.join("config.toml");
+        fs::create_dir_all(&dir).expect("created");
+        fs::write(&path, "not = [valid").expect("written");
+
+        let (config, warning) = Config::load_or_recover_from(&path).expect("recovers");
+        assert!(warning.is_some());
+        assert_eq!(config.provider, Config::default().provider);
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read_to_string(path.with_added_extension("corrupt")).expect("backup exists"),
+            "not = [valid"
+        );
+    }
 }

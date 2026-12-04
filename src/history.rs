@@ -4,6 +4,7 @@
 //! "Save recordings" setting keeps. Removing an entry removes its recording too, and recordings
 //! without an entry are deleted on load. Totals are numbers only, so they are kept either way.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -150,9 +151,8 @@ pub struct History {
 impl Global for History {}
 
 impl History {
-    pub fn load() -> Result<Self, Error> {
-        let dirs = ProjectDirs::from("", "", "stt-typer").ok_or(Error::NoHome)?;
-        Self::load_from(dirs.data_dir())
+    pub fn load_or_recover() -> Result<(Self, Option<String>), Error> {
+        Self::load_or_recover_from(&data_dir()?)
     }
 
     fn load_from(dir: &Path) -> Result<Self, Error> {
@@ -166,9 +166,39 @@ impl History {
         Ok(history)
     }
 
+    fn load_or_recover_from(dir: &Path) -> Result<(Self, Option<String>), Error> {
+        match Self::load_from(dir) {
+            Ok(history) => Ok((history, None)),
+            Err(Error::Json(err)) => {
+                let path = dir.join("history.json");
+                let _ = fs::rename(&path, path.with_added_extension("corrupt"));
+                tracing::warn!("history file was invalid and backed up: {err}");
+                let history = Self {
+                    dir: dir.into(),
+                    ..Self::default()
+                };
+                Ok((
+                    history,
+                    Some(format!("History file was invalid and reset ({err})")),
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn ensure_dir(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)
+    }
+
     fn save(&self) -> Result<(), Error> {
-        fs::create_dir_all(&self.dir)?;
-        fs::write(self.dir.join("history.json"), serde_json::to_vec(self)?)?;
+        self.ensure_dir()?;
+        let path = self.dir.join("history.json");
+        let tmp = path.with_added_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec(self)?)?;
+        if let Err(err) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -250,6 +280,9 @@ impl History {
         };
         let succeeded = matches!(transcript, Transcript::Text(_));
         let was_failed = matches!(self.entries[ix].transcript, Transcript::Failed(_));
+        if !was_failed && !succeeded {
+            return Ok(());
+        }
         self.entries[ix].transcript = transcript;
         if succeeded && was_failed {
             let entry = self.entries[ix].clone();
@@ -262,22 +295,35 @@ impl History {
         Ok(())
     }
 
-    fn remove(&mut self, keep: impl Fn(&Entry) -> bool) -> io::Result<()> {
+    fn remove(&mut self, keep: impl Fn(&Entry) -> bool) -> io::Result<bool> {
+        let before = self.entries.len();
         let (kept, removed): (Vec<_>, Vec<_>) = self.entries.drain(..).partition(|e| keep(e));
         self.entries = kept;
         for entry in removed.iter().filter(|e| e.has_audio) {
             remove_file(&self.audio_path(entry.id))?;
         }
-        Ok(())
+        Ok(self.entries.len() != before)
+    }
+
+    fn prune_changed(&mut self, retention: Retention) -> io::Result<bool> {
+        let Some(days) = retention.days() else {
+            return Ok(false);
+        };
+        let cutoff = Timestamp::now() - SignedDuration::from_hours(days * 24);
+        self.remove(|entry| entry.at >= cutoff)
     }
 
     /// Drops entries older than `retention`, with their recordings.
     pub fn prune(&mut self, retention: Retention) -> io::Result<()> {
-        let Some(days) = retention.days() else {
-            return Ok(());
-        };
-        let cutoff = Timestamp::now() - SignedDuration::from_hours(days * 24);
-        self.remove(|entry| entry.at >= cutoff)
+        self.prune_changed(retention).map(|_| ())
+    }
+
+    /// Drops entries older than `retention` and writes `history.json` if anything was removed.
+    pub fn prune_and_save(&mut self, retention: Retention) -> Result<(), Error> {
+        if self.prune_changed(retention)? {
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Deletes recordings no entry refers to, left by a crash or an older version.
@@ -287,8 +333,12 @@ impl History {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         };
-        for file in files {
-            let path = file?.path();
+        for entry in files {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_file() || path.extension() != Some(OsStr::new("wav")) {
+                continue;
+            }
             let id = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -304,6 +354,11 @@ impl History {
         }
         Ok(())
     }
+}
+
+fn data_dir() -> Result<PathBuf, Error> {
+    let dirs = ProjectDirs::from("", "", "stt-typer").ok_or(Error::NoHome)?;
+    Ok(dirs.data_dir().into())
 }
 
 fn remove_file(path: &Path) -> io::Result<()> {
@@ -350,11 +405,13 @@ pub fn retried(cx: &mut App, id: u64, transcript: Transcript) {
 }
 
 pub fn delete(cx: &mut App, id: u64) {
-    update(cx, |history| history.remove(|entry| entry.id != id));
+    update(cx, |history| {
+        history.remove(|entry| entry.id != id).map(|_| ())
+    });
 }
 
 pub fn clear(cx: &mut App) {
-    update(cx, |history| history.remove(|_| false));
+    update(cx, |history| history.remove(|_| false).map(|_| ()));
 }
 
 pub fn prune(cx: &mut App, retention: Retention) {
@@ -489,5 +546,100 @@ mod tests {
         }
         assert_eq!(history.total().dictations, 1);
         assert_eq!(history.today().words, 3);
+    }
+
+    #[test]
+    fn saves_atomically_and_load_or_recover_backs_up_corrupt_file() {
+        let mut history = history("corrupt-recover");
+        history
+            .add(entry(1, text("kept"), 0), &[], SaveAudio::Never)
+            .expect("added");
+        history.save().expect("saved");
+        let path = history.dir().join("history.json");
+        assert!(path.exists());
+        assert!(!path.with_added_extension("tmp").exists());
+
+        fs::write(&path, b"{corrupt").expect("corrupted");
+        let (recovered, warning) = History::load_or_recover_from(history.dir()).expect("recovers");
+        assert!(warning.is_some());
+        assert!(recovered.is_empty());
+        assert_eq!(recovered.dir(), history.dir());
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read(path.with_added_extension("corrupt")).expect("backup exists"),
+            b"{corrupt"
+        );
+    }
+
+    #[test]
+    fn startup_prune_and_save_persists_removal() {
+        let mut history = history("prune-and-save");
+        history
+            .add(entry(1, failed(), 40), &[1, 2], SaveAudio::Always)
+            .expect("added old");
+        history
+            .add(entry(2, text("recent"), 0), &[3, 4], SaveAudio::Always)
+            .expect("added recent");
+        history.save().expect("saved");
+
+        let mut reloaded = History::load_from(history.dir()).expect("reloaded");
+        reloaded
+            .prune_and_save(Retention::Week)
+            .expect("pruned and saved");
+        assert!(reloaded.audio(1).is_err());
+
+        let persisted = History::load_from(history.dir()).expect("reloaded after prune");
+        let ids: Vec<u64> = persisted.entries().map(|e| e.id).collect();
+        assert_eq!(ids, [2]);
+    }
+
+    #[test]
+    fn load_ignores_subdirectories_and_non_wav_files_in_audio_dir() {
+        let history = history("non-wav-and-dirs");
+        let audio_dir = history.audio_dir();
+        let subdir = audio_dir.join("subdir");
+        let wav_named_dir = audio_dir.join("99.wav");
+        let text_file = audio_dir.join("notes.txt");
+        let orphan_wav = history.audio_path(7);
+        fs::create_dir_all(&subdir).expect("subdir");
+        fs::create_dir_all(&wav_named_dir).expect("wav dir");
+        fs::write(&text_file, b"keep me").expect("text file");
+        fs::write(&orphan_wav, wav(&[1])).expect("orphan wav");
+
+        History::load_from(history.dir()).expect("loads");
+        assert!(subdir.is_dir());
+        assert!(wav_named_dir.is_dir());
+        assert!(text_file.is_file());
+        assert!(!orphan_wav.exists());
+    }
+
+    #[test]
+    fn failed_retry_preserves_good_transcript_and_never_double_counts() {
+        let mut history = history("retry-preserve");
+        history
+            .add(entry(1, failed(), 0), &[1, 2], SaveAudio::Always)
+            .expect("added");
+        history
+            .retried(1, text("hello there"), SaveAudio::Always)
+            .expect("first retry succeeds");
+        assert_eq!(history.total().dictations, 1);
+        assert_eq!(history.today().dictations, 1);
+        assert_eq!(history.total().words, 2);
+        assert_eq!(history.today().words, 2);
+
+        history
+            .retried(1, failed(), SaveAudio::Always)
+            .expect("failed retry ignored");
+        let entry = history.entries().next().expect("entry");
+        assert_eq!(entry.transcript, text("hello there"));
+        assert!(entry.has_audio);
+        assert_eq!(history.total().dictations, 1);
+        assert_eq!(history.today().dictations, 1);
+
+        history
+            .retried(1, text("hello again world"), SaveAudio::Always)
+            .expect("second retry succeeds");
+        assert_eq!(history.total().dictations, 1);
+        assert_eq!(history.today().dictations, 1);
     }
 }

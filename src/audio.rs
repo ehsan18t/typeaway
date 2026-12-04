@@ -1,9 +1,12 @@
 //! Microphone capture as 16 kHz mono 16-bit PCM, the format the Gemini Live API expects.
 
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler as _};
+use rubato::{Fft, FixedSync, Indexing, Resampler as _};
 use tokio::sync::mpsc::UnboundedSender;
 
 const SAMPLE_RATE: usize = 16_000;
@@ -39,14 +42,32 @@ pub fn microphones() -> Result<Vec<(String, String)>, Error> {
         .collect())
 }
 
-/// Records until dropped. Dropping it closes the chunk channel.
+/// Records until dropped. Dropping it stops the stream and flushes remaining audio before closing
+/// the chunk channel.
 pub struct Recorder {
-    _stream: Stream,
+    stream: Option<Stream>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        // Drop the stream first so its callbacks release the raw-sample channel and unblock the
+        // converter thread to flush and exit.
+        drop(self.stream.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl Recorder {
     /// `microphone` is an id from [`microphones`], or empty for the system default.
-    pub fn start(microphone: &str, chunks: UnboundedSender<Chunk>) -> Result<Self, Error> {
+    /// Stream errors are delivered to `on_error` off the real-time audio callback.
+    pub fn start_with_error(
+        microphone: &str,
+        chunks: UnboundedSender<Chunk>,
+        on_error: impl FnOnce(Error) + Send + 'static,
+    ) -> Result<Self, Error> {
         let host = cpal::default_host();
         let device = if microphone.is_empty() {
             host.default_input_device()
@@ -58,74 +79,283 @@ impl Recorder {
         }
         .ok_or(Error::NoDevice)?;
         let supported = device.default_input_config()?;
-        let channels = usize::from(supported.channels());
-        let channel_scale = 1.0 / f32::from(supported.channels());
         let rate = supported.sample_rate() as usize;
+        let converter = Converter::new(rate, supported.channels(), chunks)?;
 
-        // 100 ms input chunks match the chunk size Gemini recommends.
-        let mut resampler = Fft::<f32>::new(rate, SAMPLE_RATE, rate / 10, 1, FixedSync::Input)?;
-        let mut mono = Vec::with_capacity(rate / 5);
-        let mut buffer = vec![0.0; resampler.output_frames_max()];
-
-        let on_samples = move |samples: &[f32]| {
-            mono.extend(
-                samples
-                    .chunks_exact(channels)
-                    .map(|frame| frame.iter().sum::<f32>() * channel_scale),
-            );
-            while mono.len() >= resampler.input_frames_next() {
-                let needed = resampler.input_frames_next();
-                let input = InterleavedSlice::new(&mono[..needed], 1, needed)
-                    .expect("slice holds exactly `needed` mono frames");
-                let capacity = buffer.len();
-                let mut output = InterleavedSlice::new_mut(&mut buffer, 1, capacity)
-                    .expect("buffer sized by output_frames_max");
-                let (_, produced) = resampler
-                    .process_into_buffer(&input, &mut output, None)
-                    .expect("buffers sized by the resampler");
-                chunks.send(to_pcm(&buffer[..produced])).ok();
-                mono.drain(..needed);
-            }
-        };
-
+        let (raw_tx, raw_rx) = mpsc::channel();
         let config = supported.config();
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => build::<f32>(&device, config, on_samples)?,
-            SampleFormat::I16 => build::<i16>(&device, config, on_samples)?,
+            SampleFormat::F32 => build::<f32>(&device, config, raw_tx)?,
+            SampleFormat::I16 => build::<i16>(&device, config, raw_tx)?,
+            SampleFormat::I32 => build::<i32>(&device, config, raw_tx)?,
+            SampleFormat::U16 => build::<u16>(&device, config, raw_tx)?,
             other => return Err(Error::Format(other)),
         };
-        stream.play()?;
-        Ok(Self { _stream: stream })
+
+        let worker = thread::spawn(move || run_converter(&raw_rx, converter, on_error));
+        if let Err(err) = stream.play() {
+            drop(stream);
+            let _ = worker.join();
+            return Err(err.into());
+        }
+        Ok(Self {
+            stream: Some(stream),
+            worker: Some(worker),
+        })
     }
+}
+
+enum RawEvent {
+    Samples(Vec<f32>),
+    Error(cpal::Error),
 }
 
 fn build<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    mut on_samples: impl FnMut(&[f32]) + Send + 'static,
+    raw_tx: mpsc::Sender<RawEvent>,
 ) -> Result<Stream, cpal::Error>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    let mut converted = Vec::new();
+    let err_tx = raw_tx.clone();
     device.build_input_stream(
         config,
         move |data: &[T], _: &_| {
-            converted.clear();
-            converted.extend(data.iter().map(|&s| s.to_sample::<f32>()));
-            on_samples(&converted);
+            if !data.is_empty() {
+                let samples = data.iter().map(|&s| s.to_sample::<f32>()).collect();
+                let _ = raw_tx.send(RawEvent::Samples(samples));
+            }
         },
-        |err| tracing::error!("microphone stream failed: {err}"),
+        move |err| {
+            let _ = err_tx.send(RawEvent::Error(err));
+        },
         None,
     )
 }
 
+fn run_converter(
+    raw_rx: &mpsc::Receiver<RawEvent>,
+    mut converter: Converter,
+    on_error: impl FnOnce(Error) + Send + 'static,
+) {
+    let mut on_error = Some(on_error);
+    while let Ok(event) = raw_rx.recv() {
+        match event {
+            RawEvent::Samples(samples) => converter.push(&samples),
+            RawEvent::Error(err) => {
+                tracing::error!(error = %err, "microphone stream failed");
+                if let Some(cb) = on_error.take() {
+                    cb(Error::Device(err));
+                }
+            }
+        }
+    }
+    converter.finish();
+}
+
+struct Converter {
+    channels: usize,
+    channel_scale: f32,
+    rate: usize,
+    chunks: UnboundedSender<Chunk>,
+    pcm_pending: Vec<u8>,
+    mode: Mode,
+}
+
+enum Mode {
+    Passthrough,
+    Resample {
+        state: Box<ResamplerState>,
+        mono: Vec<f32>,
+    },
+}
+
+struct ResamplerState {
+    resampler: Fft<f32>,
+    buffer: Vec<f32>,
+    delay_to_trim: usize,
+    total_input_frames: usize,
+    emitted_frames: usize,
+}
+
+impl ResamplerState {
+    fn process_block(
+        &mut self,
+        frames: &[f32],
+        indexing: Option<&Indexing>,
+        max_total_frames: usize,
+        pcm_pending: &mut Vec<u8>,
+        chunks: &UnboundedSender<Chunk>,
+    ) {
+        let input = InterleavedSlice::new(frames, 1, frames.len())
+            .expect("slice holds `frames.len()` mono frames");
+        let capacity = self.buffer.len();
+        let mut output = InterleavedSlice::new_mut(&mut self.buffer, 1, capacity)
+            .expect("buffer sized by output_frames_max");
+        let (_, produced) = self
+            .resampler
+            .process_into_buffer(&input, &mut output, indexing)
+            .expect("buffers sized by the resampler");
+
+        let skip = self.delay_to_trim.min(produced);
+        self.delay_to_trim -= skip;
+        let valid = &self.buffer[skip..produced];
+        let take = valid
+            .len()
+            .min(max_total_frames.saturating_sub(self.emitted_frames));
+        self.emitted_frames += take;
+        push_pcm(&valid[..take], pcm_pending, chunks);
+    }
+}
+
+impl Converter {
+    fn new(rate: usize, channels: u16, chunks: UnboundedSender<Chunk>) -> Result<Self, Error> {
+        let mode = if rate == SAMPLE_RATE {
+            Mode::Passthrough
+        } else {
+            // 100 ms input chunks match the chunk size Gemini recommends.
+            let resampler =
+                Fft::<f32>::new(rate, SAMPLE_RATE, (rate / 10).max(1), 1, FixedSync::Input)?;
+            let delay_to_trim = resampler.output_delay();
+            let buffer = vec![0.0; resampler.output_frames_max()];
+            Mode::Resample {
+                state: Box::new(ResamplerState {
+                    resampler,
+                    buffer,
+                    delay_to_trim,
+                    total_input_frames: 0,
+                    emitted_frames: 0,
+                }),
+                mono: Vec::with_capacity(rate / 5),
+            }
+        };
+        Ok(Self {
+            channels: usize::from(channels),
+            channel_scale: 1.0 / f32::from(channels),
+            rate,
+            chunks,
+            pcm_pending: Vec::with_capacity(CHUNK_BYTES * 2),
+            mode,
+        })
+    }
+
+    fn push(&mut self, samples: &[f32]) {
+        match &mut self.mode {
+            Mode::Passthrough => {
+                if self.channels == 1 {
+                    push_pcm(samples, &mut self.pcm_pending, &self.chunks);
+                } else {
+                    self.pcm_pending.extend(
+                        samples
+                            .chunks_exact(self.channels)
+                            .map(|frame| frame.iter().sum::<f32>() * self.channel_scale)
+                            .flat_map(sample_to_le_bytes),
+                    );
+                    drain_pcm(&mut self.pcm_pending, &self.chunks);
+                }
+            }
+            Mode::Resample { state, mono } => {
+                let before = mono.len();
+                if self.channels == 1 {
+                    mono.extend_from_slice(samples);
+                } else {
+                    mono.extend(
+                        samples
+                            .chunks_exact(self.channels)
+                            .map(|frame| frame.iter().sum::<f32>() * self.channel_scale),
+                    );
+                }
+                state.total_input_frames += mono.len() - before;
+
+                while mono.len() >= state.resampler.input_frames_next() {
+                    let needed = state.resampler.input_frames_next();
+                    state.process_block(
+                        &mono[..needed],
+                        None,
+                        usize::MAX,
+                        &mut self.pcm_pending,
+                        &self.chunks,
+                    );
+                    mono.drain(..needed);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) {
+        if let Mode::Resample { state, mono } = &mut self.mode
+            && state.total_input_frames > 0
+        {
+            let expected = expected_output_frames(state.total_input_frames, self.rate);
+
+            if !mono.is_empty() {
+                let indexing = Indexing {
+                    partial_len: Some(mono.len()),
+                    ..Indexing::default()
+                };
+                state.process_block(
+                    mono,
+                    Some(&indexing),
+                    expected,
+                    &mut self.pcm_pending,
+                    &self.chunks,
+                );
+                mono.clear();
+            }
+
+            let zero_indexing = Indexing {
+                partial_len: Some(0),
+                ..Indexing::default()
+            };
+            while state.emitted_frames < expected {
+                state.process_block(
+                    &[],
+                    Some(&zero_indexing),
+                    expected,
+                    &mut self.pcm_pending,
+                    &self.chunks,
+                );
+            }
+        }
+
+        if !self.pcm_pending.is_empty() {
+            let _ = self.chunks.send(self.pcm_pending);
+        }
+    }
+}
+
+fn expected_output_frames(input_frames: usize, input_rate: usize) -> usize {
+    let total = u64::try_from(input_frames).expect("frame count fits u64")
+        * u64::try_from(SAMPLE_RATE).expect("sample rate fits u64");
+    let rate = u64::try_from(input_rate).expect("sample rate fits u64");
+    usize::try_from(total.div_ceil(rate)).expect("output frame count fits usize")
+}
+
 #[allow(clippy::cast_possible_truncation)] // clamped to the i16 range first
+fn sample_to_le_bytes(sample: f32) -> [u8; 2] {
+    ((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).to_le_bytes()
+}
+
+fn push_pcm(samples: &[f32], pcm_pending: &mut Vec<u8>, chunks: &UnboundedSender<Chunk>) {
+    pcm_pending.extend(samples.iter().copied().flat_map(sample_to_le_bytes));
+    drain_pcm(pcm_pending, chunks);
+}
+
+fn drain_pcm(pcm_pending: &mut Vec<u8>, chunks: &UnboundedSender<Chunk>) {
+    while pcm_pending.len() >= CHUNK_BYTES {
+        let chunk: Chunk = pcm_pending.drain(..CHUNK_BYTES).collect();
+        let _ = chunks.send(chunk);
+    }
+}
+
+#[cfg(test)]
 fn to_pcm(samples: &[f32]) -> Chunk {
     samples
         .iter()
-        .flat_map(|s| ((s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).to_le_bytes())
+        .copied()
+        .flat_map(sample_to_le_bytes)
         .collect()
 }
 
@@ -156,7 +386,39 @@ pub fn wav(pcm: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{WAV_HEADER, to_pcm, wav};
+    use std::f32::consts::TAU;
+    use std::sync::mpsc;
+
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::{
+        CHUNK_BYTES, Chunk, Converter, Error, Mode, RawEvent, WAV_HEADER, run_converter, to_pcm,
+        wav,
+    };
+
+    fn sine_wave(rate: usize, frames: usize, hz: f32, amp: f32) -> Vec<f32> {
+        #[allow(clippy::cast_precision_loss)]
+        (0..frames)
+            .map(|i| amp * (TAU * hz * i as f32 / rate as f32).sin())
+            .collect()
+    }
+
+    fn peak_pcm_amplitude(pcm: &[u8]) -> i16 {
+        pcm.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair).saturating_abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn collect_chunks(mut rx: tokio::sync::mpsc::UnboundedReceiver<Chunk>) -> Vec<Chunk> {
+        let mut out = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            out.push(chunk);
+        }
+        out
+    }
 
     #[test]
     fn wav_header_describes_the_pcm() {
@@ -180,5 +442,98 @@ mod tests {
             to_pcm(&[0.0, 1.0, -1.0, 2.0]),
             [0, 0, 0xff, 0x7f, 0x01, 0x80, 0xff, 0x7f]
         );
+    }
+
+    #[test]
+    fn flushes_90ms_at_48khz() {
+        let (tx, rx) = unbounded_channel();
+        let mut converter = Converter::new(48_000, 1, tx).expect("valid converter");
+        let input = sine_wave(48_000, 4_320, 440.0, 0.5);
+        for block in input.chunks(480) {
+            converter.push(block);
+        }
+        converter.finish();
+
+        let chunks = collect_chunks(rx);
+        let pcm: Vec<u8> = chunks.concat();
+        // 90 ms at 16 kHz mono 16-bit = 1,440 frames = 2,880 bytes.
+        assert_eq!(pcm.len(), 2_880);
+        assert!(peak_pcm_amplitude(&pcm) > 10_000);
+    }
+
+    #[test]
+    fn flushes_199ms_at_48khz_preserving_tail() {
+        let (tx, rx) = unbounded_channel();
+        let mut converter = Converter::new(48_000, 2, tx).expect("valid converter");
+        // 100 ms silence followed by 99 ms tone in stereo, verifying downmix and tail flush.
+        let mut mono = vec![0.0; 4_800];
+        mono.extend(sine_wave(48_000, 4_752, 440.0, 0.5));
+        let stereo: Vec<f32> = mono.into_iter().flat_map(|s| [s, s]).collect();
+
+        for block in stereo.chunks(960) {
+            converter.push(block);
+        }
+        converter.finish();
+
+        let chunks = collect_chunks(rx);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), CHUNK_BYTES);
+        assert_eq!(chunks[1].len(), 3_168);
+
+        let pcm: Vec<u8> = chunks.concat();
+        // 199 ms at 16 kHz mono 16-bit = 3,184 frames = 6,368 bytes.
+        assert_eq!(pcm.len(), 6_368);
+        assert!(peak_pcm_amplitude(&pcm[CHUNK_BYTES..]) > 10_000);
+    }
+
+    #[test]
+    fn passthrough_at_16khz_emits_exact_pcm_without_resampling() {
+        let (tx, rx) = unbounded_channel();
+        let mut converter = Converter::new(16_000, 1, tx).expect("valid converter");
+        assert!(matches!(converter.mode, Mode::Passthrough));
+
+        let input = sine_wave(16_000, 2_000, 440.0, 0.6);
+        converter.push(&input[..500]);
+        converter.push(&input[500..1_600]);
+        converter.push(&input[1_600..]);
+        converter.finish();
+
+        let chunks = collect_chunks(rx);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), CHUNK_BYTES);
+        assert_eq!(chunks[1].len(), 800);
+        assert_eq!(chunks.concat(), to_pcm(&input));
+    }
+
+    #[test]
+    fn stream_error_notifies_callback_without_closing_chunk_channel() {
+        let (chunks_tx, mut chunks_rx) = unbounded_channel();
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let (err_tx, err_rx) = mpsc::channel();
+        let converter = Converter::new(16_000, 1, chunks_tx).expect("valid converter");
+
+        let worker = std::thread::spawn(move || {
+            run_converter(&raw_rx, converter, move |err| {
+                let _ = err_tx.send(err);
+            });
+        });
+
+        raw_tx
+            .send(RawEvent::Samples(vec![0.25; 100]))
+            .expect("send samples");
+        raw_tx
+            .send(RawEvent::Error(cpal::Error::new(
+                cpal::ErrorKind::DeviceNotAvailable,
+            )))
+            .expect("send error");
+
+        let err = err_rx.recv().expect("receive stream error");
+        assert!(matches!(err, Error::Device(_)));
+        assert!(!chunks_rx.is_closed());
+
+        drop(raw_tx);
+        worker.join().expect("join worker");
+        assert_eq!(chunks_rx.try_recv().expect("flushed tail").len(), 200);
+        assert!(chunks_rx.is_closed());
     }
 }

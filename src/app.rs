@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
-use crate::audio::{BYTES_PER_SECOND, CHUNK_BYTES, Chunk, Recorder};
+use crate::audio::{self, BYTES_PER_SECOND, CHUNK_BYTES, Chunk, Recorder};
 use crate::config::{Config, Overlay};
 use crate::history::{self, History, Transcript};
 use crate::hotkeys::Hotkeys;
@@ -24,6 +24,8 @@ use crate::{instance, keys, paste, ui};
 
 /// How long a message such as an error stays on screen.
 const MESSAGE_DURATION: Duration = Duration::from_secs(4);
+/// Maximum length of a single recording session, matching the Gemini Live API cap.
+const SESSION_LIMIT: Duration = Duration::from_mins(10);
 
 pub enum Event {
     Hotkey(Input),
@@ -33,8 +35,10 @@ pub enum Event {
     RetryEntry(u64),
     /// A shortcut field started (true) or stopped recording. It needs the hotkeys' keys.
     RecordingShortcut(bool),
-    Interim(String),
-    Ended(Outcome),
+    Interim(u64, String),
+    Ended(u64, Outcome),
+    MicFailed(u64, audio::Error),
+    SessionLimit(u64),
     Pasted(Result<(), paste::Error>),
     HideMessage(u64),
 }
@@ -55,11 +59,11 @@ impl Global for Events {}
 /// `instance` is this copy's claim from [`instance::claim`]; a later launch opens the window.
 pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     keys::init()?;
-    let mut config = Config::load()?;
+    let (mut config, config_warning) = Config::load_or_recover()?;
     config.key = keys::load(config.provider().id())?;
     let needs_key = config.key.is_none();
-    let mut history = History::load()?;
-    history.prune(config.history_retention)?;
+    let (mut history, history_warning) = History::load_or_recover()?;
+    history.prune_and_save(config.history_retention)?;
     cx.set_global(config);
     cx.set_global(history);
 
@@ -93,20 +97,23 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         tray: Tray::new()?,
         hotkeys: None,
         session: Session::default(),
-        recorder: None,
-        task: None,
+        next_job_id: 0,
+        active: None,
         pill: None,
         message_id: 0,
         window: None,
-        target: None,
-        last_audio: Vec::new(),
-        job: Job::Dictation,
-        last_entry: None,
-        last_text: None,
+        last: LastDictation::default(),
     };
     controller.apply_hotkeys(cx);
     if needs_key {
         controller.open_window(cx);
+    }
+    let warnings: Vec<String> = [config_warning, history_warning]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !warnings.is_empty() {
+        controller.message(warnings.join(" · "), cx);
     }
 
     cx.spawn(async move |cx| {
@@ -125,20 +132,90 @@ struct Controller {
     /// `None` while a shortcut is being recorded, or when the keyboard can't be watched.
     hotkeys: Option<Hotkeys>,
     session: Session,
-    recorder: Option<Recorder>,
-    task: Option<JoinHandle<()>>,
+    next_job_id: u64,
+    active: Option<ActiveJob>,
     pill: Option<WindowHandle<Pill>>,
     /// Bumped on every pill change, so a stale timer doesn't hide a newer state.
     message_id: u64,
     window: Option<AnyWindowHandle>,
+    last: LastDictation,
+}
+
+struct ActiveJob {
+    id: u64,
+    kind: Job,
+    recorder: Option<Recorder>,
+    task: JoinHandle<()>,
     /// Where the current dictation should be pasted; `None` when it wasn't started by a hotkey.
     target: Option<paste::Target>,
-    /// What the running transcription is for.
-    job: Job,
-    last_audio: Vec<u8>,
+    limit_hit: bool,
+}
+
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Debug, Default)]
+struct LastDictation {
+    audio: Vec<u8>,
     /// The History entry of the last dictation, if it was kept.
-    last_entry: Option<u64>,
-    last_text: Option<String>,
+    entry: Option<u64>,
+    text: Option<String>,
+    /// Whether `entry == None` already counted this dictation in usage totals.
+    counted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryAction {
+    Record,
+    Retried(u64),
+    Skip,
+}
+
+impl LastDictation {
+    fn action_for(&self, job: Job) -> HistoryAction {
+        match job {
+            Job::Dictation => HistoryAction::Record,
+            Job::RetryLast => match self.entry {
+                Some(id) => HistoryAction::Retried(id),
+                None if !self.counted => HistoryAction::Record,
+                None => HistoryAction::Skip,
+            },
+            Job::RetryEntry(id) => HistoryAction::Retried(id),
+        }
+    }
+
+    fn apply_outcome(
+        &mut self,
+        job: Job,
+        succeeded: bool,
+        audio: Vec<u8>,
+        recorded_id: Option<u64>,
+    ) -> Option<u64> {
+        match job {
+            Job::Dictation => {
+                let has_audio = !audio.is_empty();
+                if has_audio || succeeded {
+                    self.entry = recorded_id;
+                    self.counted = succeeded;
+                }
+                if has_audio {
+                    self.audio = audio;
+                }
+                recorded_id
+            }
+            Job::RetryLast => {
+                if self.entry.is_none() && !self.counted {
+                    self.entry = recorded_id;
+                    self.counted = succeeded;
+                }
+                self.entry
+            }
+            Job::RetryEntry(id) => Some(id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,11 +236,10 @@ impl Controller {
             Event::RetryEntry(id) => self.retry_entry(id, cx),
             Event::Menu(id) => match self.tray.action(&id) {
                 Some(Action::Open) => self.open_window(cx),
-                Some(Action::PasteLast) => {
-                    if let Some(text) = self.last_text.clone() {
-                        self.paste(text, None);
-                    }
-                }
+                Some(Action::PasteLast) => match self.last.text.clone() {
+                    Some(text) => self.paste(text, None),
+                    None => self.message("Nothing to paste yet".into(), cx),
+                },
                 Some(Action::Retry) => self.input(Input::Retry, cx),
                 Some(Action::Quit) => cx.quit(),
                 None => {}
@@ -176,19 +252,30 @@ impl Controller {
                 tracing::debug!("shortcut recorded; hotkeys restored");
                 self.apply_hotkeys(cx);
             }
-            Event::Interim(text) => {
-                let recording = matches!(self.session, Session::Holding | Session::Toggled);
-                if recording && cx.global::<Config>().overlay == Overlay::Live {
+            Event::Interim(job_id, text) => {
+                if should_show_interim(self.session, self.active.as_ref(), job_id)
+                    && cx.global::<Config>().overlay == Overlay::Live
+                {
                     self.show(State::Listening(text.into()), cx);
                 }
             }
-            Event::Ended(outcome) => self.ended(outcome, cx),
-            Event::Pasted(Ok(())) => {
-                if self.session.is_idle() {
+            Event::Ended(job_id, outcome) => self.ended(job_id, outcome, cx),
+            Event::MicFailed(job_id, err) => {
+                let Some(mut job) = self.active.take_if(|j| j.id == job_id) else {
+                    return;
+                };
+                job.recorder = None;
+                job.task.abort();
+                self.fail(err.to_string(), cx);
+            }
+            Event::SessionLimit(job_id) => {
+                if apply_session_limit(&mut self.session, &mut self.active, job_id) {
+                    tracing::info!(job_id, "session reached 10-minute limit");
                     self.hide(cx);
                 }
             }
-            Event::Pasted(Err(err)) => self.message(format!("Couldn't paste: {err}"), cx),
+            Event::Pasted(Ok(())) => {}
+            Event::Pasted(Err(err)) => self.message(paste_error_message(&err), cx),
             Event::HideMessage(id) => {
                 if id == self.message_id {
                     self.hide(cx);
@@ -202,43 +289,73 @@ impl Controller {
             Some(Command::Start) => self.start(cx),
             Some(Command::Stop) => {
                 // Dropping the recorder closes the audio channel, which ends the turn.
-                self.recorder = None;
+                if let Some(job) = self.active.as_mut() {
+                    job.recorder = None;
+                }
                 // The overlay is only for while the user speaks; the text arrives by pasting.
                 self.hide(cx);
             }
             Some(Command::Abort) => {
-                self.recorder = None;
-                if let Some(task) = self.task.take() {
-                    task.abort();
+                if let Some(mut job) = self.active.take() {
+                    job.recorder = None;
+                    job.task.abort();
                 }
                 self.hide(cx);
             }
             Some(Command::Retry) => {
-                if self.last_audio.is_empty() {
+                if self.last.audio.is_empty() {
                     return self.fail("Nothing to retry yet".into(), cx);
                 }
-                let recording = self.last_audio.clone();
+                let recording = self.last.audio.clone();
                 self.retry(&recording, Job::RetryLast, cx);
             }
             None => {}
         }
     }
 
+    fn allocate_job_id(&mut self) -> u64 {
+        self.next_job_id += 1;
+        self.next_job_id
+    }
+
     fn start(&mut self, cx: &mut App) {
         let Some((provider, request)) = self.request(cx) else {
             return;
         };
+        let job_id = self.allocate_job_id();
         let (chunks, audio) = mpsc::unbounded_channel();
-        match Recorder::start(&cx.global::<Config>().microphone, chunks) {
-            Ok(recorder) => self.recorder = Some(recorder),
+        let mic_events = self.events.clone();
+        let recorder = match Recorder::start_with_error(
+            &cx.global::<Config>().microphone,
+            chunks,
+            move |err| mic_events.send(Event::MicFailed(job_id, err)),
+        ) {
+            Ok(recorder) => recorder,
             Err(err) => return self.fail(err.to_string(), cx),
-        }
-        self.target = paste::Target::focused();
-        self.job = Job::Dictation;
-        self.transcribe(provider, request, audio);
+        };
+        let target = paste::Target::focused();
+        let task = self.spawn_transcribe(job_id, provider, request, audio);
+        self.active = Some(ActiveJob {
+            id: job_id,
+            kind: Job::Dictation,
+            recorder: Some(recorder),
+            task,
+            target,
+            limit_hit: false,
+        });
+        self.start_session_limit_timer(job_id, cx);
         if cx.global::<Config>().overlay != Overlay::Off {
             self.show(State::Listening(SharedString::default()), cx);
         }
+    }
+
+    fn start_session_limit_timer(&self, job_id: u64, cx: &mut App) {
+        let events = self.events.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(SESSION_LIMIT).await;
+            events.send(Event::SessionLimit(job_id));
+        })
+        .detach();
     }
 
     fn retry_entry(&mut self, id: u64, cx: &mut App) {
@@ -258,14 +375,21 @@ impl Controller {
         let Some((provider, request)) = self.request(cx) else {
             return;
         };
+        let job_id = self.allocate_job_id();
         let (chunks, audio) = mpsc::unbounded_channel();
         for chunk in recording.chunks(CHUNK_BYTES) {
             chunks.send(chunk.to_vec()).ok();
         }
         drop(chunks);
-        self.target = None;
-        self.job = job;
-        self.transcribe(provider, request, audio);
+        let task = self.spawn_transcribe(job_id, provider, request, audio);
+        self.active = Some(ActiveJob {
+            id: job_id,
+            kind: job,
+            recorder: None,
+            task,
+            target: None,
+            limit_hit: false,
+        });
         // Nothing is being said, so without this a retry would look like it did nothing.
         if cx.global::<Config>().overlay != Overlay::Off {
             self.show(State::Transcribing, cx);
@@ -290,28 +414,26 @@ impl Controller {
         Some((provider, request))
     }
 
-    fn transcribe(
-        &mut self,
+    fn spawn_transcribe(
+        &self,
+        job_id: u64,
         provider: &'static dyn Provider,
         request: provider::Request,
         audio: UnboundedReceiver<Chunk>,
-    ) {
+    ) -> JoinHandle<()> {
         let events = self.events.clone();
-        self.task = Some(self.runtime.spawn(async move {
+        self.runtime.spawn(async move {
             let interim = events.clone();
-            let on_interim = Box::new(move |text| interim.send(Event::Interim(text)));
+            let on_interim = Box::new(move |text| interim.send(Event::Interim(job_id, text)));
             let outcome = provider::transcribe(provider, request, audio, on_interim).await;
-            events.send(Event::Ended(outcome));
-        }));
+            events.send(Event::Ended(job_id, outcome));
+        })
     }
 
-    fn ended(&mut self, outcome: Outcome, cx: &mut App) {
-        if self.session.is_idle() {
-            return; // cancelled
-        }
-        self.session.handle(Input::Ended);
-        self.recorder = None;
-        self.task = None;
+    fn ended(&mut self, job_id: u64, outcome: Outcome, cx: &mut App) {
+        let Some(job) = take_if_ended(&mut self.session, &mut self.active, job_id) else {
+            return;
+        };
         #[allow(
             clippy::cast_precision_loss,
             reason = "recordings are far below 2^52 bytes"
@@ -319,6 +441,11 @@ impl Controller {
         let seconds = outcome.audio.len() as f64 / BYTES_PER_SECOND as f64;
         let result = match outcome.result {
             Ok(text) if text.trim().is_empty() => {
+                if job.kind == Job::Dictation && !outcome.audio.is_empty() {
+                    self.last.audio = outcome.audio;
+                    self.last.entry = None;
+                    self.last.counted = false;
+                }
                 return self.message("Didn't catch anything".into(), cx);
             }
             Ok(text) => Ok(text),
@@ -331,29 +458,42 @@ impl Controller {
             Ok(text) => Transcript::Text(text.clone()),
             Err(err) => Transcript::Failed(err.clone()),
         };
-        match self.job {
-            Job::Dictation => {
-                self.last_entry = history::record(cx, transcript, &outcome.audio, seconds);
-                self.last_audio = outcome.audio;
+        let recorded_id = match self.last.action_for(job.kind) {
+            HistoryAction::Record => history::record(cx, transcript, &outcome.audio, seconds),
+            HistoryAction::Retried(id) => {
+                history::retried(cx, id, transcript);
+                None
             }
-            Job::RetryLast => match self.last_entry {
-                Some(id) => history::retried(cx, id, transcript),
-                None => {
-                    self.last_entry = history::record(cx, transcript, &outcome.audio, seconds);
-                }
-            },
-            Job::RetryEntry(id) => history::retried(cx, id, transcript),
-        }
+            HistoryAction::Skip => None,
+        };
+        let retryable_id =
+            self.last
+                .apply_outcome(job.kind, result.is_ok(), outcome.audio, recorded_id);
         match result {
             Ok(text) => {
-                self.last_text = Some(text.clone());
-                if let Job::RetryEntry(_) = self.job {
-                    self.hide(cx);
+                self.last.text = Some(text.clone());
+                if !matches!(job.kind, Job::RetryEntry(_)) {
+                    self.paste(text, job.target);
+                }
+                if job.limit_hit {
+                    self.message("Session limit reached".into(), cx);
                 } else {
-                    self.paste(text, self.target);
+                    self.hide(cx);
                 }
             }
-            Err(err) => self.message(format!("{err} · You can retry it from History"), cx),
+            Err(err) => {
+                let has_saved_audio = retryable_id.is_some_and(|id| {
+                    cx.global::<History>()
+                        .entries()
+                        .any(|e| e.id == id && e.has_audio)
+                });
+                let message = if has_saved_audio {
+                    format!("{err} · You can retry it from History")
+                } else {
+                    err
+                };
+                self.message(message, cx);
+            }
         }
     }
 
@@ -416,5 +556,149 @@ impl Controller {
             Ok(window) => self.window = Some(window),
             Err(err) => tracing::error!("can't open the window: {err:#}"),
         }
+    }
+}
+
+fn should_show_interim(session: Session, active: Option<&ActiveJob>, job_id: u64) -> bool {
+    active.is_some_and(|j| j.id == job_id) && matches!(session, Session::Holding | Session::Toggled)
+}
+
+fn take_if_ended(
+    session: &mut Session,
+    active: &mut Option<ActiveJob>,
+    job_id: u64,
+) -> Option<ActiveJob> {
+    let job = active.take_if(|j| j.id == job_id)?;
+    session.handle(Input::Ended);
+    Some(job)
+}
+
+fn apply_session_limit(session: &mut Session, active: &mut Option<ActiveJob>, job_id: u64) -> bool {
+    let Some(job) = active.as_mut().filter(|j| j.id == job_id) else {
+        return false;
+    };
+    if matches!(session.handle(Input::LimitReached), Some(Command::Stop)) {
+        job.limit_hit = true;
+        job.recorder = None;
+        return true;
+    }
+    false
+}
+
+fn paste_error_message(err: &paste::Error) -> String {
+    match err {
+        paste::Error::WindowChanged => "Window changed — text copied".into(),
+        paste::Error::Elevated => "Couldn't paste here — text copied".into(),
+        _ => format!("Couldn't paste: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::oneshot;
+
+    use super::{
+        ActiveJob, HistoryAction, Job, LastDictation, apply_session_limit, paste_error_message,
+        should_show_interim, take_if_ended,
+    };
+    use crate::paste;
+    use crate::session::{Command, Input, Session};
+
+    fn dummy_job(id: u64) -> (ActiveJob, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _guard = tx;
+            std::future::pending::<()>().await;
+        });
+        let job = ActiveJob {
+            id,
+            kind: Job::Dictation,
+            recorder: None,
+            task,
+            target: None,
+            limit_hit: false,
+        };
+        (job, rx)
+    }
+
+    #[tokio::test]
+    async fn stale_job_events_are_ignored_after_cancel_and_restart() {
+        let mut session = Session::default();
+        assert_eq!(session.handle(Input::HoldDown), Some(Command::Start));
+        let (job_a, guard_a) = dummy_job(1);
+        let mut active = Some(job_a);
+
+        // Cancel A: drops ActiveJob A, aborting its task.
+        assert_eq!(session.handle(Input::Cancel), Some(Command::Abort));
+        drop(active.take());
+        assert!(guard_a.await.is_err());
+
+        // Immediate Start B.
+        assert_eq!(session.handle(Input::HoldDown), Some(Command::Start));
+        let (job_b, _guard_b) = dummy_job(2);
+        active = Some(job_b);
+
+        // Late Interim(A), SessionLimit(A), and Ended(A) must all be ignored so B stays active.
+        assert!(!should_show_interim(session, active.as_ref(), 1));
+        assert!(!apply_session_limit(&mut session, &mut active, 1));
+        assert!(take_if_ended(&mut session, &mut active, 1).is_none());
+        assert_eq!(session, Session::Holding);
+        assert_eq!(active.as_ref().map(|j| j.id), Some(2));
+        assert!(should_show_interim(session, active.as_ref(), 2));
+
+        // B reaches session limit, then finishes cleanly.
+        assert!(apply_session_limit(&mut session, &mut active, 2));
+        assert_eq!(session, Session::Finishing);
+        assert!(active.as_ref().is_some_and(|j| j.limit_hit));
+
+        let finished = take_if_ended(&mut session, &mut active, 2).expect("B ends");
+        assert!(finished.limit_hit);
+        assert_eq!(session, Session::Idle);
+        assert!(active.is_none());
+    }
+
+    #[test]
+    fn retry_last_does_not_double_count_when_keep_history_is_off() {
+        let mut last = LastDictation::default();
+
+        // Dictation succeeds with keep_history == false (recorded_id = None).
+        assert_eq!(last.action_for(Job::Dictation), HistoryAction::Record);
+        last.apply_outcome(Job::Dictation, true, vec![1, 2, 3], None);
+        assert!(last.counted);
+        assert_eq!(last.entry, None);
+        assert_eq!(last.audio, [1, 2, 3]);
+
+        // Retrying an already-counted dictation skips history::record.
+        assert_eq!(last.action_for(Job::RetryLast), HistoryAction::Skip);
+
+        // Next dictation fails with audio; retry succeeds and counts once, then subsequent retries skip.
+        assert_eq!(last.action_for(Job::Dictation), HistoryAction::Record);
+        last.apply_outcome(Job::Dictation, false, vec![4, 5], None);
+        assert!(!last.counted);
+        assert_eq!(last.audio, [4, 5]);
+
+        assert_eq!(last.action_for(Job::RetryLast), HistoryAction::Record);
+        last.apply_outcome(Job::RetryLast, true, vec![4, 5], None);
+        assert!(last.counted);
+        assert_eq!(last.action_for(Job::RetryLast), HistoryAction::Skip);
+
+        // An early failure with empty audio preserves the previous recording and counted state.
+        last.apply_outcome(Job::Dictation, false, Vec::new(), None);
+        assert_eq!(last.audio, [4, 5]);
+        assert!(last.counted);
+    }
+
+    #[test]
+    fn paste_error_messages_match_spec() {
+        assert_eq!(
+            paste_error_message(&paste::Error::WindowChanged),
+            "Window changed — text copied"
+        );
+        assert_eq!(
+            paste_error_message(&paste::Error::Elevated),
+            "Couldn't paste here — text copied"
+        );
+        let other = paste::Error::Clipboard(arboard::Error::ContentNotAvailable);
+        assert!(paste_error_message(&other).starts_with("Couldn't paste: "));
     }
 }

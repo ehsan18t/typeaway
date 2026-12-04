@@ -19,6 +19,8 @@ pub enum Input {
     Toggle,
     Cancel,
     Retry,
+    /// Recording reached the 10-minute session cap.
+    LimitReached,
     /// The transcription task finished, successfully or not.
     Ended,
 }
@@ -38,7 +40,9 @@ impl Session {
             (S::Idle, I::HoldDown) => (S::Holding, Some(C::Start)),
             (S::Idle, I::Toggle) => (S::Toggled, Some(C::Start)),
             (S::Idle, I::Retry) => (S::Finishing, Some(C::Retry)),
-            (S::Holding, I::HoldUp) | (S::Toggled, I::Toggle) => (S::Finishing, Some(C::Stop)),
+            (S::Holding, I::HoldUp)
+            | (S::Toggled, I::Toggle)
+            | (S::Holding | S::Toggled, I::LimitReached) => (S::Finishing, Some(C::Stop)),
             (S::Holding | S::Toggled | S::Finishing, I::Cancel) => (S::Idle, Some(C::Abort)),
             (_, I::Ended) => (S::Idle, None),
             (state, _) => (state, None),
@@ -123,5 +127,23 @@ mod tests {
     #[test]
     fn retry_only_from_idle() {
         assert_eq!(run(&[I::Retry]), (S::Finishing, vec![C::Retry]));
+    }
+
+    #[test]
+    fn limit_reached_stops_recording_and_finishes_on_ended() {
+        assert_eq!(
+            run(&[I::HoldDown, I::LimitReached]),
+            (S::Finishing, vec![C::Start, C::Stop])
+        );
+        assert_eq!(
+            run(&[I::Toggle, I::LimitReached, I::Ended]),
+            (S::Idle, vec![C::Start, C::Stop])
+        );
+        // Ignored once already finishing or idle.
+        assert_eq!(
+            run(&[I::HoldDown, I::HoldUp, I::LimitReached]),
+            (S::Finishing, vec![C::Start, C::Stop])
+        );
+        assert_eq!(run(&[I::LimitReached]), (S::Idle, vec![]));
     }
 }
