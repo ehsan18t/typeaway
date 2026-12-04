@@ -156,6 +156,14 @@ fn run_converter(
     while let Ok(event) = raw_rx.recv() {
         match event {
             RawEvent::Samples(samples) => converter.push(&samples),
+            RawEvent::Error(err) if is_non_fatal(&err) => {
+                tracing::debug!(
+                    job_id = converter.job_id,
+                    kind = ?err.kind(),
+                    error = %err,
+                    "ignoring non-fatal microphone stream notice"
+                );
+            }
             RawEvent::Error(err) => {
                 if let Some(cb) = on_error.take() {
                     cb(Error::Device(err));
@@ -164,6 +172,16 @@ fn run_converter(
         }
     }
     converter.finish();
+}
+
+/// Stream notices that cpal recovers from or delivers while continuing to stream audio.
+/// In particular, Windows WASAPI sets `DATA_DISCONTINUITY` (`Xrun`) on the first packet when
+/// another app is already sharing the microphone and `device_position` is non-zero.
+fn is_non_fatal(err: &cpal::Error) -> bool {
+    matches!(
+        err.kind(),
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
 }
 
 struct Converter {
@@ -564,5 +582,31 @@ mod tests {
         worker.join().expect("join worker");
         assert_eq!(chunks_rx.try_recv().expect("flushed tail").len(), 200);
         assert!(chunks_rx.is_closed());
+    }
+
+    #[test]
+    fn non_fatal_xrun_does_not_fail_stream_or_stop_audio() {
+        let (chunks_tx, mut chunks_rx) = unbounded_channel();
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let (err_tx, err_rx) = mpsc::channel();
+        let converter = Converter::new(1, 16_000, 1, chunks_tx).expect("valid converter");
+
+        let worker = std::thread::spawn(move || {
+            run_converter(&raw_rx, converter, move |err| {
+                let _ = err_tx.send(err);
+            });
+        });
+
+        raw_tx
+            .send(RawEvent::Error(cpal::Error::new(cpal::ErrorKind::Xrun)))
+            .expect("send xrun");
+        raw_tx
+            .send(RawEvent::Samples(vec![0.25; 100]))
+            .expect("send samples");
+        drop(raw_tx);
+
+        worker.join().expect("join worker");
+        assert!(err_rx.try_recv().is_err());
+        assert_eq!(chunks_rx.try_recv().expect("flushed audio").len(), 200);
     }
 }
