@@ -32,29 +32,46 @@ pub enum Error {
 }
 
 /// The keys of a shortcut, modifiers first. Left and right modifiers are different keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "Vec<Key>")]
 pub struct Shortcut(Vec<Key>);
+
+impl Serialize for Shortcut {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl From<Vec<Key>> for Shortcut {
+    fn from(keys: Vec<Key>) -> Self {
+        Self(normalize(keys))
+    }
+}
 
 impl Shortcut {
     /// Needs Ctrl, Alt or Win (two modifiers if there's no other key), except for a lone function
     /// key: anything else would fire while typing.
     pub fn new(keys: impl IntoIterator<Item = Key>) -> Result<Self, Error> {
-        let mut keys: Vec<Key> = keys.into_iter().collect();
-        keys.sort_by_key(|&key| (rank(key), key));
-        let has_modifier = keys.iter().any(|&key| matches!(rank(key), 0 | 1 | 3));
-        let modifiers_only = keys.iter().all(|&key| rank(key) < 4);
-        let function_key = matches!(keys.as_slice(), [key] if is_function_key(*key));
-        let shortcut = Self(keys);
-        if function_key || (has_modifier && !(modifiers_only && shortcut.0.len() < 2)) {
+        let shortcut = Self(normalize(keys.into_iter().collect()));
+        if shortcut.is_valid() {
             Ok(shortcut)
         } else {
             Err(Error::NeedsModifier(shortcut))
         }
     }
 
+    pub fn is_valid(&self) -> bool {
+        let has_modifier = self.0.iter().any(|&key| matches!(rank(key), 0 | 1 | 3));
+        let modifiers_only = self.0.iter().all(|&key| is_modifier(key));
+        let function_key = matches!(self.0.as_slice(), [key] if is_function_key(*key));
+        function_key || (has_modifier && !(modifiers_only && self.0.len() < 2))
+    }
+
     fn is_held(&self, held: &HashSet<Key>) -> bool {
         self.0.iter().all(|key| held.contains(key))
+            && held
+                .iter()
+                .all(|&key| !is_modifier(key) || self.contains(key))
     }
 
     fn contains(&self, key: Key) -> bool {
@@ -104,10 +121,44 @@ fn rank(key: Key) -> u8 {
     }
 }
 
+fn normalize(mut keys: Vec<Key>) -> Vec<Key> {
+    keys.sort_by_key(|&key| (rank(key), key));
+    keys.dedup();
+    keys
+}
+
+fn is_modifier(key: Key) -> bool {
+    rank(key) < 4
+}
+
 fn is_function_key(key: Key) -> bool {
-    format!("{key:?}")
-        .strip_prefix('F')
-        .is_some_and(|n| n.parse::<u8>().is_ok())
+    matches!(
+        key,
+        Key::F1
+            | Key::F2
+            | Key::F3
+            | Key::F4
+            | Key::F5
+            | Key::F6
+            | Key::F7
+            | Key::F8
+            | Key::F9
+            | Key::F10
+            | Key::F11
+            | Key::F12
+            | Key::F13
+            | Key::F14
+            | Key::F15
+            | Key::F16
+            | Key::F17
+            | Key::F18
+            | Key::F19
+            | Key::F20
+            | Key::F21
+            | Key::F22
+            | Key::F23
+            | Key::F24
+    )
 }
 
 /// Watches the keyboard for the hold and toggle shortcuts and Esc until dropped.
@@ -121,6 +172,12 @@ impl Hotkeys {
         toggle: Shortcut,
         on_input: impl Fn(Input) + Send + 'static,
     ) -> Result<Self, Error> {
+        if !hold.is_valid() {
+            return Err(Error::NeedsModifier(hold));
+        }
+        if !toggle.is_valid() {
+            return Err(Error::NeedsModifier(toggle));
+        }
         if hold == toggle {
             return Err(Error::Duplicate(hold));
         }
@@ -129,7 +186,12 @@ impl Hotkeys {
         let mut matcher = Matcher::new(hold, toggle);
         thread::spawn(move || {
             loop {
-                match tap.recv_timeout(STOP_POLL) {
+                let event = tap.recv_timeout(STOP_POLL);
+                // Check stop before handling an event so dropping Hotkeys never emits a ghost input.
+                if matches!(stopped.try_recv(), Err(TryRecvError::Disconnected)) {
+                    return;
+                }
+                match event {
                     Ok(event) => {
                         if let Some(input) = matcher.process(event.kind) {
                             if matcher.fired_with_win(input) {
@@ -140,9 +202,6 @@ impl Hotkeys {
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
-                }
-                if let Err(TryRecvError::Disconnected) = stopped.try_recv() {
-                    return;
                 }
             }
         });
@@ -172,7 +231,10 @@ impl Matcher {
     /// A shortcut fires when its last key goes down, not when an unrelated key joins it.
     fn process(&mut self, event: EventKind) -> Option<Input> {
         match event {
-            EventKind::KeyRepeat(_) => None,
+            // Unnamed keys include the Start menu mask this app sends while Win is held.
+            EventKind::KeyDown(Key::Unknown(_))
+            | EventKind::KeyUp(Key::Unknown(_))
+            | EventKind::KeyRepeat(_) => None,
             EventKind::KeyDown(key) => {
                 self.held.insert(key);
                 if key == Key::Escape {
@@ -380,5 +442,104 @@ mod tests {
     fn recording_rejects_a_bare_key() {
         let recorded = record(&[KeyDown(Key::K), KeyUp(Key::K)]);
         assert!(matches!(recorded, Some(Err(Error::NeedsModifier(_)))));
+    }
+
+    #[test]
+    fn duplicate_keys_are_deduped_and_rejected_when_single_modifier_remains() {
+        assert!(matches!(
+            Shortcut::new([Key::ControlLeft, Key::ControlLeft]),
+            Err(Error::NeedsModifier(_))
+        ));
+        assert_eq!(
+            shortcut([Key::ControlLeft, Key::K, Key::K]),
+            shortcut([Key::ControlLeft, Key::K])
+        );
+    }
+
+    #[test]
+    fn toml_round_trip_preserves_array_format_and_normalizes() {
+        #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+        struct Doc {
+            hold: Shortcut,
+        }
+
+        let serialized = toml::to_string(&Doc {
+            hold: shortcut([Key::ControlLeft, Key::MetaLeft]),
+        })
+        .expect("serialize shortcut");
+        assert_eq!(serialized, "hold = [\"ControlLeft\", \"MetaLeft\"]\n");
+
+        let round_tripped: Doc = toml::from_str(&serialized).expect("deserialize round-trip");
+        assert_eq!(
+            round_tripped.hold,
+            shortcut([Key::ControlLeft, Key::MetaLeft])
+        );
+
+        let normalized: Doc =
+            toml::from_str("hold = [\"J\", \"AltLeft\", \"ControlLeft\", \"AltLeft\"]")
+                .expect("deserialize unsorted duplicates");
+        assert_eq!(
+            normalized.hold,
+            shortcut([Key::ControlLeft, Key::AltLeft, Key::J])
+        );
+    }
+
+    #[test]
+    fn start_rejects_invalid_deserialized_shortcut() {
+        #[derive(serde::Deserialize)]
+        struct Doc {
+            keys: Shortcut,
+        }
+
+        let parsed: Doc = toml::from_str("keys = [\"K\"]").expect("deserializes without crashing");
+        assert!(!parsed.keys.is_valid());
+        let valid = shortcut([Key::ControlLeft, Key::MetaLeft]);
+        assert!(matches!(
+            super::Hotkeys::start(parsed.keys.clone(), valid.clone(), |_| {}),
+            Err(Error::NeedsModifier(_))
+        ));
+        assert!(matches!(
+            super::Hotkeys::start(valid, parsed.keys, |_| {}),
+            Err(Error::NeedsModifier(_))
+        ));
+    }
+
+    #[test]
+    fn extra_modifiers_block_match_but_non_modifiers_do_not() {
+        let mut m = matcher();
+        let shift_ctrl_win = [
+            KeyDown(Key::ShiftLeft),
+            KeyDown(Key::ControlLeft),
+            KeyDown(Key::MetaLeft),
+            KeyUp(Key::MetaLeft),
+            KeyUp(Key::ControlLeft),
+            KeyUp(Key::ShiftLeft),
+        ];
+        assert_eq!(run(&mut m, &shift_ctrl_win), []);
+
+        let ctrl_alt_shift_j = [
+            KeyDown(Key::ControlLeft),
+            KeyDown(Key::AltLeft),
+            KeyDown(Key::ShiftLeft),
+            KeyDown(Key::J),
+            KeyUp(Key::J),
+            KeyUp(Key::ShiftLeft),
+            KeyUp(Key::AltLeft),
+            KeyUp(Key::ControlLeft),
+        ];
+        assert_eq!(run(&mut m, &ctrl_alt_shift_j), []);
+
+        let while_holding_w = [
+            KeyDown(Key::W),
+            KeyDown(Key::ControlLeft),
+            KeyDown(Key::MetaLeft),
+            KeyUp(Key::MetaLeft),
+            KeyUp(Key::ControlLeft),
+            KeyUp(Key::W),
+        ];
+        assert_eq!(
+            run(&mut m, &while_holding_w),
+            [Input::HoldDown, Input::HoldUp]
+        );
     }
 }
