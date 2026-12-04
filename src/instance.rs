@@ -29,17 +29,9 @@ pub fn watch(listener: Listener, on_launch: impl Fn() + Send + 'static) {
     thread::Builder::new()
         .name("instance".into())
         .spawn(move || {
-            for conn in listener.incoming() {
-                match conn {
-                    Ok(_) => {
-                        tracing::debug!("second instance requested app window");
-                        on_launch();
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "single-instance listener failed");
-                        break;
-                    }
-                }
+            for _ in listener.incoming().filter_map(Result::ok) {
+                tracing::debug!("second instance requested app window");
+                on_launch();
             }
         })
         .expect("spawn instance thread");
