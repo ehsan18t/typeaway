@@ -1,11 +1,12 @@
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::setting::{
-    RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage,
+    RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings, SettingsState,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, h_flex,
@@ -14,13 +15,14 @@ use std::time::Duration;
 
 use gpui_kit::{
     App, AppContext as _, Axis, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Task, WeakEntity, Window,
+    Task, WeakEntity, Window, px,
 };
 use keytap::{EventKind, Key, Tap};
 
 use crate::app::{Event, Events};
+use crate::autostart;
 use crate::config::{self, Config};
-use crate::history::{self, History, Retention};
+use crate::history::{self, History, Retention, SaveAudio};
 use crate::hotkeys::{self, Recording, Shortcut};
 use crate::keys::{self, ApiKey};
 use crate::provider::{self, Provider};
@@ -28,19 +30,26 @@ use crate::provider::{self, Provider};
 /// Google's terms (effective 2026-03-23) let it use unpaid-tier content to improve its products.
 const FREE_TIER_NOTICE: &str = "Google may use what you dictate to improve its products. Turn off \"Free tier key\" if billing is enabled on the key's project.";
 
-/// The settings pages, in sidebar order.
-pub(super) fn pages(
-    provider: &dyn Provider,
-    free_tier: bool,
+/// The Settings screen: its own sidebar of pages.
+pub(super) fn render(
+    state: &Entity<SettingsState>,
     microphones: Vec<(SharedString, SharedString)>,
-) -> [SettingPage; 5] {
-    [
-        service_page(provider, free_tier),
-        dictation_page(),
-        microphone_page(microphones),
-        shortcuts_page(),
-        privacy_page(),
-    ]
+    cx: &App,
+) -> impl IntoElement {
+    let config = cx.global::<Config>();
+    // Keep this order in step with `SettingsPage`.
+    Settings::new("settings")
+        .state(state)
+        .sidebar_width(px(220.))
+        .with_group_variant(GroupBoxVariant::Outline)
+        .pages([
+            general_page(),
+            service_page(config.provider(), config.free_tier),
+            dictation_page(),
+            microphone_page(microphones),
+            shortcuts_page(),
+            history_page(),
+        ])
 }
 
 fn service_page(provider: &dyn Provider, free_tier: bool) -> SettingPage {
@@ -182,52 +191,123 @@ fn shortcuts_page() -> SettingPage {
         )
 }
 
-fn privacy_page() -> SettingPage {
+fn history_page() -> SettingPage {
     let retention = Retention::ALL
         .iter()
         .map(|r| (r.label().into(), r.label().into()))
         .collect();
-    SettingPage::new("Privacy")
-        .icon(Icon::new(Lucide::ShieldCheck))
-        .description(
-            "Audio is never saved. Your key stays in the system keychain, and what you say goes only to the provider you pick.",
-        )
-        .group(SettingGroup::new().items([
-            SettingItem::new(
-                "Keep history",
-                SettingField::switch(
-                    |cx| cx.global::<Config>().keep_history,
-                    |on, cx| config::update(cx, |c| c.keep_history = on),
+    let save_audio = SaveAudio::ALL
+        .iter()
+        .map(|s| (s.label().into(), s.label().into()))
+        .collect();
+    SettingPage::new("History settings")
+        .icon(Icon::new(Lucide::Clock))
+        .description("What is kept on this computer, and for how long.")
+        .group(
+            SettingGroup::new().items([
+                SettingItem::new(
+                    "Save transcripts",
+                    SettingField::switch(
+                        |cx| cx.global::<Config>().keep_history,
+                        |on, cx| config::update(cx, |c| c.keep_history = on),
+                    ),
+                )
+                .description(
+                    "Keeps what you dictate so you can find, copy or retry it in History.",
                 ),
-            )
-            .description("Saves what you dictate on this computer so you can find it later."),
-            SettingItem::new(
-                "Keep dictations for",
-                SettingField::dropdown(
-                    retention,
-                    |cx| cx.global::<Config>().history_retention.label().into(),
-                    |value, cx| {
-                        if let Some(&retention) = Retention::ALL.iter().find(|r| value == r.label()) {
-                            config::update(cx, |c| c.history_retention = retention);
-                            history::update(cx, |h| h.prune(retention));
+                SettingItem::new(
+                    "Save recordings",
+                    SettingField::dropdown(
+                        save_audio,
+                        |cx| cx.global::<Config>().save_audio.label().into(),
+                        |value, cx| {
+                            if let Some(&save) = SaveAudio::ALL.iter().find(|s| value == s.label())
+                            {
+                                config::update(cx, |c| c.save_audio = save);
+                            }
+                        },
+                    ),
+                )
+                .description(
+                    "A saved recording can be transcribed again from History. Saved as WAV files.",
+                ),
+                SettingItem::new(
+                    "Keep history for",
+                    SettingField::dropdown(
+                        retention,
+                        |cx| cx.global::<Config>().history_retention.label().into(),
+                        |value, cx| {
+                            if let Some(&retention) =
+                                Retention::ALL.iter().find(|r| value == r.label())
+                            {
+                                config::update(cx, |c| c.history_retention = retention);
+                                history::prune(cx, retention);
+                            }
+                        },
+                    ),
+                )
+                .description("Older dictations and their recordings are deleted."),
+                SettingItem::new(
+                    "Saved files",
+                    SettingField::render(|_, _, _| {
+                        Button::new("open-history-folder")
+                            .icon(IconName::FolderOpen)
+                            .label("Open folder")
+                            .outline()
+                            .on_click(|_, _, cx| {
+                                let dir = cx.global::<History>().dir().to_owned();
+                                cx.open_with_system(&dir);
+                            })
+                    }),
+                )
+                .description("Where history and recordings are stored."),
+                SettingItem::new(
+                    "Clear history",
+                    SettingField::render(|_, _, cx| {
+                        Button::new("clear-history-setting")
+                            .icon(Icon::new(Lucide::Trash))
+                            .label("Clear history…")
+                            .outline()
+                            .disabled(cx.global::<History>().is_empty())
+                            .on_click(|_, window, cx| super::history::confirm_clear(window, cx))
+                    }),
+                )
+                .description("Deletes every saved dictation and recording. Totals on Home stay."),
+            ]),
+        )
+}
+
+fn general_page() -> SettingPage {
+    SettingPage::new("General")
+        .icon(Icon::new(IconName::Settings))
+        .description("How STT Typer runs.")
+        .group(
+            SettingGroup::new().items([SettingItem::new(
+                START_WITH_OS,
+                SettingField::switch(
+                    |_| {
+                        autostart::is_enabled().unwrap_or_else(|err| {
+                            tracing::warn!("reading the start-up setting failed: {err}");
+                            false
+                        })
+                    },
+                    |on, cx| {
+                        if let Err(err) = autostart::set(on) {
+                            tracing::error!("changing the start-up setting failed: {err}");
                         }
+                        // The switch reads the OS setting, so redraw it.
+                        cx.refresh_windows();
                     },
                 ),
-            ),
-            SettingItem::new(
-                "Clear history",
-                SettingField::render(|_, _, cx| {
-                    Button::new("clear-history-setting")
-                        .icon(Icon::new(Lucide::Trash))
-                        .label("Clear history…")
-                        .outline()
-                        .disabled(cx.global::<History>().is_empty())
-                        .on_click(|_, window, cx| super::history::confirm_clear(window, cx))
-                }),
             )
-            .description("Deletes every saved dictation. Usage totals on Home stay."),
-        ]))
+            .description("Starts in the tray when you sign in, ready to dictate.")]),
+        )
 }
+
+#[cfg(windows)]
+const START_WITH_OS: &str = "Start with Windows";
+#[cfg(not(windows))]
+const START_WITH_OS: &str = "Start when you sign in";
 
 /// The stock input field can't mask its text, so the key gets its own masked input.
 fn api_key_input(_: &RenderOptions, window: &mut Window, cx: &mut App) -> Input {

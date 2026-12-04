@@ -2,10 +2,12 @@
 
 mod app;
 mod audio;
+mod autostart;
 mod config;
 mod history;
 mod hotkeys;
 mod keys;
+mod os_window;
 mod paste;
 mod pill;
 mod provider;
@@ -58,6 +60,7 @@ fn main() {
     tracing_subscriber::fmt::init();
     gpui_kit::application().with_assets(Assets).run(|cx| {
         gpui_kit::init(cx);
+        ui::init(cx);
         cx.set_quit_mode(QuitMode::Explicit);
         if let Err(err) = app::start(cx) {
             tracing::error!("startup failed: {err:#}");

@@ -18,10 +18,11 @@
 3. **No silent failures.** Every failure (no key, bad key, rate limit, network, microphone, paste)
    shows a clear message. A failed dictation is never lost: the last recording and last text stay
    in memory so the user can retry or paste again.
-4. **Privacy.** Keys live only in the OS credential store. Audio is never written to disk.
-   Transcripts are written only to the local history file, and only while "Keep history" is on
-   (default on, kept 30 days, clearable). No telemetry. Logs never contain keys, audio or
-   transcripts.
+4. **Privacy.** Keys live only in the OS credential store. Transcripts and recordings are written
+   only to the local history folder, as History settings allow: "Save transcripts" (default on),
+   "Save recordings" (never / only when transcription fails (default) / always), kept 30 days by
+   default, clearable. Removing an entry deletes its recording. No telemetry. Logs never contain
+   keys, audio or transcripts.
 5. **Free-tier honesty.** Under Google's current terms (effective 2026-03-23), content sent on the
    unpaid tier is used by Google to improve its products. Paid use (a project with active
    billing) is not. The user marks each key as free or paid when adding it. While a key is marked
@@ -153,14 +154,20 @@ for **Retry** / **Paste last**.
   Quit.
 
 ### App window
-One window with a sidebar, created when opened and closed fully when dismissed:
-- **Home:** what to do next (add a key, or which shortcuts dictate), the provider, model and tier,
-  today's and all-time counts (dictations, words, minutes spoken), and the latest dictations.
-- **History:** every kept dictation by day, searchable, each with Copy and Delete; Clear all asks
-  first. Usage totals are kept even with history off, as numbers only.
-- **Settings pages:** Speech service (provider, model, key, free tier), Dictation, Microphone,
-  Shortcuts, Privacy (keep history, how long, clear). Still to add: key test, level meter, paste
-  method, autostart.
+One window, created the first time it opens and then reused: closing or minimizing hides it in the
+tray (GPUI keeps working for minimized windows and leaks memory for destroyed ones; see §11a).
+- **Home** (the main screen): a greeting with History and Settings buttons, what to do next (add a
+  key, or which shortcuts dictate), the provider, model and tier, today's and all-time counts
+  (dictations, words, minutes spoken), and the latest dictations.
+- **History:** every kept dictation by day, searchable. Each has Copy (text), Retry (if its
+  recording was saved) and Remove (with its recording). Failed dictations are kept too, so they
+  can be retried. Clear all asks first. Usage totals are kept even with history off, as numbers
+  only.
+- **Settings** (its own sidebar): General (start with Windows), Speech service (provider, model,
+  key, free tier), Dictation, Microphone, Shortcuts, History settings (save transcripts, save
+  recordings, how long, open folder, clear). Still to add: key test, level meter, paste method.
+- **Theme:** always dark, `assets/theme.json` on top of gpui-kit's dark defaults, with the icon's
+  violet as the accent.
 
 ---
 
@@ -221,7 +228,7 @@ and cleared on quit.
 | Single instance + CLI trigger | `interprocess` (named pipe / Unix socket) | 2.4.11 |
 | Clipboard | `arboard` (`wayland-data-control` feature) | 3.7.0 |
 | Paste / typing | `enigo` | 0.6.1 |
-| Autostart | `auto-launch` | 0.6.0 |
+| Autostart | `auto-launch` | 0.6.1 |
 | Notifications | `notify-rust` | 4.19.0 |
 | Keys | `keyring-core` + `windows-native-keyring-store` / `dbus-secret-service-keyring-store` | 1.1.0 / 1.1.0 / 1.1.0 |
 | Async runtime (network) | `tokio` | 1.54.1 |
@@ -235,6 +242,7 @@ and cleared on quit.
 | History file, local dates | `serde_json` + `jiff` (already in the tree via gpui-kit) | 1 / 1.1.0 |
 | Tray icon PNG | `image` (`png` only; already in the tree via arboard) | 0.25.10 |
 | Exe icon | `embed-resource` (build; already in the tree via GPUI) | 3.0.12 |
+| Native window handle (hide/show) | `raw-window-handle` (already in the tree via GPUI) | 0.6.2 |
 | Logging | `tracing` | 0.1.44 |
 
 Notes:
@@ -273,11 +281,13 @@ src/
   keys.rs        keyring-core store and ApiKey
   config.rs      serde + toml settings file
   pill.rs        overlay window
-  history.rs     history file: kept dictations and usage totals
-  ui.rs          app window: sidebar navigation, title bar, theme
+  history.rs     history folder: dictations, WAV recordings, usage totals
+  autostart.rs   start with the OS session (auto-launch)
+  os_window.rs   hide/show native windows (per-platform modules)
+  ui.rs          app window: screens, title bar, theme
   ui/
     home.rs      dashboard
-    history.rs   history list
+    history.rs   history screen and entry rows
     settings.rs  settings pages and the shortcut recorder
 ```
 Each provider implements one trait: id, name, key hint, model list, and `transcribe`, which takes
@@ -346,6 +356,15 @@ the gpui-kit Settings sidebar, with Settings as a section heading. The app has a
 (`assets/icon.svg`, a waveform turning into a text cursor), compiled into the exe as resource 1,
 which GPUI uses for every window, and decoded for the tray. Hotkeys now pause only while a
 shortcut field is recording, not whenever the window is focused.
+
+Window lifecycle, measured on Windows 11 (debug build):
+- Destroying and reopening the app window leaked 17–24 MB of private memory per open. Hiding it
+  (`SW_HIDE`) and showing the same window kept memory flat over repeated opens. The pill is
+  reused the same way.
+- GPUI's vsync thread checks every window on every refresh. Idle CPU: 0.3% with the window
+  hidden or never opened, about 1.4% visible, 2.3% minimized. So minimizing hides to the tray.
+  Hide only on minimize, not on every "hidden" report: switching virtual desktops cloaks
+  windows, and GPUI reports that as hidden too.
 
 ### Still to run
 Linux X11.

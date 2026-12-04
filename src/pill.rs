@@ -8,6 +8,8 @@ use gpui_kit::{
     WindowHandle, WindowKind, WindowOptions, div, point, pulsating_between, px, rgb, rgba, size,
 };
 
+use crate::os_window;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
     /// Recording, with the live transcript so far.
@@ -120,17 +122,20 @@ pub fn open(state: State, cx: &mut App) -> anyhow::Result<WindowHandle<Pill>> {
     cx.open_window(options, |_, cx| cx.new(|_| Pill { state }))
 }
 
+/// Shows `state`, bringing the pill back if it was hidden.
 pub fn set(handle: WindowHandle<Pill>, state: State, cx: &mut App) {
     handle
-        .update(cx, |pill, _, cx| {
+        .update(cx, |pill, window, cx| {
             pill.state = state;
+            os_window::show_inactive(window);
             cx.notify();
         })
         .ok();
 }
 
-pub fn close(handle: WindowHandle<Pill>, cx: &mut App) {
+/// Hides the pill; it is reused for the next dictation rather than recreated.
+pub fn hide(handle: WindowHandle<Pill>, cx: &mut App) {
     handle
-        .update(cx, |_, window, _| window.remove_window())
+        .update(cx, |_, window, _| os_window::hide(window))
         .ok();
 }

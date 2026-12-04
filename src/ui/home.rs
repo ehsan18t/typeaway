@@ -1,55 +1,71 @@
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
-    AnyElement, App, Div, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
-    img,
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{AnyElement, App, IntoElement, ParentElement as _, Styled as _, div, img, px};
+use jiff::ZonedDateTime;
 
-use super::history::entry_row;
-use super::{Nav, Page};
+use super::history::{Dated, card, entry_row};
+use super::{Nav, Screen, SettingsPage};
 use crate::APP_ICON;
 use crate::config::Config;
 use crate::history::History;
 use crate::hotkeys::Shortcut;
 
 /// How many dictations Home lists.
-const RECENT: usize = 4;
+const RECENT: usize = 3;
 
-pub(super) fn page(nav: Nav) -> SettingPage {
-    SettingPage::new("Home")
-        .icon(Icon::new(Lucide::House))
-        .description("Your dictation at a glance.")
-        .group(
-            SettingGroup::new()
-                .variant(GroupBoxVariant::Normal)
-                .item(SettingItem::render(move |_, window, cx| {
-                    render(&nav, window, cx)
-                })),
-        )
-}
-
-fn render(nav: &Nav, _: &mut Window, cx: &mut App) -> AnyElement {
+pub(super) fn render(nav: &Nav, cx: &App) -> impl IntoElement {
     v_flex()
-        .gap_4()
-        .w_full()
+        .gap_6()
+        .child(header(nav, cx))
         .child(status(nav, cx))
         .child(stats(cx))
         .child(recent(nav, cx))
-        .into_any_element()
 }
 
-fn card(cx: &App) -> Div {
-    v_flex()
-        .rounded_xl()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().group_box)
+fn header(nav: &Nav, cx: &App) -> impl IntoElement {
+    let greeting = match ZonedDateTime::now().hour() {
+        5..12 => "Good morning",
+        12..18 => "Good afternoon",
+        _ => "Good evening",
+    };
+    let (history, settings) = (nav.clone(), nav.clone());
+    h_flex()
+        .justify_between()
+        .child(
+            v_flex()
+                .gap_1()
+                .child(div().text_2xl().font_semibold().child(greeting))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Talk anywhere, and the text lands where your cursor is."),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("open-history")
+                        .icon(Icon::new(Lucide::Clock))
+                        .label("History")
+                        .outline()
+                        .on_click(move |_, _, cx| history.go(Screen::History, cx)),
+                )
+                .child(
+                    Button::new("open-settings")
+                        .icon(IconName::Settings)
+                        .label("Settings")
+                        .outline()
+                        .on_click(move |_, _, cx| settings.go(Screen::Settings, cx)),
+                ),
+        )
 }
 
 /// What to do next: add a key, or which keys start a dictation.
@@ -66,7 +82,7 @@ fn status(nav: &Nav, cx: &App) -> impl IntoElement {
                 .gap_1p5()
                 .child("Hold")
                 .child(keys(&config.hold_keys))
-                .child("anywhere to talk, or press")
+                .child("to talk, or press")
                 .child(keys(&config.toggle_keys))
                 .child("to start and stop.")
                 .into_any_element(),
@@ -83,23 +99,30 @@ fn status(nav: &Nav, cx: &App) -> impl IntoElement {
         )
     };
     let tier = if config.free_tier {
-        Tag::warning().small().child("Free tier")
+        Tag::warning()
+            .outline()
+            .rounded_full()
+            .small()
+            .child("Free tier")
     } else {
-        Tag::success().small().child("Paid tier")
+        Tag::success()
+            .outline()
+            .rounded_full()
+            .small()
+            .child("Paid tier")
     };
-    let go_speech = nav.clone();
-    let add_key = nav.clone();
+    let (add_key, change) = (nav.clone(), nav.clone());
     card(cx)
         .child(
             h_flex()
-                .gap_4()
-                .p_5()
-                .child(img(APP_ICON).size_12().flex_none())
+                .gap_5()
+                .p_6()
+                .child(img(APP_ICON).size(px(56.)).flex_none())
                 .child(
                     v_flex()
                         .flex_1()
-                        .gap_1()
-                        .child(div().text_lg().font_semibold().child(title))
+                        .gap_1p5()
+                        .child(div().text_xl().font_semibold().child(title))
                         .child(
                             div()
                                 .text_sm()
@@ -112,14 +135,14 @@ fn status(nav: &Nav, cx: &App) -> impl IntoElement {
                         Button::new("add-key")
                             .label("Add API key")
                             .primary()
-                            .on_click(move |_, _, cx| add_key.go(Page::Speech, cx)),
+                            .on_click(move |_, _, cx| add_key.settings(SettingsPage::Speech, cx)),
                     )
                 }),
         )
         .child(
             h_flex()
                 .gap_2()
-                .px_5()
+                .px_6()
                 .py_3()
                 .border_t_1()
                 .border_color(theme.border)
@@ -138,7 +161,7 @@ fn status(nav: &Nav, cx: &App) -> impl IntoElement {
                         .label("Change")
                         .ghost()
                         .small()
-                        .on_click(move |_, _, cx| go_speech.go(Page::Speech, cx)),
+                        .on_click(move |_, _, cx| change.settings(SettingsPage::Speech, cx)),
                 ),
         )
 }
@@ -151,27 +174,26 @@ fn stats(cx: &App) -> impl IntoElement {
     let history = cx.global::<History>();
     let (today, total) = (history.today(), history.total());
     h_flex()
-        .gap_3()
-        .child(stat("Today", grouped(today.dictations), "dictations", cx))
-        .child(stat("Today", grouped(today.words), "words", cx))
-        .child(stat("All time", grouped(total.words), "words", cx))
-        .child(stat(
-            "All time",
-            minutes(total.seconds),
-            "minutes spoken",
-            cx,
-        ))
+        .gap_4()
+        .child(stat("Dictations today", grouped(today.dictations), cx))
+        .child(stat("Words today", grouped(today.words), cx))
+        .child(stat("Words all time", grouped(total.words), cx))
+        .child(stat("Minutes spoken", minutes(total.seconds), cx))
 }
 
-fn stat(period: &'static str, value: String, unit: &'static str, cx: &App) -> impl IntoElement {
-    let muted = cx.theme().muted_foreground;
+fn stat(label: &'static str, value: String, cx: &App) -> impl IntoElement {
     card(cx)
         .flex_1()
-        .gap_1()
-        .p_4()
-        .child(div().text_xs().text_color(muted).child(period))
-        .child(div().text_2xl().font_semibold().child(value))
-        .child(div().text_xs().text_color(muted).child(unit))
+        .gap_2()
+        .px_5()
+        .py_4()
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(div().text_3xl().font_semibold().child(value))
 }
 
 fn recent(nav: &Nav, cx: &App) -> impl IntoElement {
@@ -181,42 +203,45 @@ fn recent(nav: &Nav, cx: &App) -> impl IntoElement {
         .entries()
         .take(RECENT)
         .enumerate()
-        .map(|(ix, entry)| entry_row(entry, ix > 0, cx).into_any_element())
+        .map(|(ix, entry)| entry_row(entry, Dated::InRow, ix > 0, cx).into_any_element())
         .collect();
-    let empty: Option<SharedString> = if !keep {
-        Some("History is off, so dictations aren't kept.".into())
+    let empty = if !keep {
+        Some("History is off, so dictations aren't kept.")
     } else if rows.is_empty() {
-        Some("Nothing yet. What you dictate shows up here.".into())
+        Some("Nothing yet. What you dictate shows up here.")
     } else {
         None
     };
     let view_all = nav.clone();
-    card(cx)
-        .px_5()
-        .py_4()
+    v_flex()
+        .gap_3()
         .child(
             h_flex()
                 .justify_between()
-                .pb_1()
                 .child(div().font_semibold().child("Recent dictations"))
                 .child(
                     Button::new("view-history")
                         .label("View all")
                         .ghost()
                         .small()
-                        .on_click(move |_, _, cx| view_all.go(Page::History, cx)),
+                        .on_click(move |_, _, cx| view_all.go(Screen::History, cx)),
                 ),
         )
-        .children(rows)
-        .when_some(empty, |this, message| {
-            this.child(
-                div()
-                    .py_3()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(message),
-            )
-        })
+        .child(
+            card(cx)
+                .px_4()
+                .children(rows)
+                .when_some(empty, |this, message| {
+                    this.child(
+                        div()
+                            .py_6()
+                            .text_sm()
+                            .text_center()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(message),
+                    )
+                }),
+        )
 }
 
 /// `12,345`.
@@ -258,6 +283,7 @@ mod tests {
         assert_eq!(grouped(7), "7");
         assert_eq!(grouped(1234), "1,234");
         assert_eq!(grouped(1_234_567), "1,234,567");
+        assert_eq!(minutes(0.), "0");
         assert_eq!(minutes(90.), "1.5");
         assert_eq!(minutes(60. * 1234.), "1,234");
     }

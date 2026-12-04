@@ -13,7 +13,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::audio::{BYTES_PER_SECOND, CHUNK_BYTES, Chunk, Recorder};
 use crate::config::Config;
-use crate::history::{self, History};
+use crate::history::{self, History, Transcript};
 use crate::hotkeys::Hotkeys;
 use crate::pill::{self, Pill, State};
 use crate::provider::{self, Outcome, Provider};
@@ -28,6 +28,8 @@ pub enum Event {
     Hotkey(Input),
     Menu(MenuId),
     OpenWindow,
+    /// Transcribe a saved recording from History again.
+    RetryEntry(u64),
     /// A shortcut field started (true) or stopped recording. It needs the hotkeys' keys.
     RecordingShortcut(bool),
     Interim(String),
@@ -55,7 +57,7 @@ pub fn start(cx: &mut App) -> anyhow::Result<()> {
     config.key = keys::load(config.provider().id())?;
     let needs_key = config.key.is_none();
     let mut history = History::load()?;
-    history.prune(config.history_retention);
+    history.prune(config.history_retention)?;
     cx.set_global(config);
     cx.set_global(history);
 
@@ -94,6 +96,8 @@ pub fn start(cx: &mut App) -> anyhow::Result<()> {
         window: None,
         target: None,
         last_audio: Vec::new(),
+        job: Job::Dictation,
+        last_entry: None,
         last_text: None,
     };
     controller.apply_hotkeys(cx);
@@ -125,8 +129,22 @@ struct Controller {
     window: Option<AnyWindowHandle>,
     /// Where the current dictation should be pasted; `None` when it wasn't started by a hotkey.
     target: Option<paste::Target>,
+    /// What the running transcription is for.
+    job: Job,
     last_audio: Vec<u8>,
+    /// The History entry of the last dictation, if it was kept.
+    last_entry: Option<u64>,
     last_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Job {
+    /// A new dictation: keep it in History and paste it.
+    Dictation,
+    /// The tray's Retry last: update its entry and paste.
+    RetryLast,
+    /// A retry from History: update that entry; the window shows the text.
+    RetryEntry(u64),
 }
 
 impl Controller {
@@ -134,6 +152,7 @@ impl Controller {
         match event {
             Event::Hotkey(input) => self.input(input, cx),
             Event::OpenWindow => self.open_window(cx),
+            Event::RetryEntry(id) => self.retry_entry(id, cx),
             Event::Menu(id) => match self.tray.action(&id) {
                 Some(Action::Open) => self.open_window(cx),
                 Some(Action::PasteLast) => {
@@ -188,7 +207,13 @@ impl Controller {
                 }
                 self.hide(cx);
             }
-            Some(Command::Retry) => self.retry(cx),
+            Some(Command::Retry) => {
+                if self.last_audio.is_empty() {
+                    return self.fail("Nothing to retry yet".into(), cx);
+                }
+                let recording = self.last_audio.clone();
+                self.retry(&recording, Job::RetryLast, cx);
+            }
             None => {}
         }
     }
@@ -203,23 +228,35 @@ impl Controller {
             Err(err) => return self.fail(err.to_string(), cx),
         }
         self.target = paste::Target::focused();
+        self.job = Job::Dictation;
         self.transcribe(provider, request, audio);
         self.show(State::Listening(SharedString::default()), cx);
     }
 
-    fn retry(&mut self, cx: &mut App) {
-        if self.last_audio.is_empty() {
-            return self.fail("Nothing to retry yet".into(), cx);
+    fn retry_entry(&mut self, id: u64, cx: &mut App) {
+        if !self.session.is_idle() {
+            return self.message("Finish the current dictation first".into(), cx);
         }
+        match cx.global::<History>().audio(id) {
+            Ok(audio) => {
+                self.session.handle(Input::Retry);
+                self.retry(&audio, Job::RetryEntry(id), cx);
+            }
+            Err(err) => self.message(format!("Can't read the recording: {err}"), cx),
+        }
+    }
+
+    fn retry(&mut self, recording: &[u8], job: Job, cx: &mut App) {
         let Some((provider, request)) = self.request(cx) else {
             return;
         };
         let (chunks, audio) = mpsc::unbounded_channel();
-        for chunk in self.last_audio.chunks(CHUNK_BYTES) {
+        for chunk in recording.chunks(CHUNK_BYTES) {
             chunks.send(chunk.to_vec()).ok();
         }
         drop(chunks);
         self.target = None;
+        self.job = job;
         self.transcribe(provider, request, audio);
         self.show(State::Transcribing, cx);
     }
@@ -264,25 +301,48 @@ impl Controller {
         self.session.handle(Input::Ended);
         self.recorder = None;
         self.task = None;
-        if !outcome.audio.is_empty() {
-            self.last_audio = outcome.audio;
-        }
-        match outcome.result {
-            Ok(text) if text.trim().is_empty() => self.message("Didn't catch anything".into(), cx),
-            Ok(text) => {
-                #[allow(
-                    clippy::cast_precision_loss,
-                    reason = "recordings are far below 2^52 bytes"
-                )]
-                let seconds = self.last_audio.len() as f64 / BYTES_PER_SECOND as f64;
-                history::record(cx, &text, seconds);
-                self.last_text = Some(text.clone());
-                self.paste(text, self.target);
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "recordings are far below 2^52 bytes"
+        )]
+        let seconds = outcome.audio.len() as f64 / BYTES_PER_SECOND as f64;
+        let result = match outcome.result {
+            Ok(text) if text.trim().is_empty() => {
+                return self.message("Didn't catch anything".into(), cx);
             }
+            Ok(text) => Ok(text),
             Err(err) => {
                 tracing::warn!("transcription failed: {err}");
-                self.message(format!("{err} · Retry is in the tray menu"), cx);
+                Err(err.to_string())
             }
+        };
+        let transcript = match &result {
+            Ok(text) => Transcript::Text(text.clone()),
+            Err(err) => Transcript::Failed(err.clone()),
+        };
+        match self.job {
+            Job::Dictation => {
+                self.last_entry = history::record(cx, transcript, &outcome.audio, seconds);
+                self.last_audio = outcome.audio;
+            }
+            Job::RetryLast => match self.last_entry {
+                Some(id) => history::retried(cx, id, transcript),
+                None => {
+                    self.last_entry = history::record(cx, transcript, &outcome.audio, seconds);
+                }
+            },
+            Job::RetryEntry(id) => history::retried(cx, id, transcript),
+        }
+        match result {
+            Ok(text) => {
+                self.last_text = Some(text.clone());
+                if let Job::RetryEntry(_) = self.job {
+                    self.hide(cx);
+                } else {
+                    self.paste(text, self.target);
+                }
+            }
+            Err(err) => self.message(format!("{err} · You can retry it from History"), cx),
         }
     }
 
@@ -319,8 +379,8 @@ impl Controller {
     }
 
     fn hide(&mut self, cx: &mut App) {
-        if let Some(handle) = self.pill.take() {
-            pill::close(handle, cx);
+        if let Some(handle) = self.pill {
+            pill::hide(handle, cx);
         }
     }
 
@@ -341,15 +401,7 @@ impl Controller {
     }
 
     fn open_window(&mut self, cx: &mut App) {
-        let activated = self.window.is_some_and(|window| {
-            window
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-        });
-        if activated {
-            return;
-        }
-        match ui::open(cx) {
+        match ui::show(self.window, cx) {
             Ok(window) => self.window = Some(window),
             Err(err) => tracing::error!("can't open the window: {err:#}"),
         }
