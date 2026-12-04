@@ -14,10 +14,13 @@ pub enum Error {
 
 fn entry() -> Result<AutoLaunch, Error> {
     let exe = std::env::current_exe()?;
-    Ok(AutoLaunchBuilder::new()
+    let mut builder = AutoLaunchBuilder::new();
+    builder
         .set_app_name("STT Typer")
-        .set_app_path(&exe.to_string_lossy())
-        .build()?)
+        .set_app_path(&exe.to_string_lossy());
+    #[cfg(windows)]
+    builder.set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser);
+    Ok(builder.build()?)
 }
 
 /// Read from the OS each time, so a change made in Task Manager shows up.
