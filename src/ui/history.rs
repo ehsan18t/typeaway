@@ -159,8 +159,8 @@ pub(super) fn entry_row(entry: &Entry, dated: Dated, divided: bool, cx: &App) ->
         ),
     };
     let mut meta = Vec::new();
-    if entry.words() > 0 {
-        meta.push(format!("{} words", entry.words()));
+    if let Some(words) = word_count(entry.words()) {
+        meta.push(words);
     }
     meta.push(clock(entry.seconds));
     if entry.has_audio {
@@ -326,4 +326,24 @@ fn clock(seconds: f64) -> String {
     )]
     let seconds = seconds.round() as u64;
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn word_count(words: u64) -> Option<String> {
+    match words {
+        0 => None,
+        1 => Some("1 word".into()),
+        _ => Some(format!("{words} words")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_count;
+
+    #[test]
+    fn word_count_pluralizes_correctly() {
+        assert_eq!(word_count(0), None);
+        assert_eq!(word_count(1).as_deref(), Some("1 word"));
+        assert_eq!(word_count(2).as_deref(), Some("2 words"));
+    }
 }

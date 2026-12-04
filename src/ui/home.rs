@@ -135,7 +135,9 @@ fn status(nav: &Nav, cx: &App) -> impl IntoElement {
                         Button::new("add-key")
                             .label("Add API key")
                             .primary()
-                            .on_click(move |_, _, cx| add_key.settings(SettingsPage::Speech, cx)),
+                            .on_click(move |_, window, cx| {
+                                add_key.settings(SettingsPage::Speech, window, cx);
+                            }),
                     )
                 }),
         )
@@ -161,7 +163,9 @@ fn status(nav: &Nav, cx: &App) -> impl IntoElement {
                         .label("Change")
                         .ghost()
                         .small()
-                        .on_click(move |_, _, cx| change.settings(SettingsPage::Speech, cx)),
+                        .on_click(move |_, window, cx| {
+                            change.settings(SettingsPage::Speech, window, cx);
+                        }),
                 ),
         )
 }
@@ -205,20 +209,31 @@ fn recent(nav: &Nav, cx: &App) -> impl IntoElement {
         .enumerate()
         .map(|(ix, entry)| entry_row(entry, Dated::InRow, ix > 0, cx).into_any_element())
         .collect();
-    let empty = if !keep {
-        Some("History is off, so dictations aren't kept.")
-    } else if rows.is_empty() {
-        Some("Nothing yet. What you dictate shows up here.")
+    let empty = rows.is_empty().then_some(if keep {
+        "Nothing yet. What you dictate shows up here."
     } else {
-        None
-    };
+        "History is off, so dictations aren't kept."
+    });
     let view_all = nav.clone();
     v_flex()
         .gap_3()
         .child(
             h_flex()
                 .justify_between()
-                .child(div().font_semibold().child("Recent dictations"))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().font_semibold().child("Recent dictations"))
+                        .when(!keep && !rows.is_empty(), |this| {
+                            this.child(
+                                Tag::secondary()
+                                    .outline()
+                                    .rounded_full()
+                                    .small()
+                                    .child("History off"),
+                            )
+                        }),
+                )
                 .child(
                     Button::new("view-history")
                         .label("View all")

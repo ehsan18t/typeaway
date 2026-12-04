@@ -24,6 +24,7 @@ use gpui_kit::{
 use crate::config::Config;
 use crate::history::History;
 use crate::{APP_ICON, audio, os_window};
+use settings::{KeySaver, Props as SettingsProps, ShortcutRecorder};
 
 /// Loads the app's dark theme. Call once at startup.
 pub fn init(cx: &mut App) {
@@ -38,7 +39,12 @@ pub fn init(cx: &mut App) {
 /// Shows the window, creating it the first time.
 pub fn show(window: Option<AnyWindowHandle>, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     if let Some(handle) = window {
-        let shown = handle.update(cx, |_, window, _| {
+        let shown = handle.update(cx, |root, window, cx| {
+            if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                && let Ok(view) = root.read(cx).view().clone().downcast::<MainView>()
+            {
+                view.update(cx, MainView::refresh);
+            }
             os_window::show(window);
             window.activate_window();
         });
@@ -60,11 +66,14 @@ fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
         ..TitleBar::window_options()
     };
     let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
-        window.on_window_should_close(cx, |window, _| {
+        let view = cx.new(|cx| MainView::new(window, cx));
+        let weak = view.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak.update(cx, |view, cx| view.prepare_hide(Some(window), cx));
             os_window::hide(window);
             false
         });
-        cx.new(|cx| MainView::new(window, cx))
+        view
     })?;
     Ok(window)
 }
@@ -91,21 +100,25 @@ impl Nav {
         self.0
             .update(cx, |view, cx| {
                 view.screen = screen;
+                view.recorder.update(cx, ShortcutRecorder::cancel);
                 cx.notify();
             })
             .ok();
     }
 
-    fn settings(&self, page: SettingsPage, cx: &mut App) {
+    fn settings(&self, page: SettingsPage, window: &mut Window, cx: &mut App) {
         self.0
             .update(cx, |view, cx| {
                 view.screen = Screen::Settings;
+                view.recorder.update(cx, ShortcutRecorder::cancel);
                 let index = SelectIndex {
                     page_ix: page as usize,
                     group_ix: None,
                 };
-                view.settings
-                    .update(cx, |state, cx| state.set_selected_index(index, cx));
+                view.settings.update(cx, |state, cx| {
+                    state.set_query("", window, cx);
+                    state.set_selected_index(index, cx);
+                });
                 cx.notify();
             })
             .ok();
@@ -115,30 +128,42 @@ impl Nav {
 struct MainView {
     screen: Screen,
     settings: Entity<SettingsState>,
+    settings_page: usize,
     search: Entity<InputState>,
-    /// `(id, name)` pairs, listed when the window opens.
+    /// `(id, name)` pairs, refreshed when the window opens or reopens.
     microphones: Vec<(SharedString, SharedString)>,
+    /// Cached OS start-up setting, refreshed when the window opens or reopens.
+    autostart: bool,
+    recorder: Entity<ShortcutRecorder>,
+    key_saver: Entity<KeySaver>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl MainView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut microphones = vec![(SharedString::default(), "System default".into())];
-        match audio::microphones() {
-            Ok(found) => {
-                microphones.extend(found.into_iter().map(|(id, name)| (id.into(), name.into())));
-            }
-            Err(err) => tracing::warn!("listing microphones failed: {err}"),
-        }
+        let settings = cx.new(|cx| SettingsState::new(window, cx));
+        let settings_page = settings.read(cx).selected_index().page_ix;
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search dictations"));
+        let recorder = cx.new(|_| ShortcutRecorder::default());
+        let window_handle = window.window_handle();
+        let key_saver = cx.new(|cx| KeySaver::new(cx.global::<Config>(), window_handle));
         let subscriptions = vec![
-            cx.observe_window_visibility(window, |_, _, window, _| {
+            cx.observe_window_visibility(window, |this, _, window, cx| {
                 if os_window::is_minimized(window) {
+                    this.prepare_hide(Some(window), cx);
                     os_window::hide(window);
                 }
             }),
             cx.observe_global::<Config>(|_, cx| cx.notify()),
             cx.observe_global::<History>(|_, cx| cx.notify()),
+            cx.observe(&recorder, |_, _, cx| cx.notify()),
+            cx.observe(&settings, |this, settings, cx| {
+                let page = settings.read(cx).selected_index().page_ix;
+                if page != this.settings_page {
+                    this.settings_page = page;
+                    this.recorder.update(cx, ShortcutRecorder::cancel);
+                }
+            }),
             cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     cx.notify();
@@ -147,12 +172,44 @@ impl MainView {
         ];
         Self {
             screen: Screen::Home,
-            settings: cx.new(|cx| SettingsState::new(window, cx)),
+            settings,
+            settings_page,
             search,
-            microphones,
+            microphones: list_microphones(),
+            autostart: settings::read_autostart(),
+            recorder,
+            key_saver,
             _subscriptions: subscriptions,
         }
     }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.microphones = list_microphones();
+        self.autostart = settings::read_autostart();
+        cx.notify();
+    }
+
+    pub(super) fn refresh_autostart(&mut self, cx: &mut Context<Self>) {
+        self.autostart = settings::read_autostart();
+        cx.notify();
+    }
+
+    fn prepare_hide(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.recorder.update(cx, ShortcutRecorder::cancel);
+        self.key_saver
+            .update(cx, |saver, cx| saver.flush(window, cx));
+    }
+}
+
+fn list_microphones() -> Vec<(SharedString, SharedString)> {
+    let mut microphones = vec![(SharedString::default(), "System default".into())];
+    match audio::microphones() {
+        Ok(found) => {
+            microphones.extend(found.into_iter().map(|(id, name)| (id.into(), name.into())));
+        }
+        Err(err) => tracing::warn!("listing microphones failed: {err}"),
+    }
+    microphones
 }
 
 /// The window's own title bar. It is the window's drag area, so it holds nothing clickable.
@@ -214,7 +271,13 @@ impl Render for MainView {
                 )
                 .child(div().flex_1().min_h_0().child(settings::render(
                     &self.settings,
-                    self.microphones.clone(),
+                    SettingsProps {
+                        view: cx.entity().downgrade(),
+                        microphones: self.microphones.clone(),
+                        autostart: self.autostart,
+                        recorder: self.recorder.clone(),
+                        key_saver: self.key_saver.clone(),
+                    },
                     cx,
                 )))
                 .into_any_element(),
