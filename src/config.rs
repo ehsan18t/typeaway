@@ -49,6 +49,7 @@ impl Overlay {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools, reason = "flat TOML settings toggles")]
 pub struct Config {
     /// A `provider::Provider` id.
     pub provider: String,
@@ -69,6 +70,7 @@ pub struct Config {
     pub keep_history: bool,
     pub save_audio: SaveAudio,
     pub history_retention: Retention,
+    pub debug_logging: bool,
     /// The current provider's key, loaded from the OS keychain and never written to the settings file.
     #[serde(skip)]
     pub key: Option<ApiKey>,
@@ -92,6 +94,7 @@ impl Default for Config {
             keep_history: true,
             save_audio: SaveAudio::default(),
             history_retention: Retention::default(),
+            debug_logging: false,
             key: None,
         }
     }
@@ -116,8 +119,21 @@ impl Config {
         match Self::load_from(path) {
             Ok(config) => Ok((config, None)),
             Err(Error::Parse(err)) => {
-                let _ = fs::rename(path, path.with_added_extension("corrupt"));
-                tracing::warn!("settings file was invalid and backed up: {err}");
+                let rename_result = fs::rename(path, path.with_added_extension("corrupt"));
+                let backup_ok = rename_result.is_ok();
+                match &rename_result {
+                    Ok(()) => tracing::warn!(
+                        span = ?err.span(),
+                        backup_ok,
+                        "settings file was invalid and reset"
+                    ),
+                    Err(rename_err) => tracing::warn!(
+                        span = ?err.span(),
+                        backup_ok,
+                        backup_error = %rename_err,
+                        "settings file was invalid and reset"
+                    ),
+                }
                 Ok((
                     Self::default(),
                     Some(format!("Settings file was invalid and reset ({err})")),
@@ -235,5 +251,21 @@ mod tests {
             fs::read_to_string(path.with_added_extension("corrupt")).expect("backup exists"),
             "not = [valid"
         );
+    }
+
+    #[test]
+    fn debug_logging_defaults_false_and_round_trips() {
+        assert!(!Config::default().debug_logging);
+
+        let legacy: Config = toml::from_str("smart = false\n").expect("parses legacy config");
+        assert!(!legacy.debug_logging);
+
+        let enabled = Config {
+            debug_logging: true,
+            ..Config::default()
+        };
+        let encoded = toml::to_string(&enabled).expect("serializes");
+        let decoded: Config = toml::from_str(&encoded).expect("deserializes");
+        assert!(decoded.debug_logging);
     }
 }

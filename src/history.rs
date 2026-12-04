@@ -171,8 +171,25 @@ impl History {
             Ok(history) => Ok((history, None)),
             Err(Error::Json(err)) => {
                 let path = dir.join("history.json");
-                let _ = fs::rename(&path, path.with_added_extension("corrupt"));
-                tracing::warn!("history file was invalid and backed up: {err}");
+                let rename_result = fs::rename(&path, path.with_added_extension("corrupt"));
+                let backup_ok = rename_result.is_ok();
+                match &rename_result {
+                    Ok(()) => tracing::warn!(
+                        category = ?err.classify(),
+                        line = err.line(),
+                        column = err.column(),
+                        backup_ok,
+                        "history file was invalid and reset"
+                    ),
+                    Err(rename_err) => tracing::warn!(
+                        category = ?err.classify(),
+                        line = err.line(),
+                        column = err.column(),
+                        backup_ok,
+                        backup_error = %rename_err,
+                        "history file was invalid and reset"
+                    ),
+                }
                 let history = Self {
                     dir: dir.into(),
                     ..Self::default()
@@ -295,14 +312,13 @@ impl History {
         Ok(())
     }
 
-    fn remove(&mut self, keep: impl Fn(&Entry) -> bool) -> io::Result<bool> {
-        let before = self.entries.len();
+    fn remove(&mut self, keep: impl Fn(&Entry) -> bool) -> io::Result<usize> {
         let (kept, removed): (Vec<_>, Vec<_>) = self.entries.drain(..).partition(|e| keep(e));
         self.entries = kept;
         for entry in removed.iter().filter(|e| e.has_audio) {
             remove_file(&self.audio_path(entry.id))?;
         }
-        Ok(self.entries.len() != before)
+        Ok(removed.len())
     }
 
     fn prune_changed(&mut self, retention: Retention) -> io::Result<bool> {
@@ -310,7 +326,11 @@ impl History {
             return Ok(false);
         };
         let cutoff = Timestamp::now() - SignedDuration::from_hours(days * 24);
-        self.remove(|entry| entry.at >= cutoff)
+        let removed = self.remove(|entry| entry.at >= cutoff)?;
+        if removed > 0 {
+            tracing::debug!(removed, "pruned expired history entries");
+        }
+        Ok(removed > 0)
     }
 
     /// Drops entries older than `retention`, with their recordings.
@@ -333,6 +353,7 @@ impl History {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         };
+        let mut removed = 0usize;
         for entry in files {
             let entry = entry?;
             let path = entry.path();
@@ -350,7 +371,11 @@ impl History {
             });
             if !referenced {
                 remove_file(&path)?;
+                removed += 1;
             }
+        }
+        if removed > 0 {
+            tracing::debug!(removed, "removed orphan history recordings");
         }
         Ok(())
     }
