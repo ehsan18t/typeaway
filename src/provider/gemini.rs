@@ -1,6 +1,10 @@
 //! Gemini: the Live API for text while you speak (push-to-talk activity signals), and
 //! `generateContent` for transcribing the whole recording once you stop.
 
+use std::fmt::Display;
+use std::sync::LazyLock;
+use std::time::Duration;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::future::BoxFuture;
@@ -10,13 +14,29 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-use super::{Model, OnInterim, Provider, Request};
+use super::{Error, Model, OnInterim, Provider, Request};
 use crate::audio::{self, Chunk};
 
 const LIVE_MODEL: &str = "gemini-3.5-transcribe-live";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+const ACTIVITY_END_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("reqwest client builder configuration is valid")
+});
 
 /// The first is the default: it transcribes the whole recording once the user stops. A 7 s clip
 /// took about 5 s with Transcribe and 4 s with Flash-Lite, but 45-50 s with the Flash models even
@@ -66,13 +86,13 @@ impl Provider for Gemini {
         request: Request,
         audio: UnboundedReceiver<Chunk>,
         on_interim: OnInterim,
-    ) -> BoxFuture<'static, Result<String, super::Error>> {
+    ) -> BoxFuture<'static, Result<String, Error>> {
         async move {
-            Ok(if request.model == LIVE_MODEL {
-                run(&request, audio, &on_interim).await?
+            if request.model == LIVE_MODEL {
+                run(&request, audio, &on_interim).await
             } else {
-                batch(&request, audio).await?
-            })
+                batch(&request, audio).await
+            }
         }
         .boxed()
     }
@@ -80,55 +100,75 @@ impl Provider for Gemini {
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("can't reach Gemini: {0}")]
-    Network(#[from] tungstenite::Error),
-    #[error("Gemini refused the connection: {0}")]
-    Refused(String),
-    #[error("Gemini ended the session: {0}")]
-    Closed(String),
-    #[error("unexpected reply from Gemini: {0}")]
-    Protocol(#[from] serde_json::Error),
-    #[error("can't reach Gemini: {0}")]
-    Http(#[from] reqwest::Error),
+async fn run(
+    request: &Request,
+    audio: UnboundedReceiver<Chunk>,
+    on_interim: &impl Fn(String),
+) -> Result<String, Error> {
+    run_at(URL, request, audio, on_interim, ACTIVITY_END_TIMEOUT).await
 }
 
-async fn run(
+async fn run_at(
+    url: &str,
     request: &Request,
     mut audio: UnboundedReceiver<Chunk>,
     on_interim: &impl Fn(String),
+    activity_end_timeout: Duration,
 ) -> Result<String, Error> {
-    let url = format!("{URL}?key={}", request.key.expose());
-    let (mut socket, _) = connect_async(url).await.map_err(|err| match err {
-        tungstenite::Error::Http(response) => Error::Refused(
-            response
-                .body()
-                .as_deref()
-                .map(String::from_utf8_lossy)
-                .map_or_else(|| response.status().to_string(), Into::into),
-        ),
-        err => err.into(),
-    })?;
+    let first = loop {
+        match audio.recv().await {
+            Some(chunk) if chunk.is_empty() => {}
+            Some(chunk) => break chunk,
+            None => return Ok(String::new()),
+        }
+    };
+
+    let mut ws_request = url
+        .into_client_request()
+        .map_err(|err| Error::Refused(format!("Gemini rejected the request: {err}")))?;
+    let api_key = HeaderValue::from_str(request.key.expose())
+        .map_err(|_| Error::AuthRejected("Gemini".into()))?;
+    ws_request.headers_mut().insert("x-goog-api-key", api_key);
+
+    let (mut socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(ws_request))
+        .await
+        .map_err(|_| Error::Network("Gemini".into()))?
+        .map_err(|err| match err {
+            tungstenite::Error::Http(response) => {
+                let status = response.status();
+                let retry_after = header_retry_after(
+                    response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()),
+                );
+                let body = response.body().as_deref().unwrap_or_default();
+                http_error(status.as_u16(), &status.to_string(), retry_after, body)
+            }
+            err => network_error(err),
+        })?;
 
     send(&mut socket, &setup(request)).await?;
-    while receive(&mut socket).await?.setup_complete.is_none() {}
+    tokio::time::timeout(SETUP_TIMEOUT, async {
+        while receive(&mut socket).await?.setup_complete.is_none() {}
+        Ok::<_, Error>(())
+    })
+    .await
+    .map_err(|_| Error::Closed("Gemini timed out starting the session".into()))??;
+
     send(
         &mut socket,
         &json!({ "realtimeInput": { "activityStart": {} } }),
     )
     .await?;
+    send_audio(&mut socket, &first).await?;
 
     let mut transcript = Transcript::new(request.smart);
     loop {
         tokio::select! {
             chunk = audio.recv() => match chunk {
-                Some(chunk) => {
-                    let data = BASE64.encode(&chunk);
-                    send(&mut socket, &json!({
-                        "realtimeInput": { "audio": { "data": data, "mimeType": "audio/pcm;rate=16000" } }
-                    })).await?;
-                }
+                Some(chunk) if !chunk.is_empty() => send_audio(&mut socket, &chunk).await?,
+                Some(_) => {}
                 None => break,
             },
             message = receive(&mut socket) => {
@@ -142,13 +182,26 @@ async fn run(
         &json!({ "realtimeInput": { "activityEnd": {} } }),
     )
     .await?;
-    while !transcript.apply(receive(&mut socket).await?, on_interim) {}
+    tokio::time::timeout(activity_end_timeout, async {
+        while !transcript.apply(receive(&mut socket).await?, on_interim) {}
+        Ok::<_, Error>(())
+    })
+    .await
+    .map_err(|_| Error::Closed("Gemini timed out finishing the transcription".into()))??;
     socket.close(None).await.ok();
     Ok(transcript.into_text())
 }
 
 /// Sends the whole recording once the user stops talking.
-async fn batch(request: &Request, mut audio: UnboundedReceiver<Chunk>) -> Result<String, Error> {
+async fn batch(request: &Request, audio: UnboundedReceiver<Chunk>) -> Result<String, Error> {
+    batch_at(REST_URL, request, audio).await
+}
+
+async fn batch_at(
+    base_url: &str,
+    request: &Request,
+    mut audio: UnboundedReceiver<Chunk>,
+) -> Result<String, Error> {
     let mut pcm = Vec::new();
     while let Some(chunk) = audio.recv().await {
         pcm.extend_from_slice(&chunk);
@@ -156,20 +209,34 @@ async fn batch(request: &Request, mut audio: UnboundedReceiver<Chunk>) -> Result
     if pcm.is_empty() {
         return Ok(String::new());
     }
-    let response = reqwest::Client::new()
-        .post(format!("{REST_URL}/{}:generateContent", request.model))
-        .header("x-goog-api-key", request.key.expose())
+    let api_key = reqwest::header::HeaderValue::from_str(request.key.expose())
+        .map_err(|_| Error::AuthRejected("Gemini".into()))?;
+    let response = CLIENT
+        .post(format!("{base_url}/{}:generateContent", request.model))
+        .header("x-goog-api-key", api_key)
         .json(&batch_body(request, &pcm))
         .send()
-        .await?;
+        .await
+        .map_err(network_error)?;
     let status = response.status();
-    let body = response.bytes().await?;
+    let retry_after = header_retry_after(
+        response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let body = response.bytes().await.map_err(network_error)?;
     if !status.is_success() {
-        let message = serde_json::from_slice::<ErrorReply>(&body)
-            .map_or_else(|_| status.to_string(), |reply| reply.error.message);
-        return Err(Error::Refused(message));
+        return Err(http_error(
+            status.as_u16(),
+            &status.to_string(),
+            retry_after,
+            &body,
+        ));
     }
-    Ok(serde_json::from_slice::<GenerateReply>(&body)?.into_text())
+    serde_json::from_slice::<GenerateReply>(&body)
+        .map(GenerateReply::into_text)
+        .map_err(protocol_error)
 }
 
 fn batch_body(request: &Request, pcm: &[u8]) -> Value {
@@ -233,7 +300,106 @@ struct ErrorReply {
 
 #[derive(Debug, Deserialize)]
 struct ErrorDetail {
+    #[serde(default)]
     message: String,
+    #[serde(default)]
+    details: Vec<ErrorDetailItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ErrorDetailItem {
+    #[serde(rename = "@type", default)]
+    kind: String,
+    retry_delay: Option<String>,
+    #[serde(default)]
+    violations: Vec<QuotaViolation>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotaViolation {
+    #[serde(default)]
+    quota_id: String,
+}
+
+fn http_error(
+    status: u16,
+    status_display: &str,
+    retry_after_header: Option<u64>,
+    body: &[u8],
+) -> Error {
+    if matches!(status, 401 | 403) {
+        return Error::AuthRejected("Gemini".into());
+    }
+    let reply = (!body.is_empty())
+        .then(|| serde_json::from_slice::<ErrorReply>(body).ok())
+        .flatten();
+
+    if status == 429 {
+        let mut retry_after = retry_after_header;
+        if let Some(reply) = &reply {
+            for detail in &reply.error.details {
+                if detail.kind.ends_with("google.rpc.QuotaFailure")
+                    && detail
+                        .violations
+                        .iter()
+                        .any(|v| v.quota_id.contains("PerDay") || v.quota_id.contains("RPD"))
+                {
+                    return Error::QuotaExceeded;
+                }
+                if detail.kind.ends_with("google.rpc.RetryInfo")
+                    && let Some(delay) = detail.retry_delay.as_deref().and_then(parse_retry_delay)
+                {
+                    retry_after = Some(delay);
+                }
+            }
+        }
+        return Error::RateLimited { retry_after };
+    }
+
+    let message = reply
+        .map(|r| r.error.message)
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            let text = String::from_utf8_lossy(body);
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .unwrap_or_else(|| status_display.to_owned());
+    Error::Refused(format!("Gemini refused the connection: {message}"))
+}
+
+fn header_retry_after(value: Option<&str>) -> Option<u64> {
+    value
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+}
+
+fn parse_retry_delay(delay: &str) -> Option<u64> {
+    let secs = delay.trim().strip_suffix('s')?;
+    if let Some((whole, frac)) = secs.split_once('.') {
+        let whole: u64 = whole.parse().ok()?;
+        let has_frac = frac.bytes().any(|b| b != b'0');
+        Some(if has_frac {
+            whole.saturating_add(1)
+        } else {
+            whole
+        })
+        .filter(|&s| s > 0)
+    } else {
+        secs.parse::<u64>().ok().filter(|&s| s > 0)
+    }
+}
+
+fn network_error(err: impl Display) -> Error {
+    tracing::warn!(error = %err, "Gemini network error");
+    Error::Network("Gemini".into())
+}
+
+fn protocol_error(err: impl Display) -> Error {
+    tracing::warn!(error = %err, "unexpected reply from Gemini");
+    Error::Protocol("Gemini".into())
 }
 
 #[derive(Debug, Deserialize)]
@@ -290,9 +456,22 @@ fn setup(request: &Request) -> Value {
     })
 }
 
+async fn send_audio(socket: &mut Socket, chunk: &[u8]) -> Result<(), Error> {
+    let data = BASE64.encode(chunk);
+    send(
+        socket,
+        &json!({
+            "realtimeInput": { "audio": { "data": data, "mimeType": "audio/pcm;rate=16000" } }
+        }),
+    )
+    .await
+}
+
 async fn send(socket: &mut Socket, message: &Value) -> Result<(), Error> {
-    socket.send(Message::text(message.to_string())).await?;
-    Ok(())
+    socket
+        .send(Message::text(message.to_string()))
+        .await
+        .map_err(network_error)
 }
 
 async fn receive(socket: &mut Socket) -> Result<ServerMessage, Error> {
@@ -300,23 +479,56 @@ async fn receive(socket: &mut Socket) -> Result<ServerMessage, Error> {
         let message = socket
             .next()
             .await
-            .ok_or_else(|| Error::Closed("connection dropped".into()))??;
+            .ok_or_else(|| Error::Closed("Gemini ended the session: connection dropped".into()))?
+            .map_err(network_error)?;
         match message {
-            Message::Text(text) => {
-                return Ok(serde_json::from_str(&text)?);
-            }
+            Message::Text(text) => return serde_json::from_str(&text).map_err(protocol_error),
             Message::Binary(bytes) => {
-                return Ok(serde_json::from_slice(&bytes)?);
+                return serde_json::from_slice(&bytes).map_err(protocol_error);
             }
-            Message::Close(frame) => {
-                return Err(Error::Closed(frame.map_or_else(
-                    || "no reason given".into(),
-                    |f| f.reason.to_string(),
-                )));
-            }
+            Message::Close(frame) => return Err(close_error(frame)),
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
     }
+}
+
+fn close_error(frame: Option<CloseFrame>) -> Error {
+    let Some(frame) = frame else {
+        return Error::Closed("Gemini ended the session: no reason given".into());
+    };
+    let code = u16::from(frame.code);
+    let reason = frame.reason.trim();
+    if frame.code == CloseCode::Policy {
+        let lower = reason.to_ascii_lowercase();
+        if contains_any(
+            &lower,
+            &[
+                "key",
+                "auth",
+                "permission",
+                "credential",
+                "unauthorized",
+                "forbidden",
+            ],
+        ) {
+            return Error::AuthRejected("Gemini".into());
+        }
+        if contains_any(&lower, &["quota", "billing"]) {
+            return Error::QuotaExceeded;
+        }
+        if contains_any(&lower, &["rate", "too many requests", "resource_exhausted"]) {
+            return Error::RateLimited { retry_after: None };
+        }
+    }
+    if reason.is_empty() {
+        Error::Closed(format!("Gemini ended the session (code {code})"))
+    } else {
+        Error::Closed(format!("Gemini ended the session (code {code}): {reason}"))
+    }
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,7 +606,11 @@ impl Transcript {
     }
 
     fn into_text(self) -> String {
-        if self.heard { self.text } else { String::new() }
+        if !self.cumulative || self.heard {
+            self.text
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -495,5 +711,444 @@ mod tests {
             r#"{"serverContent":{"generationComplete":true}}"#
         ));
         assert!(apply(&mut t, END));
+    }
+
+    #[test]
+    fn verbatim_without_interim_keeps_text() {
+        let mut t = Transcript::new(false);
+        apply(&mut t, &final_text("hi"));
+        assert_eq!(t.into_text(), "hi");
+    }
+
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    use super::{Error, LIVE_MODEL, TRANSCRIBE_MODEL, batch_at, run_at};
+
+    fn test_request(model: &'static str, key: &str, smart: bool) -> Request {
+        #[allow(
+            deprecated,
+            reason = "ring lacks post-quantum key exchange; matches main.rs"
+        )]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Request {
+            key: ApiKey::new(key.into()),
+            model,
+            smart,
+            language: None,
+            vocabulary: Vec::new(),
+        }
+    }
+
+    fn audio_channel(chunks: Vec<Vec<u8>>) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        for chunk in chunks {
+            tx.send(chunk).expect("channel open");
+        }
+        rx
+    }
+
+    async fn read_http_request(stream: &TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            stream.readable().await.expect("readable");
+            let mut tmp = [0u8; 4096];
+            match stream.try_read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => panic!("read failed: {err}"),
+            }
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let headers = String::from_utf8_lossy(&buf[..end]);
+                content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn write_all(stream: &TcpStream, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            stream.writable().await.expect("writable");
+            match stream.try_write(bytes) {
+                Ok(n) => bytes = &bytes[n..],
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("write failed: {err}"),
+            }
+        }
+    }
+
+    async fn spawn_http_once(
+        status: &str,
+        body: &str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let req = read_http_request(&stream).await;
+            write_all(&stream, response.as_bytes()).await;
+            req
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn live_happy_path_sends_key_header_and_receives_transcript() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_uri = Arc::new(Mutex::new(String::new()));
+        let seen_key = Arc::new(Mutex::new(String::new()));
+        let uri_clone = Arc::clone(&seen_uri);
+        let key_clone = Arc::clone(&seen_key);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    *uri_clone.lock().expect("lock") = req.uri().to_string();
+                    if let Some(val) = req.headers().get("x-goog-api-key") {
+                        *key_clone.lock().expect("lock") =
+                            val.to_str().expect("header utf8").to_owned();
+                    }
+                    Ok(resp)
+                },
+            )
+            .await
+            .expect("handshake");
+
+            let _setup = ws.next().await.expect("setup").expect("msg");
+            ws.send(Message::text(r#"{"setupComplete":{}}"#))
+                .await
+                .expect("send setupComplete");
+
+            let _activity_start = ws.next().await.expect("activityStart").expect("msg");
+            let _audio = ws.next().await.expect("audio").expect("msg");
+            ws.send(Message::text(INTERIM)).await.expect("send interim");
+            let _activity_end = ws.next().await.expect("activityEnd").expect("msg");
+            ws.send(Message::text(final_text("Hello world.")))
+                .await
+                .expect("send final");
+            ws.send(Message::text(END)).await.expect("send end");
+            let _close = ws.next().await;
+        });
+
+        let interims = Arc::new(Mutex::new(Vec::new()));
+        let interims_cb = Arc::clone(&interims);
+        let text = run_at(
+            &format!("ws://{addr}/ws"),
+            &test_request(LIVE_MODEL, "secret-live-key", true),
+            audio_channel(vec![vec![1, 2, 3, 4]]),
+            &move |s| interims_cb.lock().expect("lock").push(s),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("live transcription");
+
+        server.await.expect("server");
+        assert_eq!(text, "Hello world.");
+        assert_eq!(interims.lock().expect("lock").as_slice(), ["Hel"]);
+        assert_eq!(seen_key.lock().expect("lock").as_str(), "secret-live-key");
+        assert!(!seen_uri.lock().expect("lock").contains("key="));
+    }
+
+    #[tokio::test]
+    async fn live_zero_byte_audio_short_circuits_without_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let text = run_at(
+            &format!("ws://{addr}/ws"),
+            &test_request(LIVE_MODEL, "secret", true),
+            audio_channel(vec![vec![]]),
+            &|_| {},
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("zero-byte short-circuit");
+        assert_eq!(text, "");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "zero-byte audio must not open a WebSocket connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_invalid_header_key_returns_auth_rejected() {
+        let err = run_at(
+            "ws://127.0.0.1:1/ws",
+            &test_request(LIVE_MODEL, "bad\nkey", true),
+            audio_channel(vec![vec![1, 2]]),
+            &|_| {},
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("invalid header must fail");
+        assert!(matches!(err, Error::AuthRejected(ref p) if p == "Gemini"));
+    }
+
+    #[tokio::test]
+    async fn live_activity_end_timeout_returns_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let _setup = ws.next().await.expect("setup").expect("msg");
+            ws.send(Message::text(r#"{"setupComplete":{}}"#))
+                .await
+                .expect("send setupComplete");
+            let _start = ws.next().await.expect("start").expect("msg");
+            let _audio = ws.next().await.expect("audio").expect("msg");
+            let _end = ws.next().await.expect("end").expect("msg");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+
+        let err = run_at(
+            &format!("ws://{addr}/ws"),
+            &test_request(LIVE_MODEL, "secret", true),
+            audio_channel(vec![vec![1, 2]]),
+            &|_| {},
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("activityEnd timeout must fail");
+        assert!(matches!(err, Error::Closed(_)));
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn live_close_1008_empty_reason_and_policy_hints() {
+        async fn run_close_case(
+            code: CloseCode,
+            reason: &'static str,
+        ) -> (Error, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut ws = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .expect("handshake");
+                let _setup = ws.next().await.expect("setup").expect("msg");
+                ws.send(Message::Close(Some(CloseFrame {
+                    code,
+                    reason: reason.into(),
+                })))
+                .await
+                .expect("send close");
+            });
+            let err = run_at(
+                &format!("ws://{addr}/ws"),
+                &test_request(LIVE_MODEL, "secret", true),
+                audio_channel(vec![vec![1, 2]]),
+                &|_| {},
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("close frame must fail");
+            (err, server)
+        }
+
+        let (empty_1008, server) = run_close_case(CloseCode::Policy, "").await;
+        assert!(
+            matches!(empty_1008, Error::Closed(ref msg) if msg.contains("1008")),
+            "got {empty_1008:?}"
+        );
+        server.await.expect("server");
+
+        let (auth_1008, server) = run_close_case(CloseCode::Policy, "API key not valid.").await;
+        assert!(
+            matches!(auth_1008, Error::AuthRejected(_)),
+            "got {auth_1008:?}"
+        );
+        server.await.expect("server");
+
+        let (quota_1008, server) = run_close_case(CloseCode::Policy, "Quota exceeded.").await;
+        assert!(
+            matches!(quota_1008, Error::QuotaExceeded),
+            "got {quota_1008:?}"
+        );
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn live_ws_http_refusal_empty_body_and_json() {
+        let (http_url, _server) = spawn_http_once("503 Service Unavailable", "").await;
+        let ws_url = http_url.replacen("http://", "ws://", 1);
+        let err = run_at(
+            &ws_url,
+            &test_request(LIVE_MODEL, "secret", true),
+            audio_channel(vec![vec![1, 2]]),
+            &|_| {},
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("503 must fail");
+        assert!(
+            matches!(err, Error::Refused(ref msg) if msg.contains("503")),
+            "got {err:?}"
+        );
+
+        let (http_url, _server) =
+            spawn_http_once("400 Bad Request", r#"{"error":{"message":"Bad model"}}"#).await;
+        let ws_url = http_url.replacen("http://", "ws://", 1);
+        let err = run_at(
+            &ws_url,
+            &test_request(LIVE_MODEL, "secret", true),
+            audio_channel(vec![vec![1, 2]]),
+            &|_| {},
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("400 must fail");
+        assert!(
+            matches!(err, Error::Refused(ref msg) if msg.contains("Bad model")),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_happy_path() {
+        let (url, handle) = spawn_http_once(
+            "200 OK",
+            r#"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":" Batch hello. "}}]}}]}"#,
+        )
+        .await;
+        let text = batch_at(
+            &url,
+            &test_request(TRANSCRIBE_MODEL, "batch-key", true),
+            audio_channel(vec![vec![1, 2, 3, 4]]),
+        )
+        .await
+        .expect("batch happy path");
+        let raw_req = handle.await.expect("server");
+        assert_eq!(text, "Batch hello.");
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("x-goog-api-key: batch-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_401_and_403_return_auth_rejected() {
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let (url, handle) =
+                spawn_http_once(status, r#"{"error":{"message":"API key rejected"}}"#).await;
+            let err = batch_at(
+                &url,
+                &test_request(TRANSCRIBE_MODEL, "bad-key", true),
+                audio_channel(vec![vec![1, 2]]),
+            )
+            .await
+            .expect_err("401/403 must fail");
+            assert!(
+                matches!(err, Error::AuthRejected(ref p) if p == "Gemini"),
+                "got {err:?}"
+            );
+            handle.await.expect("server");
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_429_retry_info_returns_rate_limited() {
+        let body = r#"{
+            "error": {
+                "message": "Rate limit exceeded",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{"quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "16s"
+                    }
+                ]
+            }
+        }"#;
+        let (url, handle) = spawn_http_once("429 Too Many Requests", body).await;
+        let err = batch_at(
+            &url,
+            &test_request(TRANSCRIBE_MODEL, "key", true),
+            audio_channel(vec![vec![1, 2]]),
+        )
+        .await
+        .expect_err("429 must fail");
+        assert!(
+            matches!(
+                err,
+                Error::RateLimited {
+                    retry_after: Some(16)
+                }
+            ),
+            "got {err:?}"
+        );
+        handle.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn batch_429_per_day_quota_failure_returns_quota_exceeded() {
+        let body = r#"{
+            "error": {
+                "message": "Daily quota exceeded",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "16s"
+                    }
+                ]
+            }
+        }"#;
+        let (url, handle) = spawn_http_once("429 Too Many Requests", body).await;
+        let err = batch_at(
+            &url,
+            &test_request(TRANSCRIBE_MODEL, "key", true),
+            audio_channel(vec![vec![1, 2]]),
+        )
+        .await
+        .expect_err("429 per-day must fail");
+        assert!(matches!(err, Error::QuotaExceeded), "got {err:?}");
+        handle.await.expect("server");
     }
 }

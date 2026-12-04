@@ -58,8 +58,27 @@ pub struct Request {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error(transparent)]
-    Gemini(#[from] gemini::Error),
+    #[error("key rejected by {0}")]
+    AuthRejected(String),
+    #[error("{}", rate_limit_message(*retry_after))]
+    RateLimited { retry_after: Option<u64> },
+    #[error("quota used up")]
+    QuotaExceeded,
+    #[error("can't reach {0}")]
+    Network(String),
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Closed(String),
+    #[error("unexpected reply from {0}")]
+    Protocol(String),
+}
+
+fn rate_limit_message(retry_after: Option<u64>) -> String {
+    match retry_after {
+        Some(seconds) => format!("rate limited — try again in {seconds} s"),
+        None => "rate limited — try again shortly".into(),
+    }
 }
 
 /// Every recorded chunk comes back even on failure, so the dictation can be retried.
@@ -114,7 +133,7 @@ mod tests {
     use futures_util::future::BoxFuture;
     use tokio::sync::mpsc::{self, UnboundedReceiver};
 
-    use super::{Error, Model, OnInterim, Provider, Request, gemini, transcribe};
+    use super::{Error, Model, OnInterim, Provider, Request, transcribe};
     use crate::audio::Chunk;
     use crate::keys::ApiKey;
 
@@ -145,7 +164,7 @@ mod tests {
             let fail = self.fail;
             async move {
                 if fail {
-                    return Err(gemini::Error::Closed("down".into()).into());
+                    return Err(Error::Closed("down".into()));
                 }
                 let mut bytes = 0;
                 while let Some(chunk) = audio.recv().await {
@@ -191,5 +210,35 @@ mod tests {
         .await
         .expect("returned while still recording");
         assert!(outcome.result.is_err());
+    }
+
+    #[test]
+    fn error_messages_match_spec() {
+        assert_eq!(
+            Error::AuthRejected("Gemini".into()).to_string(),
+            "key rejected by Gemini"
+        );
+        assert_eq!(
+            Error::RateLimited {
+                retry_after: Some(16)
+            }
+            .to_string(),
+            "rate limited — try again in 16 s"
+        );
+        assert_eq!(
+            Error::RateLimited { retry_after: None }.to_string(),
+            "rate limited — try again shortly"
+        );
+        assert_eq!(Error::QuotaExceeded.to_string(), "quota used up");
+        assert_eq!(
+            Error::Network("Gemini".into()).to_string(),
+            "can't reach Gemini"
+        );
+        assert_eq!(Error::Refused("refused".into()).to_string(), "refused");
+        assert_eq!(Error::Closed("closed".into()).to_string(), "closed");
+        assert_eq!(
+            Error::Protocol("Gemini".into()).to_string(),
+            "unexpected reply from Gemini"
+        );
     }
 }
