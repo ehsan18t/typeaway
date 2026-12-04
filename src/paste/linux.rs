@@ -1,6 +1,7 @@
 use arboard::{Clipboard, SetExtLinux as _};
+use enigo::Key;
 use x11rb::connection::Connection as _;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, KeyButMask};
 
 /// Sets the clipboard with the hint clipboard managers use to keep entries out of their history.
 pub fn set_unrecorded(clipboard: &mut Clipboard, text: &str) -> Result<(), arboard::Error> {
@@ -25,5 +26,29 @@ pub fn focused_window() -> Option<usize> {
     reply
         .value32()?
         .next()
+        .filter(|&window| window != x11rb::NONE)
         .and_then(|window| window.try_into().ok())
+}
+
+pub fn modifiers_held() -> bool {
+    let Ok((connection, screen)) = x11rb::connect(None) else {
+        return false;
+    };
+    let root = connection.setup().roots[screen].root;
+    let Ok(cookie) = connection.query_pointer(root) else {
+        return false;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return false;
+    };
+    let modifiers = KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
+    u16::from(reply.mask & modifiers) != 0
+}
+
+pub fn paste_key() -> Key {
+    Key::Unicode('v')
+}
+
+pub fn foreground_is_elevated() -> bool {
+    false
 }
