@@ -8,8 +8,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 const SAMPLE_RATE: usize = 16_000;
 
-/// Bytes in 100 ms of 16-bit audio, the chunk size Gemini recommends.
-pub const CHUNK_BYTES: usize = SAMPLE_RATE / 10 * 2;
+/// 16-bit mono at [`SAMPLE_RATE`].
+pub const BYTES_PER_SECOND: usize = SAMPLE_RATE * 2;
+/// Bytes in 100 ms of audio, the chunk size Gemini recommends.
+pub const CHUNK_BYTES: usize = BYTES_PER_SECOND / 10;
 
 /// Little-endian PCM bytes, about 100 ms of audio.
 pub type Chunk = Vec<u8>;

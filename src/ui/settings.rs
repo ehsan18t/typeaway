@@ -1,108 +1,46 @@
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::setting::{
-    RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+    RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Theme, TitleBar, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, h_flex,
 };
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Axis, Bounds, Context, Entity, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, WeakEntity, Window,
-    WindowBounds, WindowOptions, div, px, size,
+    App, AppContext as _, Axis, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
+    Task, WeakEntity, Window,
 };
 use keytap::{EventKind, Key, Tap};
 
 use crate::app::{Event, Events};
-use crate::audio;
 use crate::config::{self, Config};
+use crate::history::{self, History, Retention};
 use crate::hotkeys::{self, Recording, Shortcut};
 use crate::keys::{self, ApiKey};
 use crate::provider::{self, Provider};
 
-pub fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(900.), px(640.)),
-            cx,
-        ))),
-        window_min_size: Some(size(px(820.), px(520.))),
-        ..TitleBar::window_options()
-    };
-    let mut microphones = vec![(SharedString::default(), "System default".into())];
-    match audio::microphones() {
-        Ok(found) => {
-            microphones.extend(found.into_iter().map(|(id, name)| (id.into(), name.into())));
-        }
-        Err(err) => tracing::warn!("listing microphones failed: {err}"),
-    }
-    let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
-        Theme::sync_system_appearance(Some(window), cx);
-        cx.new(|cx| {
-            // Global hotkeys would swallow the keys the shortcut fields are recording.
-            let activation = cx.observe_window_activation(window, |_, window, cx| {
-                cx.global::<Events>()
-                    .send(Event::SettingsActive(window.is_window_active()));
-            });
-            let appearance = cx.observe_window_appearance(window, |_, window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
-            });
-            cx.on_release(|_, cx| cx.global::<Events>().send(Event::SettingsActive(false)))
-                .detach();
-            SettingsView {
-                microphones,
-                _subscriptions: [activation, appearance],
-            }
-        })
-    })?;
-    Ok(window)
-}
-
 /// Google's terms (effective 2026-03-23) let it use unpaid-tier content to improve its products.
-const FREE_TIER_NOTICE: &str = "Google may use what you dictate to improve its products. \
-     Turn off \"Free tier key\" if billing is enabled on the key's project.";
+const FREE_TIER_NOTICE: &str = "Google may use what you dictate to improve its products. Turn off \"Free tier key\" if billing is enabled on the key's project.";
 
-struct SettingsView {
-    /// `(id, name)` pairs, listed once when the window opens.
+/// The settings pages, in sidebar order.
+pub(super) fn pages(
+    provider: &dyn Provider,
+    free_tier: bool,
     microphones: Vec<(SharedString, SharedString)>,
-    _subscriptions: [Subscription; 2],
-}
-
-impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = cx.global::<Config>();
-        let settings = Settings::new("settings")
-            .sidebar_width(px(210.))
-            .with_group_variant(GroupBoxVariant::Outline)
-            .pages([
-                service_page(config.provider(), config.free_tier),
-                dictation_page(),
-                microphone_page(self.microphones.clone()),
-                shortcuts_page(),
-            ]);
-        v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .gap_2()
-                        .text_sm()
-                        .child(Icon::new(IconName::Mic).small())
-                        .child("STT Typer Settings"),
-                ),
-            )
-            .child(div().flex_1().min_h_0().child(settings))
-    }
+) -> [SettingPage; 5] {
+    [
+        service_page(provider, free_tier),
+        dictation_page(),
+        microphone_page(microphones),
+        shortcuts_page(),
+        privacy_page(),
+    ]
 }
 
 fn service_page(provider: &dyn Provider, free_tier: bool) -> SettingPage {
@@ -217,7 +155,7 @@ fn microphone_page(microphones: Vec<(SharedString, SharedString)>) -> SettingPag
 fn shortcuts_page() -> SettingPage {
     SettingPage::new("Shortcuts")
         .icon(Icon::new(Lucide::Keyboard))
-        .description("Click a shortcut, press the new keys, then let go. Modifier-only shortcuts like              Ctrl+Win work.")
+        .description("Click a shortcut, press the new keys, then let go. Modifier-only shortcuts like Ctrl+Win work.")
         .group(
             SettingGroup::new().items([
                 SettingItem::new(
@@ -242,6 +180,53 @@ fn shortcuts_page() -> SettingPage {
                 .description("Press once to start, again to stop. Esc cancels."),
             ]),
         )
+}
+
+fn privacy_page() -> SettingPage {
+    let retention = Retention::ALL
+        .iter()
+        .map(|r| (r.label().into(), r.label().into()))
+        .collect();
+    SettingPage::new("Privacy")
+        .icon(Icon::new(Lucide::ShieldCheck))
+        .description(
+            "Audio is never saved. Your key stays in the system keychain, and what you say goes only to the provider you pick.",
+        )
+        .group(SettingGroup::new().items([
+            SettingItem::new(
+                "Keep history",
+                SettingField::switch(
+                    |cx| cx.global::<Config>().keep_history,
+                    |on, cx| config::update(cx, |c| c.keep_history = on),
+                ),
+            )
+            .description("Saves what you dictate on this computer so you can find it later."),
+            SettingItem::new(
+                "Keep dictations for",
+                SettingField::dropdown(
+                    retention,
+                    |cx| cx.global::<Config>().history_retention.label().into(),
+                    |value, cx| {
+                        if let Some(&retention) = Retention::ALL.iter().find(|r| value == r.label()) {
+                            config::update(cx, |c| c.history_retention = retention);
+                            history::update(cx, |h| h.prune(retention));
+                        }
+                    },
+                ),
+            ),
+            SettingItem::new(
+                "Clear history",
+                SettingField::render(|_, _, cx| {
+                    Button::new("clear-history-setting")
+                        .icon(Icon::new(Lucide::Trash))
+                        .label("Clear history…")
+                        .outline()
+                        .disabled(cx.global::<History>().is_empty())
+                        .on_click(|_, window, cx| super::history::confirm_clear(window, cx))
+                }),
+            )
+            .description("Deletes every saved dictation. Usage totals on Home stay."),
+        ]))
 }
 
 /// The stock input field can't mask its text, so the key gets its own masked input.
@@ -294,6 +279,23 @@ fn set_provider(id: &str, cx: &mut App) {
     });
 }
 
+/// Pauses the app's hotkeys, which would otherwise act on the keys being recorded, until dropped.
+struct PausedHotkeys(Events);
+
+impl PausedHotkeys {
+    fn new(cx: &App) -> Self {
+        let events = cx.global::<Events>().clone();
+        events.send(Event::RecordingShortcut(true));
+        Self(events)
+    }
+}
+
+impl Drop for PausedHotkeys {
+    fn drop(&mut self) {
+        self.0.send(Event::RecordingShortcut(false));
+    }
+}
+
 /// How often a recording field reads the keyboard tap.
 const RECORD_POLL: Duration = Duration::from_millis(10);
 
@@ -304,7 +306,7 @@ struct Recorder {
 }
 
 /// Records a shortcut from the keyboard itself, so modifier-only shortcuts like Ctrl+Win work and
-/// no app keybinding gets in the way. The app's hotkeys are paused while Settings is active.
+/// no app keybinding gets in the way.
 fn hotkey_field(
     id: &'static str,
     value: fn(&Config) -> &Shortcut,
@@ -357,7 +359,9 @@ fn record(
         }
     };
     let recorder = state.downgrade();
+    let paused = PausedHotkeys::new(cx);
     let task = window.spawn(cx, async move |cx| {
+        let _paused = paused;
         let mut recording = Recording::default();
         loop {
             cx.background_executor().timer(RECORD_POLL).await;

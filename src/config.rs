@@ -6,6 +6,7 @@ use gpui_kit::{App, BorrowAppContext as _, Global};
 use keytap::Key;
 use serde::{Deserialize, Serialize};
 
+use crate::history::Retention;
 use crate::hotkeys::Shortcut;
 use crate::keys::ApiKey;
 use crate::provider;
@@ -39,6 +40,9 @@ pub struct Config {
     pub free_tier: bool,
     /// Device id from `audio::microphones`, or empty for the system default.
     pub microphone: String,
+    /// Whether dictated text is written to the history file.
+    pub keep_history: bool,
+    pub history_retention: Retention,
     /// The current provider's key, loaded from the OS keychain and never written to the settings file.
     #[serde(skip)]
     pub key: Option<ApiKey>,
@@ -58,6 +62,8 @@ impl Default for Config {
             vocabulary: String::new(),
             free_tier: true,
             microphone: String::new(),
+            keep_history: true,
+            history_retention: Retention::default(),
             key: None,
         }
     }

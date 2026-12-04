@@ -3,26 +3,44 @@
 mod app;
 mod audio;
 mod config;
+mod history;
 mod hotkeys;
 mod keys;
 mod paste;
 mod pill;
 mod provider;
 mod session;
-mod settings_ui;
 mod tray;
+mod ui;
 
 use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, QuitMode, SharedString};
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [AudioLines, Keyboard, WandSparkles]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        AudioLines,
+        Clock,
+        House,
+        Keyboard,
+        ShieldCheck,
+        Trash,
+        WandSparkles
+    ]
+);
 
-/// gpui-kit's own icons plus the few extra Lucide icons Settings uses.
+/// The app icon, for `img`.
+const APP_ICON: &str = "app/icon.svg";
+
+/// gpui-kit's own icons, the few extra Lucide icons the window uses, and the app icon.
 struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if path == APP_ICON {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icon.svg"))));
+        }
         match ExtraIcons.load(path)? {
             Some(bytes) => Ok(Some(bytes)),
             None => gpui_kit::assets::Assets.load(path),

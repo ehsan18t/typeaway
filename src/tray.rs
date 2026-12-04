@@ -3,9 +3,9 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    Open,
     PasteLast,
     Retry,
-    Settings,
     Quit,
 }
 
@@ -19,9 +19,9 @@ impl Tray {
         let menu = Menu::new();
         let mut items = Vec::new();
         for (label, action) in [
+            ("Open STT Typer", Action::Open),
             ("Paste last", Action::PasteLast),
             ("Retry last", Action::Retry),
-            ("Settings…", Action::Settings),
         ] {
             let item = MenuItem::new(label, true, None);
             menu.append(&item)?;
@@ -34,6 +34,8 @@ impl Tray {
 
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            // Left click opens the window; the menu is on right click.
+            .with_menu_on_left_click(false)
             .with_tooltip("STT Typer")
             .with_icon(icon()?)
             .build()?;
@@ -47,9 +49,8 @@ impl Tray {
     }
 }
 
-/// Placeholder until there is a real icon asset.
 fn icon() -> anyhow::Result<Icon> {
-    const SIZE: u32 = 32;
-    let rgba = [0x4f, 0x8c, 0xff, 0xff].repeat((SIZE * SIZE) as usize);
-    Ok(Icon::from_rgba(rgba, SIZE, SIZE)?)
+    let image = image::load_from_memory(include_bytes!("../assets/icon-64.png"))?.into_rgba8();
+    let (width, height) = image.dimensions();
+    Ok(Icon::from_rgba(image.into_raw(), width, height)?)
 }

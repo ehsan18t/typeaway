@@ -18,8 +18,10 @@
 3. **No silent failures.** Every failure (no key, bad key, rate limit, network, microphone, paste)
    shows a clear message. A failed dictation is never lost: the last recording and last text stay
    in memory so the user can retry or paste again.
-4. **Privacy.** Keys live only in the OS credential store. No audio or text is written to disk. No
-   telemetry. Logs never contain keys, audio or transcripts.
+4. **Privacy.** Keys live only in the OS credential store. Audio is never written to disk.
+   Transcripts are written only to the local history file, and only while "Keep history" is on
+   (default on, kept 30 days, clearable). No telemetry. Logs never contain keys, audio or
+   transcripts.
 5. **Free-tier honesty.** Under Google's current terms (effective 2026-03-23), content sent on the
    unpaid tier is used by Google to improve its products. Paid use (a project with active
    billing) is not. The user marks each key as free or paid when adding it. While a key is marked
@@ -147,12 +149,18 @@ for **Retry** / **Paste last**.
 - **Overlay:** a small pill at the bottom of the screen showing listening / processing / error and
   the live text. It must never take focus, or the paste lands in the wrong place.
 - **Sounds:** short start, stop and error sounds, on by default.
-- **Tray:** icon shows state. Menu: mode, Paste last, Retry, Settings, Quit.
+- **Tray:** the app icon. Left click opens the window; right click shows Open, Paste last, Retry,
+  Quit.
 
-### Settings window
-Keys (add, test, mark free or paid), model per mode, language, SMART on or off, vocabulary list,
-microphone with a level meter, hotkeys, paste method, autostart, and a usage counter showing
-minutes sent per key. The window is created when opened and closed fully when dismissed.
+### App window
+One window with a sidebar, created when opened and closed fully when dismissed:
+- **Home:** what to do next (add a key, or which shortcuts dictate), the provider, model and tier,
+  today's and all-time counts (dictations, words, minutes spoken), and the latest dictations.
+- **History:** every kept dictation by day, searchable, each with Copy and Delete; Clear all asks
+  first. Usage totals are kept even with history off, as numbers only.
+- **Settings pages:** Speech service (provider, model, key, free tier), Dictation, Microphone,
+  Shortcuts, Privacy (keep history, how long, clear). Still to add: key test, level meter, paste
+  method, autostart.
 
 ---
 
@@ -224,6 +232,9 @@ and cleared on quit.
 | Resample to 16 kHz | `rubato` | 5.1.0 |
 | Sounds | `rodio` | 0.23.0 |
 | Settings file | `serde` + `toml` + `directories` | 1.0.229 / 1.2.3 / 6.0.0 |
+| History file, local dates | `serde_json` + `jiff` (already in the tree via gpui-kit) | 1 / 1.1.0 |
+| Tray icon PNG | `image` (`png` only; already in the tree via arboard) | 0.25.10 |
+| Exe icon | `embed-resource` (build; already in the tree via GPUI) | 3.0.12 |
 | Logging | `tracing` | 0.1.44 |
 
 Notes:
@@ -262,7 +273,12 @@ src/
   keys.rs        keyring-core store and ApiKey
   config.rs      serde + toml settings file
   pill.rs        overlay window
-  settings_ui.rs settings window (gpui-kit settings components)
+  history.rs     history file: kept dictations and usage totals
+  ui.rs          app window: sidebar navigation, title bar, theme
+  ui/
+    home.rs      dashboard
+    history.rs   history list
+    settings.rs  settings pages and the shortcut recorder
 ```
 Each provider implements one trait: id, name, key hint, model list, and `transcribe`, which takes
 an audio stream and returns the final text. `provider::ALL` lists them, and Settings, keys (one
@@ -324,6 +340,12 @@ as keycaps. Text fields sit under their label, because the stock side-by-side la
 field past the card edge once the description wraps. The pill shows a pulsing dot while
 listening, a spinner while transcribing and a warning icon on messages, and long live text loses
 its start rather than its newest words.
+
+App window (replaces the Settings dialog): Home dashboard, History and the settings pages share
+the gpui-kit Settings sidebar, with Settings as a section heading. The app has an icon
+(`assets/icon.svg`, a waveform turning into a text cursor), compiled into the exe as resource 1,
+which GPUI uses for every window, and decoded for the tray. Hotkeys now pause only while a
+shortcut field is recording, not whenever the window is focused.
 
 ### Still to run
 Linux X11.

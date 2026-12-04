@@ -9,15 +9,17 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tray_icon::menu::{MenuEvent, MenuId};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
-use crate::audio::{CHUNK_BYTES, Chunk, Recorder};
+use crate::audio::{BYTES_PER_SECOND, CHUNK_BYTES, Chunk, Recorder};
 use crate::config::Config;
+use crate::history::{self, History};
 use crate::hotkeys::Hotkeys;
 use crate::pill::{self, Pill, State};
 use crate::provider::{self, Outcome, Provider};
 use crate::session::{Command, Input, Session};
 use crate::tray::{Action, Tray};
-use crate::{keys, paste, settings_ui};
+use crate::{keys, paste, ui};
 
 /// How long a message such as an error stays on screen.
 const MESSAGE_DURATION: Duration = Duration::from_secs(4);
@@ -25,8 +27,9 @@ const MESSAGE_DURATION: Duration = Duration::from_secs(4);
 pub enum Event {
     Hotkey(Input),
     Menu(MenuId),
-    /// Settings gained (true) or lost focus. Its shortcut fields need the hotkeys' keys.
-    SettingsActive(bool),
+    OpenWindow,
+    /// A shortcut field started (true) or stopped recording. It needs the hotkeys' keys.
+    RecordingShortcut(bool),
     Interim(String),
     Ended(Outcome),
     Pasted(Result<(), paste::Error>),
@@ -51,7 +54,10 @@ pub fn start(cx: &mut App) -> anyhow::Result<()> {
     let mut config = Config::load()?;
     config.key = keys::load(config.provider().id())?;
     let needs_key = config.key.is_none();
+    let mut history = History::load()?;
+    history.prune(config.history_retention);
     cx.set_global(config);
+    cx.set_global(history);
 
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let events = Events(sender);
@@ -60,6 +66,17 @@ pub fn start(cx: &mut App) -> anyhow::Result<()> {
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         menu_events.send(Event::Menu(event.id));
     })));
+    let tray_events = events.clone();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            tray_events.send(Event::OpenWindow);
+        }
+    }));
 
     let mut controller = Controller {
         runtime: tokio::runtime::Builder::new_multi_thread()
@@ -74,14 +91,14 @@ pub fn start(cx: &mut App) -> anyhow::Result<()> {
         task: None,
         pill: None,
         message_id: 0,
-        settings: None,
+        window: None,
         target: None,
         last_audio: Vec::new(),
         last_text: None,
     };
     controller.apply_hotkeys(cx);
     if needs_key {
-        controller.open_settings(cx);
+        controller.open_window(cx);
     }
 
     cx.spawn(async move |cx| {
@@ -97,7 +114,7 @@ struct Controller {
     runtime: Runtime,
     events: Events,
     tray: Tray,
-    /// `None` while paused for Settings, or when the keyboard can't be watched.
+    /// `None` while a shortcut is being recorded, or when the keyboard can't be watched.
     hotkeys: Option<Hotkeys>,
     session: Session,
     recorder: Option<Recorder>,
@@ -105,7 +122,7 @@ struct Controller {
     pill: Option<WindowHandle<Pill>>,
     /// Bumped on every pill change, so a stale timer doesn't hide a newer state.
     message_id: u64,
-    settings: Option<AnyWindowHandle>,
+    window: Option<AnyWindowHandle>,
     /// Where the current dictation should be pasted; `None` when it wasn't started by a hotkey.
     target: Option<paste::Target>,
     last_audio: Vec<u8>,
@@ -116,27 +133,26 @@ impl Controller {
     fn handle(&mut self, event: Event, cx: &mut App) {
         match event {
             Event::Hotkey(input) => self.input(input, cx),
+            Event::OpenWindow => self.open_window(cx),
             Event::Menu(id) => match self.tray.action(&id) {
+                Some(Action::Open) => self.open_window(cx),
                 Some(Action::PasteLast) => {
                     if let Some(text) = self.last_text.clone() {
                         self.paste(text, None);
                     }
                 }
                 Some(Action::Retry) => self.input(Input::Retry, cx),
-                Some(Action::Settings) => self.open_settings(cx),
                 Some(Action::Quit) => cx.quit(),
                 None => {}
             },
-            Event::SettingsActive(true) => {
-                tracing::debug!("settings active; hotkeys paused");
+            Event::RecordingShortcut(true) => {
+                tracing::debug!("recording a shortcut; hotkeys paused");
                 self.hotkeys = None;
             }
-            // Closing Settings reports this twice: once on deactivation, once on release.
-            Event::SettingsActive(false) if self.hotkeys.is_none() => {
-                tracing::debug!("settings inactive; hotkeys restored");
+            Event::RecordingShortcut(false) => {
+                tracing::debug!("shortcut recorded; hotkeys restored");
                 self.apply_hotkeys(cx);
             }
-            Event::SettingsActive(false) => {}
             Event::Interim(text) => {
                 if matches!(self.session, Session::Holding | Session::Toggled) {
                     self.show(State::Listening(text.into()), cx);
@@ -254,6 +270,12 @@ impl Controller {
         match outcome.result {
             Ok(text) if text.trim().is_empty() => self.message("Didn't catch anything".into(), cx),
             Ok(text) => {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "recordings are far below 2^52 bytes"
+                )]
+                let seconds = self.last_audio.len() as f64 / BYTES_PER_SECOND as f64;
+                history::record(cx, &text, seconds);
                 self.last_text = Some(text.clone());
                 self.paste(text, self.target);
             }
@@ -318,8 +340,8 @@ impl Controller {
         }
     }
 
-    fn open_settings(&mut self, cx: &mut App) {
-        let activated = self.settings.is_some_and(|window| {
+    fn open_window(&mut self, cx: &mut App) {
+        let activated = self.window.is_some_and(|window| {
             window
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
@@ -327,9 +349,9 @@ impl Controller {
         if activated {
             return;
         }
-        match settings_ui::open(cx) {
-            Ok(window) => self.settings = Some(window),
-            Err(err) => tracing::error!("can't open settings: {err:#}"),
+        match ui::open(cx) {
+            Ok(window) => self.window = Some(window),
+            Err(err) => tracing::error!("can't open the window: {err:#}"),
         }
     }
 }
