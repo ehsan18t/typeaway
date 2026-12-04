@@ -369,6 +369,12 @@ Window lifecycle, measured on Windows 11 (debug build):
   hidden or never opened, about 1.4% visible, 2.3% minimized. So minimizing hides to the tray.
   Hide only on minimize, not on every "hidden" report: switching virtual desktops cloaks
   windows, and GPUI reports that as hidden too.
+- Show and hide go through `ShowWindowAsync`. A synchronous `ShowWindow` runs the window's message
+  handler while GPUI holds the app, and GPUI then drops those messages and frames ("RefCell
+  already borrowed" in the log).
+- Windows 11 draws a rounded outline, a shadow and a square backdrop around every window, which
+  showed around the pill's own rounded shape. The pill turns off that frame drawing
+  (`DWMWA_NCRENDERING_POLICY`).
 
 ### Still to run
 Linux X11.

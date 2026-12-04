@@ -10,6 +10,8 @@ pub fn show(_: &Window) {}
 
 pub fn show_inactive(_: &Window) {}
 
+pub fn frameless(_: &Window) {}
+
 pub fn is_minimized(_: &Window) -> bool {
     false
 }

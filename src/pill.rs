@@ -119,7 +119,10 @@ pub fn open(state: State, cx: &mut App) -> anyhow::Result<WindowHandle<Pill>> {
         window_background: WindowBackgroundAppearance::Transparent,
         ..WindowOptions::default()
     };
-    cx.open_window(options, |_, cx| cx.new(|_| Pill { state }))
+    cx.open_window(options, |window, cx| {
+        os_window::frameless(window);
+        cx.new(|_| Pill { state })
+    })
 }
 
 /// Shows `state`, bringing the pill back if it was hidden.

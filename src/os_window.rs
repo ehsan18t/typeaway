@@ -6,4 +6,4 @@
 #[cfg_attr(target_os = "linux", path = "os_window/linux.rs")]
 mod platform;
 
-pub use platform::{hide, is_minimized, show, show_inactive};
+pub use platform::{frameless, hide, is_minimized, show, show_inactive};
