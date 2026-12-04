@@ -25,9 +25,10 @@
    keys, audio or transcripts.
 5. **Free-tier honesty.** Under Google's current terms (effective 2026-03-23), content sent on the
    unpaid tier is used by Google to improve its products. Paid use (a project with active
-   billing) is not. The user marks each key as free or paid when adding it. While a key is marked
-   free, Settings shows a warning saying so at the top of the Speech service page. First run opens Settings, so it is seen before
-   anything is sent.
+   billing) is not. The user marks each key as free or paid when adding it. First run opens the
+   app window on **Home** (showing the provider, model, free/paid tier badge, and an **Add API
+   key** button), while Settings shows a warning banner at the top of the Speech service page
+   whenever a key is marked free.
 6. **Connected only while talking.** The WebSocket opens when a session starts and closes when it
    ends. Sessions are capped at 10 minutes, which is also the API's limit.
 7. **Native UI only.** No WebView. The UI is drawn natively in Rust.
@@ -113,7 +114,7 @@ Features we get from the API instead of building them:
 - **Push-to-talk:** turn off automatic voice detection and send `activityStart` / `activityEnd`
   on key down / key up.
 
-Two details that shape the design:
+Details that shape the design:
 - In SMART mode, each `inputTranscription` message is the **whole session's text so far**, which
   can change as the model handles corrections. So we **show live text in the overlay and paste
   only once, when the session ends.**
@@ -125,9 +126,11 @@ Two details that shape the design:
 - **SMART mode on silence** returns a chatbot-style reply ("I'm ready to help! …") as the final
   transcript, with no interim transcript before it. Real speech always produced interim text
   first, in both modes, so a final transcript only counts once interim text was heard.
+- **Inline payload limit:** Gemini `generateContent` accepts up to 100 MB inline payloads, so a
+  10-minute 16 kHz mono WAV (~19 MB, ~26 MB base64) fits inline without a separate file upload.
 - Translate output includes audio we throw away but still pay for on the paid tier. Paid prices
-  listed per minute: translate about $0.037, transcribe-live about $0.009. All three models are
-  listed as free of charge on the free tier.
+  listed per minute: translate about $0.037, transcribe-live about $0.009. All five dictation
+  models (and `gemini-4-live-translate`) are listed as free of charge on the free tier.
 
 Desktop apps with the user's own key connect directly using that key. Ephemeral tokens are meant
 for apps that hand a developer's key to clients, so we don't need them.
@@ -216,38 +219,42 @@ tray (GPUI keeps working for minimized windows and leaks memory for destroyed on
 | Can't paste (admin window, no tool) | "Couldn't paste here — text copied" | Paste manually |
 | Window changed | "Window changed — text copied" | Paste manually |
 
-The recording and text are kept for Retry / Paste last in every case. Both are held in memory only
-and cleared on quit.
+The last recording and text stay in memory for quick **Retry** / **Paste last** from the tray,
+while History persists transcripts and recordings to disk per History settings (§1, §5).
 
 ---
 
-## 9. Stack (latest stable as of 2026-12-04)
+## 9. Stack
 
-| Area | Crate | Version |
+| Area | Crate | Version (`Cargo.toml`) |
 |---|---|---|
-| UI + components | `gpui-kit` (brings GPUI `gpui-pre =0.3.15`) | 0.12.0 (pin exactly) |
-| Tray | `tray-icon` (`ksni` feature on Linux, `default-features = false`) | 0.28.0 |
-| Global hotkeys | `keytap` (observe-only; `serde` feature) | 0.4.0 |
-| Global hotkeys (Wayland, M2) | `ashpd` (GlobalShortcuts portal) | 0.14.3 |
-| Single instance + CLI trigger | `interprocess` (named pipe / Unix socket) | 2.4.11 |
-| Clipboard | `arboard` (`wayland-data-control` feature) | 3.7.0 |
-| Paste / typing | `enigo` | 0.6.1 |
-| Autostart | `auto-launch` | 0.6.1 |
-| Notifications | `notify-rust` | 4.19.0 |
-| Keys | `keyring-core` + `windows-native-keyring-store` / `dbus-secret-service-keyring-store` | 1.1.0 / 1.1.0 / 1.1.0 |
-| Async runtime (network) | `tokio` | 1.54.1 |
-| WebSocket | `tokio-tungstenite` with rustls | 0.30.0 |
-| HTTP (batch transcription) | `reqwest` (`rustls-no-provider`, `json`), sharing the ring provider installed in `main` | 0.13.5 |
+| UI + components | `gpui-kit` (brings GPUI `gpui-pre =0.3.15`) | `=0.12.0` (pin exactly) |
+| Tray | `tray-icon` (`default-features = false`; `ksni` on Linux) | `0.28` |
+| Global hotkeys | `keytap` (`default-features = false`, `serde` feature) | `0.4` |
+| Global hotkeys (Wayland, M2) | `ashpd` (GlobalShortcuts portal) | planned (not yet in `Cargo.toml`) |
+| Single instance | `interprocess` (`default-features = false`; CLI trigger in M2) | `2.4` |
+| Clipboard | `arboard` (`default-features = false`; `wayland-data-control` on Linux) | `3.7` |
+| Paste / typing | `enigo` | `0.6` |
+| Linux active window & modifiers | `x11rb` | `0.13` |
+| Windows Win32 APIs | `windows` (DWM, focus/elevation, keyboard, window show/hide) | `0.62` |
+| Autostart | `auto-launch` | `0.6` |
+| Notifications | `notify-rust` | planned (not yet in `Cargo.toml`) |
+| Keys | `keyring-core` + `windows-native-keyring-store` / `dbus-secret-service-keyring-store` | `1` |
+| Async runtime (network) | `tokio` | `1` |
+| WebSocket | `tokio-tungstenite` (`rustls-tls-webpki-roots`) + `futures-util` | `0.30` / `0.3` |
+| HTTP (batch transcription) | `reqwest` (`rustls-no-provider`, `json`), sharing `rustls` (`ring`) installed in `main` | `0.13` / `0.23` |
+| Payload encoding | `base64` | `0.22` |
 | Channels between threads | `tokio::sync::mpsc` (works from any thread, awaited by GPUI) | — |
-| Microphone | `cpal` | 0.18.2 |
-| Resample to 16 kHz | `rubato` | 5.1.0 |
-| Sounds | `rodio` | 0.23.0 |
-| Settings file | `serde` + `toml` + `directories` | 1.0.229 / 1.2.3 / 6.0.0 |
-| History file, local dates | `serde_json` + `jiff` (already in the tree via gpui-kit) | 1 / 1.1.0 |
-| Tray icon PNG | `image` (`png` only; already in the tree via arboard) | 0.25.10 |
-| Exe icon | `embed-resource` (build; already in the tree via GPUI) | 3.0.12 |
-| Native window handle (hide/show) | `raw-window-handle` (already in the tree via GPUI) | 0.6.2 |
-| Logging | `tracing` | 0.1.44 |
+| Microphone | `cpal` | `0.18` |
+| Resample to 16 kHz | `rubato` | `5` |
+| Sounds | `rodio` | planned (not yet in `Cargo.toml`) |
+| Settings file | `serde` + `toml` + `directories` | `1` / `1` / `6` |
+| History file, local dates | `serde_json` + `jiff` (`serde` feature) | `1` / `1.1` |
+| Errors | `thiserror` + `anyhow` (binary edge) | `2` / `1` |
+| Tray icon PNG | `image` (`png` only) | `0.25` |
+| Exe icon | `embed-resource` (build dependency) | `3` |
+| Native window handle (hide/show) | `raw-window-handle` | `0.6` |
+| Logging | `tracing` + `tracing-subscriber` | `0.1` / `0.3` |
 
 Notes:
 - `keyring` 4.x now tells apps to use `keyring-core` plus a store crate per platform. If no Secret
@@ -278,7 +285,7 @@ src/
   audio.rs       cpal → rubato → 16 kHz PCM
   provider.rs    Provider trait, the list of providers, audio kept for Retry
   provider/
-    gemini.rs    Gemini Live API client
+    gemini.rs    Gemini Live API and generateContent client
   hotkeys.rs     shortcuts, matching and recording over a keytap keyboard tap
   tray.rs        tray menu
   paste.rs       clipboard + paste
@@ -349,18 +356,18 @@ Found while getting there:
 Added after the first working build: masked key field, microphone picker, focus check before
 paste, free-tier banner in Settings.
 
-UI pass: Settings follows the system light/dark theme, draws its own title bar, and splits into
-four pages (Speech service, Dictation, Microphone, Shortcuts) with outlined cards. Shortcuts show
-as keycaps. Text fields sit under their label, because the stock side-by-side layout pushes a
-field past the card edge once the description wraps. The pill shows a pulsing dot while
-listening, a spinner while transcribing and a warning icon on messages, and long live text loses
-its start rather than its newest words.
+UI pass: the app uses the always-dark `assets/theme.json` theme, draws its own title bar, and
+organizes Settings into six pages (General, Speech service, Dictation, Microphone, Shortcuts,
+History) with outlined cards. Shortcuts show as keycaps. Text fields sit under their label,
+because the stock side-by-side layout pushes a field past the card edge once the description wraps.
+The pill shows a pulsing dot while listening, a spinner while transcribing and a warning icon on
+messages, and long live text loses its start rather than its newest words.
 
-App window (replaces the Settings dialog): Home dashboard, History and the settings pages share
-the gpui-kit Settings sidebar, with Settings as a section heading. The app has an icon
-(`assets/icon.svg`, a waveform turning into a text cursor), compiled into the exe as resource 1,
-which GPUI uses for every window, and decoded for the tray. Hotkeys now pause only while a
-shortcut field is recording, not whenever the window is focused.
+App window (replaces the Settings dialog): Home and History are standalone screens (centered
+scrollable column), while Settings opens its own gpui-kit Settings sidebar with a back button to
+Home. The app has an icon (`assets/icon.svg`, a waveform turning into a text cursor), compiled
+into the exe as resource 1, which GPUI uses for every window, and decoded for the tray. Hotkeys
+now pause only while a shortcut field is recording, not whenever the window is focused.
 
 Window lifecycle, measured on Windows 11 (debug build):
 - Destroying and reopening the app window leaked 17–24 MB of private memory per open. Hiding it
