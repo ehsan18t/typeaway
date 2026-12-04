@@ -21,7 +21,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Axis, Context, Entity, IntoElement, ParentElement as _,
     SharedString, Styled as _, Task, WeakEntity, Window, px,
 };
-use keytap::{EventKind, Key, Tap};
+use keytap::{EventKind, Key, Tap, TryRecvError};
 
 use super::MainView;
 use crate::app::{Event, Events};
@@ -30,6 +30,7 @@ use crate::config::{self, Config, Overlay};
 use crate::history::{self, History, Retention, SaveAudio};
 use crate::hotkeys::{self, Recording, Shortcut};
 use crate::keys::{self, ApiKey};
+use crate::logging;
 use crate::provider::{self, Provider};
 
 /// Google's terms (effective 2026-03-23) let it use unpaid-tier content to improve its products.
@@ -273,9 +274,18 @@ fn history_page(keep_history: bool) -> SettingPage {
                             .icon(IconName::FolderOpen)
                             .label("Open folder")
                             .outline()
-                            .on_click(|_, _, cx| {
+                            .on_click(|_, window, cx| {
                                 let history = cx.global::<History>();
-                                let _ = history.ensure_dir();
+                                if let Err(err) = history.ensure_dir() {
+                                    tracing::warn!(error = %err, "opening history folder failed");
+                                    window.push_notification(
+                                        Notification::error(format!(
+                                            "Can't open history folder: {err}"
+                                        )),
+                                        cx,
+                                    );
+                                    return;
+                                }
                                 let dir = history.dir().to_owned();
                                 cx.open_with_system(&dir);
                             })
@@ -353,6 +363,58 @@ fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) ->
                 .description("Starts in the tray when you sign in, ready to dictate."),
             ]),
         )
+        .group(diagnostics_group())
+}
+
+fn diagnostics_group() -> SettingGroup {
+    let log_dir = logging::dir();
+    let logs_ok = log_dir.is_ok();
+    let mut items = Vec::new();
+    if let Err(reason) = log_dir {
+        items.push(SettingItem::render(move |_, _, _| {
+            Alert::warning("logs-unavailable", reason).title("Log files unavailable")
+        }));
+    }
+    items.extend([
+        SettingItem::new(
+            "Debug logging",
+            SettingField::switch(
+                |cx| cx.global::<Config>().debug_logging,
+                |on, cx| {
+                    config::update(cx, |c| c.debug_logging = on);
+                    logging::set_debug(on);
+                    tracing::debug!(enabled = on, "debug logging toggled");
+                },
+            ),
+        )
+        .disabled(!logs_ok)
+        .description(
+            "Records extra detail in log files to help trace issues. Never logs keys, audio or transcripts.",
+        ),
+        SettingItem::new(
+            "Log files",
+            SettingField::render(|options, _, _| {
+                Button::new("open-logs-folder")
+                    .icon(IconName::FolderOpen)
+                    .label("Open folder")
+                    .outline()
+                    .disabled(options.is_disabled())
+                    .on_click(|_, window, cx| match logging::ensure_dir() {
+                        Ok(dir) => cx.open_with_system(&dir),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "opening logs folder failed");
+                            window.push_notification(
+                                Notification::error(format!("Can't open log folder: {err}")),
+                                cx,
+                            );
+                        }
+                    })
+            }),
+        )
+        .disabled(!logs_ok)
+        .description("Where diagnostic logs are stored."),
+    ]);
+    SettingGroup::new().items(items)
 }
 
 #[cfg(windows)]
@@ -602,6 +664,7 @@ impl ShortcutRecorder {
         let tap = match Tap::new() {
             Ok(tap) => tap,
             Err(err) => {
+                tracing::error!(error = %err, "failed to open keyboard tap for shortcut recording");
                 drop(paused);
                 self.error = Some((target, hotkeys::Error::from(err).to_string().into()));
                 cx.notify();
@@ -616,19 +679,37 @@ impl ShortcutRecorder {
                 cx.background_executor().timer(RECORD_POLL).await;
                 let finished = cx.update(|window, cx| {
                     // Stop if Settings loses focus, so keys typed elsewhere are never recorded.
-                    let result = if window.is_window_active() {
-                        let mut events = std::iter::from_fn(|| tap.try_recv().ok());
-                        let Some(result) = events.find_map(|event| {
-                            if let EventKind::KeyDown(Key::MetaLeft | Key::MetaRight) = event.kind {
-                                hotkeys::mask_start_menu();
+                    if !window.is_window_active() {
+                        return finish(&recorder, target, Ok(None), cx);
+                    }
+                    let result = loop {
+                        match tap.try_recv() {
+                            Ok(event) => {
+                                if let EventKind::KeyDown(Key::MetaLeft | Key::MetaRight) =
+                                    event.kind
+                                {
+                                    hotkeys::mask_start_menu();
+                                }
+                                if let Some(result) = recording.feed(event.kind) {
+                                    break result;
+                                }
                             }
-                            recording.feed(event.kind)
-                        }) else {
-                            return false;
-                        };
-                        result
-                    } else {
-                        Ok(None)
+                            Err(TryRecvError::Empty) => return false,
+                            Err(TryRecvError::Disconnected) => {
+                                tracing::error!(
+                                    "keyboard tap disconnected while recording shortcut"
+                                );
+                                let _ = recorder.update(cx, |recorder, cx| {
+                                    recorder.active = None;
+                                    recorder.error = Some((
+                                        target,
+                                        "Keyboard listener stopped unexpectedly".into(),
+                                    ));
+                                    cx.notify();
+                                });
+                                return true;
+                            }
+                        }
                     };
                     finish(&recorder, target, result, cx)
                 });
