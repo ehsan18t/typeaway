@@ -341,7 +341,7 @@ mod tests {
             tracing::trace!(target: "tokio_tungstenite", "t");
             tracing::debug!(target: "tokio_tungstenite", "d");
             tracing::info!(target: "tokio_tungstenite", "i");
-            tracing::trace!(target: "stt_typer", "app trace");
+            tracing::debug!(target: "stt_typer", "app debug");
         });
 
         let events = capture.take();
@@ -356,7 +356,7 @@ mod tests {
                 "tungstenite:INFO",
                 "tungstenite::protocol:INFO",
                 "tokio_tungstenite:INFO",
-                "stt_typer:TRACE",
+                "stt_typer:DEBUG",
             ]
         );
     }
