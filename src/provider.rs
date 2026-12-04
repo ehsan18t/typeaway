@@ -74,6 +74,21 @@ pub enum Error {
     Protocol(String),
 }
 
+impl Error {
+    /// Static tag for structured logs; never includes server-provided text.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::AuthRejected(_) => "auth_rejected",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::Network(_) => "network",
+            Self::Refused(_) => "refused",
+            Self::Closed(_) => "closed",
+            Self::Protocol(_) => "protocol",
+        }
+    }
+}
+
 fn rate_limit_message(retry_after: Option<u64>) -> String {
     match retry_after {
         Some(seconds) => format!("rate limited — try again in {seconds} s"),
@@ -240,5 +255,30 @@ mod tests {
             Error::Protocol("Gemini".into()).to_string(),
             "unexpected reply from Gemini"
         );
+    }
+
+    #[test]
+    fn error_categories_are_static_tags() {
+        let sentinel = "SERVER_SECRET_TEXT";
+        let cases = [
+            (Error::AuthRejected(sentinel.into()), "auth_rejected"),
+            (
+                Error::RateLimited {
+                    retry_after: Some(10),
+                },
+                "rate_limited",
+            ),
+            (Error::RateLimited { retry_after: None }, "rate_limited"),
+            (Error::QuotaExceeded, "quota_exceeded"),
+            (Error::Network(sentinel.into()), "network"),
+            (Error::Refused(sentinel.into()), "refused"),
+            (Error::Closed(sentinel.into()), "closed"),
+            (Error::Protocol(sentinel.into()), "protocol"),
+        ];
+        for (err, expected) in cases {
+            let category = err.category();
+            assert_eq!(category, expected);
+            assert!(!category.contains(sentinel));
+        }
     }
 }

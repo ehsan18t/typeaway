@@ -1,9 +1,10 @@
 //! Gemini: the Live API for text while you speak (push-to-talk activity signals), and
 //! `generateContent` for transcribing the whole recording once you stop.
 
-use std::fmt::Display;
+use std::error::Error as _;
+use std::fmt::Write as _;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -23,6 +24,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use super::{Error, Model, OnInterim, Provider, Request};
 use crate::audio::{self, Chunk};
+use crate::keys::ApiKey;
 
 const LIVE_MODEL: &str = "gemini-3.5-transcribe-live";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -123,16 +125,88 @@ async fn run_at(
         }
     };
 
+    let mut socket = connect_socket(url, &request.key).await?;
+
+    let setup_start = Instant::now();
+    send(&mut socket, &setup(request), "setup").await?;
+    tokio::time::timeout(SETUP_TIMEOUT, async {
+        while receive(&mut socket, "setup")
+            .await?
+            .setup_complete
+            .is_none()
+        {}
+        Ok::<_, Error>(())
+    })
+    .await
+    .map_err(|_| {
+        tracing::warn!(stage = "setup", "Gemini request timed out");
+        Error::Closed("Gemini timed out starting the session".into())
+    })??;
+    tracing::debug!(setup_ms = elapsed_ms(setup_start), "Gemini setup complete");
+
+    send(
+        &mut socket,
+        &json!({ "realtimeInput": { "activityStart": {} } }),
+        "stream",
+    )
+    .await?;
+    let mut chunks = 1usize;
+    let mut audio_bytes = first.len();
+    send_audio(&mut socket, &first, "stream").await?;
+
+    let mut transcript = Transcript::new(request.smart);
+    loop {
+        tokio::select! {
+            chunk = audio.recv() => match chunk {
+                Some(chunk) if !chunk.is_empty() => {
+                    chunks += 1;
+                    audio_bytes += chunk.len();
+                    send_audio(&mut socket, &chunk, "stream").await?;
+                }
+                Some(_) => {}
+                None => break,
+            },
+            message = receive(&mut socket, "stream") => {
+                transcript.apply(message?, on_interim);
+            }
+        }
+    }
+
+    send(
+        &mut socket,
+        &json!({ "realtimeInput": { "activityEnd": {} } }),
+        "finish",
+    )
+    .await?;
+    tracing::debug!(chunks, audio_bytes, "Gemini activityEnd sent");
+    tokio::time::timeout(activity_end_timeout, async {
+        while !transcript.apply(receive(&mut socket, "finish").await?, on_interim) {}
+        Ok::<_, Error>(())
+    })
+    .await
+    .map_err(|_| {
+        tracing::warn!(stage = "finish", "Gemini request timed out");
+        Error::Closed("Gemini timed out finishing the transcription".into())
+    })??;
+    socket.close(None).await.ok();
+    Ok(transcript.into_text())
+}
+
+async fn connect_socket(url: &str, key: &ApiKey) -> Result<Socket, Error> {
     let mut ws_request = url
         .into_client_request()
         .map_err(|err| Error::Refused(format!("Gemini rejected the request: {err}")))?;
-    let api_key = HeaderValue::from_str(request.key.expose())
-        .map_err(|_| Error::AuthRejected("Gemini".into()))?;
-    ws_request.headers_mut().insert("x-goog-api-key", api_key);
+    ws_request
+        .headers_mut()
+        .insert("x-goog-api-key", api_key_header(key)?);
 
-    let (mut socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(ws_request))
+    let connect_start = Instant::now();
+    let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(ws_request))
         .await
-        .map_err(|_| Error::Network("Gemini".into()))?
+        .map_err(|_| {
+            tracing::warn!(stage = "connect", "Gemini request timed out");
+            Error::Network("Gemini".into())
+        })?
         .map_err(|err| match err {
             tungstenite::Error::Http(response) => {
                 let status = response.status();
@@ -143,53 +217,21 @@ async fn run_at(
                         .and_then(|v| v.to_str().ok()),
                 );
                 let body = response.body().as_deref().unwrap_or_default();
-                http_error(status.as_u16(), &status.to_string(), retry_after, body)
+                http_error(
+                    "connect",
+                    status.as_u16(),
+                    &status.to_string(),
+                    retry_after,
+                    body,
+                )
             }
-            err => network_error(err),
+            err => ws_network_error("connect", &err),
         })?;
-
-    send(&mut socket, &setup(request)).await?;
-    tokio::time::timeout(SETUP_TIMEOUT, async {
-        while receive(&mut socket).await?.setup_complete.is_none() {}
-        Ok::<_, Error>(())
-    })
-    .await
-    .map_err(|_| Error::Closed("Gemini timed out starting the session".into()))??;
-
-    send(
-        &mut socket,
-        &json!({ "realtimeInput": { "activityStart": {} } }),
-    )
-    .await?;
-    send_audio(&mut socket, &first).await?;
-
-    let mut transcript = Transcript::new(request.smart);
-    loop {
-        tokio::select! {
-            chunk = audio.recv() => match chunk {
-                Some(chunk) if !chunk.is_empty() => send_audio(&mut socket, &chunk).await?,
-                Some(_) => {}
-                None => break,
-            },
-            message = receive(&mut socket) => {
-                transcript.apply(message?, on_interim);
-            }
-        }
-    }
-
-    send(
-        &mut socket,
-        &json!({ "realtimeInput": { "activityEnd": {} } }),
-    )
-    .await?;
-    tokio::time::timeout(activity_end_timeout, async {
-        while !transcript.apply(receive(&mut socket).await?, on_interim) {}
-        Ok::<_, Error>(())
-    })
-    .await
-    .map_err(|_| Error::Closed("Gemini timed out finishing the transcription".into()))??;
-    socket.close(None).await.ok();
-    Ok(transcript.into_text())
+    tracing::debug!(
+        connect_ms = elapsed_ms(connect_start),
+        "Gemini WebSocket connected"
+    );
+    Ok(socket)
 }
 
 /// Sends the whole recording once the user stops talking.
@@ -209,15 +251,24 @@ async fn batch_at(
     if pcm.is_empty() {
         return Ok(String::new());
     }
-    let api_key = reqwest::header::HeaderValue::from_str(request.key.expose())
-        .map_err(|_| Error::AuthRejected("Gemini".into()))?;
+    let api_key = api_key_header(&request.key)?;
+    let wav = audio::wav(&pcm);
+    let wav_bytes = wav.len();
+    let payload = batch_body(request, &wav);
+    tracing::debug!(
+        model = request.model,
+        audio_bytes = pcm.len(),
+        wav_bytes,
+        "sending Gemini batch request"
+    );
+    let start = Instant::now();
     let response = CLIENT
         .post(format!("{base_url}/{}:generateContent", request.model))
         .header("x-goog-api-key", api_key)
-        .json(&batch_body(request, &pcm))
+        .json(&payload)
         .send()
         .await
-        .map_err(network_error)?;
+        .map_err(|err| reqwest_network_error("request", err))?;
     let status = response.status();
     let retry_after = header_retry_after(
         response
@@ -225,9 +276,18 @@ async fn batch_at(
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok()),
     );
-    let body = response.bytes().await.map_err(network_error)?;
+    let body = response
+        .bytes()
+        .await
+        .map_err(|err| reqwest_network_error("response", err))?;
+    tracing::debug!(
+        http_status = status.as_u16(),
+        elapsed_ms = elapsed_ms(start),
+        "received Gemini batch response"
+    );
     if !status.is_success() {
         return Err(http_error(
+            "response",
             status.as_u16(),
             &status.to_string(),
             retry_after,
@@ -236,12 +296,12 @@ async fn batch_at(
     }
     serde_json::from_slice::<GenerateReply>(&body)
         .map(GenerateReply::into_text)
-        .map_err(protocol_error)
+        .map_err(|err| protocol_error("response", &err))
 }
 
-fn batch_body(request: &Request, pcm: &[u8]) -> Value {
+fn batch_body(request: &Request, wav: &[u8]) -> Value {
     let recording = json!({
-        "inlineData": { "mimeType": "audio/wav", "data": BASE64.encode(audio::wav(pcm)) }
+        "inlineData": { "mimeType": "audio/wav", "data": BASE64.encode(wav) }
     });
     if request.model == TRANSCRIBE_MODEL {
         json!({
@@ -323,7 +383,46 @@ struct QuotaViolation {
     quota_id: String,
 }
 
+fn api_key_header(key: &ApiKey) -> Result<HeaderValue, Error> {
+    let mut header = HeaderValue::from_str(key.expose()).map_err(|_| {
+        tracing::warn!(
+            stage = "request",
+            reason = "invalid_key_header",
+            "Gemini API key is not a valid HTTP header value"
+        );
+        Error::AuthRejected("Gemini".into())
+    })?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 fn http_error(
+    stage: &'static str,
+    status: u16,
+    status_display: &str,
+    retry_after_header: Option<u64>,
+    body: &[u8],
+) -> Error {
+    let err = classify_http_error(status, status_display, retry_after_header, body);
+    let retry_after_secs = match &err {
+        Error::RateLimited { retry_after } => *retry_after,
+        _ => None,
+    };
+    tracing::warn!(
+        stage,
+        category = err.category(),
+        http_status = status,
+        retry_after_secs = ?retry_after_secs,
+        "Gemini HTTP error"
+    );
+    err
+}
+
+fn classify_http_error(
     status: u16,
     status_display: &str,
     retry_after_header: Option<u64>,
@@ -392,13 +491,41 @@ fn parse_retry_delay(delay: &str) -> Option<u64> {
     }
 }
 
-fn network_error(err: impl Display) -> Error {
-    tracing::warn!(error = %err, "Gemini network error");
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let _ = write!(out, ": {cause}");
+        source = cause.source();
+    }
+    out
+}
+
+fn reqwest_network_error(stage: &'static str, err: reqwest::Error) -> Error {
+    let err = err.without_url();
+    tracing::warn!(
+        stage,
+        is_timeout = err.is_timeout(),
+        is_connect = err.is_connect(),
+        error = %format_reqwest_error(&err),
+        "Gemini network error"
+    );
     Error::Network("Gemini".into())
 }
 
-fn protocol_error(err: impl Display) -> Error {
-    tracing::warn!(error = %err, "unexpected reply from Gemini");
+fn ws_network_error(stage: &'static str, err: &tungstenite::Error) -> Error {
+    tracing::warn!(stage, error = %err, "Gemini network error");
+    Error::Network("Gemini".into())
+}
+
+fn protocol_error(stage: &'static str, err: &serde_json::Error) -> Error {
+    tracing::warn!(
+        stage,
+        category = ?err.classify(),
+        line = err.line(),
+        column = err.column(),
+        "unexpected reply from Gemini"
+    );
     Error::Protocol("Gemini".into())
 }
 
@@ -456,47 +583,67 @@ fn setup(request: &Request) -> Value {
     })
 }
 
-async fn send_audio(socket: &mut Socket, chunk: &[u8]) -> Result<(), Error> {
+async fn send_audio(socket: &mut Socket, chunk: &[u8], stage: &'static str) -> Result<(), Error> {
     let data = BASE64.encode(chunk);
     send(
         socket,
         &json!({
             "realtimeInput": { "audio": { "data": data, "mimeType": "audio/pcm;rate=16000" } }
         }),
+        stage,
     )
     .await
 }
 
-async fn send(socket: &mut Socket, message: &Value) -> Result<(), Error> {
+async fn send(socket: &mut Socket, message: &Value, stage: &'static str) -> Result<(), Error> {
     socket
         .send(Message::text(message.to_string()))
         .await
-        .map_err(network_error)
+        .map_err(|err| ws_network_error(stage, &err))
 }
 
-async fn receive(socket: &mut Socket) -> Result<ServerMessage, Error> {
+async fn receive(socket: &mut Socket, stage: &'static str) -> Result<ServerMessage, Error> {
     loop {
-        let message = socket
-            .next()
-            .await
-            .ok_or_else(|| Error::Closed("Gemini ended the session: connection dropped".into()))?
-            .map_err(network_error)?;
-        match message {
-            Message::Text(text) => return serde_json::from_str(&text).map_err(protocol_error),
-            Message::Binary(bytes) => {
-                return serde_json::from_slice(&bytes).map_err(protocol_error);
+        let message = match socket.next().await {
+            Some(Ok(message)) => message,
+            Some(Err(err)) => return Err(ws_network_error(stage, &err)),
+            None => {
+                tracing::warn!(stage, reason = "eof", "Gemini WebSocket dropped");
+                return Err(Error::Closed(
+                    "Gemini ended the session: connection dropped".into(),
+                ));
             }
-            Message::Close(frame) => return Err(close_error(frame)),
+        };
+        match message {
+            Message::Text(text) => {
+                return serde_json::from_str(&text).map_err(|err| protocol_error(stage, &err));
+            }
+            Message::Binary(bytes) => {
+                return serde_json::from_slice(&bytes).map_err(|err| protocol_error(stage, &err));
+            }
+            Message::Close(frame) => return Err(close_error(stage, frame)),
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
     }
 }
 
-fn close_error(frame: Option<CloseFrame>) -> Error {
+fn close_error(stage: &'static str, frame: Option<CloseFrame>) -> Error {
     let Some(frame) = frame else {
+        tracing::warn!(stage, category = "closed", "Gemini WebSocket closed");
         return Error::Closed("Gemini ended the session: no reason given".into());
     };
     let code = u16::from(frame.code);
+    let err = classify_close_frame(&frame, code);
+    tracing::warn!(
+        stage,
+        category = err.category(),
+        close_code = ?code,
+        "Gemini WebSocket closed"
+    );
+    err
+}
+
+fn classify_close_frame(frame: &CloseFrame, code: u16) -> Error {
     let reason = frame.reason.trim();
     if frame.code == CloseCode::Policy {
         let lower = reason.to_ascii_lowercase();
@@ -609,6 +756,13 @@ impl Transcript {
         if !self.cumulative || self.heard {
             self.text
         } else {
+            if !self.text.is_empty() {
+                tracing::debug!(
+                    had_interim = false,
+                    dropped_chars = self.text.len(),
+                    "dropped Gemini SMART silence reply"
+                );
+            }
             String::new()
         }
     }
@@ -1150,5 +1304,27 @@ mod tests {
         .expect_err("429 per-day must fail");
         assert!(matches!(err, Error::QuotaExceeded), "got {err:?}");
         handle.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn reqwest_error_strips_url_and_keeps_cause() {
+        let _ = test_request(TRANSCRIBE_MODEL, "", false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let url = format!("http://{addr}/v1beta/secret-path?key=do-not-leak");
+        let err = super::CLIENT
+            .post(url)
+            .send()
+            .await
+            .expect_err("closed port must fail");
+        let sanitized = err.without_url();
+        let formatted = super::format_reqwest_error(&sanitized);
+        assert!(!formatted.contains("secret-path"), "got {formatted}");
+        assert!(!formatted.contains("do-not-leak"), "got {formatted}");
+        assert!(
+            formatted.contains(':'),
+            "expected source chain in {formatted}"
+        );
     }
 }
