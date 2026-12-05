@@ -7,17 +7,21 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem,
 
 use super::Action;
 use crate::config::Config;
+use crate::languages;
 
 pub struct NativeMenu {
     items: Vec<(MenuId, Action)>,
     microphones: Submenu,
     models: Submenu,
+    languages: Submenu,
     /// The submenus' items, rebuilt with them.
     choices: Vec<(MenuId, Action)>,
     free_tier: CheckMenuItem,
 }
 
 impl NativeMenu {
+    pub const USES_NATIVE_MENU: bool = true;
+
     pub fn attach(builder: TrayIconBuilder) -> anyhow::Result<(TrayIconBuilder, Self)> {
         let menu = Menu::new();
         let mut items = Vec::new();
@@ -25,6 +29,7 @@ impl NativeMenu {
         items.push((open.id().clone(), Action::Open));
         let microphones = Submenu::new("Microphone", true);
         let models = Submenu::new("Model", true);
+        let languages = Submenu::new("Language", true);
         let free_tier = CheckMenuItem::new("Free tier key", true, false, None);
         items.push((free_tier.id().clone(), Action::FreeTier));
         let quit = MenuItem::new("Quit", true, None);
@@ -33,6 +38,7 @@ impl NativeMenu {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&microphones)?;
         menu.append(&models)?;
+        menu.append(&languages)?;
         menu.append(&free_tier)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit)?;
@@ -47,6 +53,7 @@ impl NativeMenu {
                 items,
                 microphones,
                 models,
+                languages,
                 choices: Vec::new(),
                 free_tier,
             },
@@ -68,6 +75,7 @@ impl NativeMenu {
         // Rebuilt rather than updated, because the microphones come and go.
         while self.microphones.remove_at(0).is_some() {}
         while self.models.remove_at(0).is_some() {}
+        while self.languages.remove_at(0).is_some() {}
         self.choices.clear();
         let default = (String::new(), "System default".to_owned());
         for (id, name) in iter::once(&default).chain(microphones) {
@@ -83,6 +91,33 @@ impl NativeMenu {
             self.models.append(&item)?;
             self.choices
                 .push((item.id().clone(), Action::Model(model.id)));
+        }
+        let auto = CheckMenuItem::new("Auto-detect", true, config.languages.is_empty(), None);
+        self.languages.append(&auto)?;
+        self.choices
+            .push((auto.id().clone(), Action::Language(String::new())));
+        let all = languages::dictation_choices(&config.languages);
+        let recent: Vec<_> = languages::recent_choices(&all, &config.recent_languages)
+            .into_iter()
+            .filter(|(code, _)| !code.is_empty())
+            .collect();
+        if !recent.is_empty() {
+            self.languages.append(&PredefinedMenuItem::separator())?;
+            for (code, name) in &recent {
+                let checked = config.languages.iter().any(|l| l == code.as_ref());
+                let item = CheckMenuItem::new(name.as_ref(), true, checked, None);
+                self.languages.append(&item)?;
+                self.choices
+                    .push((item.id().clone(), Action::Language(code.to_string())));
+            }
+        }
+        self.languages.append(&PredefinedMenuItem::separator())?;
+        for (code, name) in all.iter().filter(|(code, _)| !code.is_empty()) {
+            let checked = config.languages.iter().any(|l| l == code.as_ref());
+            let item = CheckMenuItem::new(name.as_ref(), true, checked, None);
+            self.languages.append(&item)?;
+            self.choices
+                .push((item.id().clone(), Action::Language(code.to_string())));
         }
         self.free_tier.set_checked(config.free_tier);
         Ok(())

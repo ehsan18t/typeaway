@@ -14,6 +14,8 @@ pub struct NativeMenu;
     reason = "no-op matching tray/linux.rs"
 )]
 impl NativeMenu {
+    pub const USES_NATIVE_MENU: bool = false;
+
     pub fn attach(builder: TrayIconBuilder) -> anyhow::Result<(TrayIconBuilder, Self)> {
         Ok((builder, Self))
     }

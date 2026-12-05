@@ -17,6 +17,8 @@ pub enum Action {
     /// Use this microphone; empty for the system default.
     Microphone(String),
     Model(&'static str),
+    /// Toggle a dictation language; empty selects Auto-detect.
+    Language(String),
     FreeTier,
 }
 
@@ -28,6 +30,8 @@ pub struct Tray {
 }
 
 impl Tray {
+    pub const USES_NATIVE_MENU: bool = platform::NativeMenu::USES_NATIVE_MENU;
+
     pub fn new() -> anyhow::Result<Self> {
         let builder = TrayIconBuilder::new()
             .with_tooltip(TOOLTIP)

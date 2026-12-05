@@ -15,6 +15,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::audio;
 use crate::captions::{self as captions_overlay, Captions};
+use crate::choice::{language_values, resolve_language_selection};
 use crate::config::{self, Config};
 use crate::history::History;
 use crate::hotkeys::{HotkeyEvent, Hotkeys, Shortcut};
@@ -224,7 +225,9 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     cx.set_global(Tokio(controller.runtime.handle().clone()));
     controller.apply_hotkeys(cx);
     controller.mark_waiting(cx);
-    controller.show_choices(true, cx);
+    if Tray::USES_NATIVE_MENU {
+        controller.show_choices(true, cx);
+    }
     {
         let config = cx.global::<Config>();
         let provider = config.provider();
@@ -482,6 +485,16 @@ impl Controller {
             Some(Action::Quit) => self.request_quit(cx),
             Some(Action::Microphone(id)) => config::update(cx, |c| c.microphone = id),
             Some(Action::Model(id)) => config::update(cx, |c| c.model = id.into()),
+            Some(Action::Language(code)) => {
+                let previous = cx.global::<Config>().languages.clone();
+                let mut next = language_values(&previous);
+                match next.iter().position(|value| *value == code) {
+                    Some(at) => _ = next.remove(at),
+                    None => next.push(code.into()),
+                }
+                let languages = resolve_language_selection(&previous, &next);
+                config::update(cx, |c| c.set_languages(languages));
+            }
             Some(Action::FreeTier) => config::update(cx, |c| c.free_tier = !c.free_tier),
             None => {}
         }
