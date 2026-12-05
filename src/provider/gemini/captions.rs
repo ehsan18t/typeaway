@@ -667,7 +667,28 @@ async fn connect_and_setup_captions(
     }
 }
 
-/// Waits for the next chunk of sound and queues it. Returns `false` if captions stopped first.
+/// Minimum 16-bit PCM peak (~-60 dBFS) that wakes an idle-closed captions session. Zero-filled
+/// loopback buffers and sub-gate digital noise stay below this floor, while quiet speech that the
+/// leveler can recover rises above it even when raw pre-gain level is below `RAW_AUDIBLE_DBFS`.
+const IDLE_WAKE_PEAK_THRESHOLD: i16 = 32;
+
+fn has_wakeup_sound(chunk: &CaptionAudio) -> bool {
+    if chunk.pcm.is_empty() {
+        return false;
+    }
+    if chunk.audible {
+        return true;
+    }
+    chunk
+        .pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|&pair| i16::from_le_bytes(pair).saturating_abs() > IDLE_WAKE_PEAK_THRESHOLD)
+}
+
+/// Waits for the next non-silent chunk of sound and queues it. Returns `false` if captions stopped
+/// first.
 async fn wait_for_sound(
     audio: &mut UnboundedReceiver<CaptionAudio>,
     pending: &mut PendingAudio,
@@ -675,7 +696,7 @@ async fn wait_for_sound(
 ) -> bool {
     loop {
         match audio.recv().await {
-            Some(chunk) if chunk.pcm.is_empty() => {}
+            Some(chunk) if !has_wakeup_sound(&chunk) => {}
             Some(chunk) => {
                 pending.push(chunk, on_update);
                 return true;
@@ -1597,6 +1618,107 @@ mod tests {
                 .iter()
                 .any(|u| matches!(u, CaptionUpdate::Notice(_))),
             "no reconnect notice for silence: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn captions_idle_close_ignores_zero_pcm_and_wakes_on_quiet_speech() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (idle_closed_tx, idle_closed_rx) = tokio::sync::oneshot::channel();
+        let (zeros_checked_tx, zeros_checked_rx) = tokio::sync::oneshot::channel();
+        let tags = Arc::new(Mutex::new(Vec::new()));
+        let tags_srv = Arc::clone(&tags);
+
+        let server = tokio::spawn(async move {
+            let (mut ws1, _) = accept_ws(&listener).await;
+            let _first = recv_json(&mut ws1).await;
+            ws1.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "Session closed due to client inactivity".into(),
+            })))
+            .await
+            .expect("send idle close");
+            idle_closed_tx.send(()).expect("notify idle close");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                    .await
+                    .is_err(),
+                "zero-filled and sub-floor PCM must not reopen an idle connection"
+            );
+            zeros_checked_tx.send(()).expect("notify zeros checked");
+            let (mut ws2, _) = accept_ws(&listener).await;
+            read_audio_until_end(&mut ws2, &tags_srv, None).await;
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        tx.send(audible_chunk(1)).expect("initial audio");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(600),
+                Duration::from_millis(200),
+            )
+            .await
+        });
+
+        idle_closed_rx.await.expect("idle close sent");
+        // Several seconds (20 x 200 ms) of zero-filled loopback buffers plus sub-floor noise.
+        for _ in 0..20 {
+            tx.send(silent_chunk()).expect("send zero chunk");
+        }
+        tx.send(CaptionAudio {
+            pcm: 10_i16.to_le_bytes().repeat(160),
+            audible: false,
+        })
+        .expect("send sub-floor noise");
+
+        zeros_checked_rx.await.expect("zeros ignored");
+
+        // Quiet speech below raw `RAW_AUDIBLE_DBFS` (`audible: false`) that the leveler recovered.
+        let quiet_speech_sample: u16 = 1_200;
+        tx.send(CaptionAudio {
+            pcm: quiet_speech_sample.to_le_bytes().repeat(160),
+            audible: false,
+        })
+        .expect("send quiet speech");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while tags.lock().expect("lock").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("quiet speech should reopen the connection");
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(3), client)
+            .await
+            .expect("finished")
+            .expect("join")
+            .expect("idle close and quiet-speech wake succeeded");
+        server.await.expect("server");
+        assert_eq!(tags.lock().expect("lock").as_slice(), [quiet_speech_sample]);
+        assert!(
+            !updates
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|u| matches!(u, CaptionUpdate::Notice(_))),
+            "quiet wake should not show a reconnect notice"
         );
     }
 
