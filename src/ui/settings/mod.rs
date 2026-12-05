@@ -377,8 +377,8 @@ fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
                     }),
                 )
                 .description(
-                    "Auto-detect works across 85+ languages. Pick specific languages to improve \
-                     mixed-language dictation.",
+                    "Auto-detect handles 85+ languages, including mixed speech. Pick specific \
+                     languages only to bias dictation toward them.",
                 )
                 .layout(Axis::Vertical),
                 SettingItem::new(

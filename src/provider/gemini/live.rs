@@ -78,7 +78,7 @@ async fn run_at(
                 None => break,
             },
             message = receive(&mut socket, "stream") => {
-                transcript.apply(message?, on_interim);
+                transcript.apply(message?, true, on_interim);
             }
         }
     }
@@ -91,7 +91,7 @@ async fn run_at(
     .await?;
     tracing::debug!(chunks, audio_bytes, "Gemini activityEnd sent");
     tokio::time::timeout(activity_end_timeout, async {
-        while !transcript.apply(receive(&mut socket, "finish").await?, on_interim) {}
+        while !transcript.apply(receive(&mut socket, "finish").await?, false, on_interim) {}
         Ok::<_, Error>(())
     })
     .await
@@ -134,10 +134,18 @@ impl Transcript {
 
     /// Applies a server message and returns whether it ended the turn. The transcribe model never
     /// sends `turnComplete`; it acknowledges `activityEnd` last, after the final transcript.
-    fn apply(&mut self, message: ServerMessage, on_interim: &impl Fn(String)) -> bool {
+    fn apply(
+        &mut self,
+        message: ServerMessage,
+        streaming: bool,
+        on_interim: &impl Fn(String),
+    ) -> bool {
         if let Some(content) = message.server_content {
+            let mut showed_interim = false;
             if let Some(interim) = content.interim_input_transcription {
-                self.heard |= !interim.text.trim().is_empty();
+                let nonempty = !interim.text.trim().is_empty();
+                self.heard |= nonempty;
+                showed_interim = nonempty;
                 on_interim(interim.text);
             }
             if let Some(segment) = content.input_transcription {
@@ -145,6 +153,13 @@ impl Transcript {
                     self.text = segment.text;
                 } else {
                     self.text.push_str(&segment.text);
+                }
+                if streaming
+                    && !showed_interim
+                    && (!self.cumulative || self.heard)
+                    && !self.text.trim().is_empty()
+                {
+                    on_interim(self.text.clone());
                 }
             }
         }
@@ -193,7 +208,31 @@ mod tests {
 
     fn apply(transcript: &mut Transcript, json: &str) -> bool {
         let message: ServerMessage = serde_json::from_str(json).expect("valid test message");
-        transcript.apply(message, &|_| {})
+        transcript.apply(message, false, &|_| {})
+    }
+
+    #[test]
+    fn mid_stream_final_replaces_stale_interim_without_exposing_silence_replies() {
+        let mut t = Transcript::new(true);
+        let seen = Mutex::new(Vec::new());
+        let push = |text: String| seen.lock().expect("lock").push(text);
+
+        // A SMART silence reply with no prior interim must not surface in the pill.
+        let silence: ServerMessage =
+            serde_json::from_str(&final_text("I'm ready to help!")).expect("valid");
+        t.apply(silence, true, &push);
+        assert!(seen.lock().expect("lock").is_empty());
+
+        // Once speech was heard, a mid-stream SMART final immediately replaces a stale interim.
+        let interim: ServerMessage = serde_json::from_str(INTERIM).expect("valid");
+        t.apply(interim, true, &push);
+        let corrected: ServerMessage =
+            serde_json::from_str(&final_text("Hello world.")).expect("valid");
+        t.apply(corrected, true, &push);
+        assert_eq!(
+            seen.lock().expect("lock").as_slice(),
+            ["Hel", "Hello world."]
+        );
     }
 
     #[test]
