@@ -184,7 +184,7 @@ fn build_raw_and_leveled_streams(
             .into_iter()
             .map(|chunk| CaptionAudio {
                 pcm: chunk.pcm,
-                audible: chunk.has_real_audio && chunk.raw_dbfs >= RAW_AUDIBLE_DBFS,
+                audible: chunk.raw_dbfs >= RAW_AUDIBLE_DBFS,
             })
             .collect()
     };

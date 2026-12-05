@@ -21,12 +21,13 @@ const RAW_SILENT_DBFS: f32 = -80.0;
 /// Pre-gain dBFS at or above which real frames reset inactivity and mark audio audible for the
 /// provider. Matches the previous 0.05 level threshold.
 const RAW_AUDIBLE_DBFS: f32 = -47.5;
-/// Pre-gain dBFS below which real non-silent audio triggers the quiet-audio overlay status.
-/// Starting value to be calibrated from Phase 2 recordings; separate from `RAW_AUDIBLE_DBFS`.
-const UI_QUIET_DBFS: f32 = -36.0;
+/// Pre-gain dBFS below which audio is too quiet for the leveler to fully raise, so the overlay
+/// can say so. Louder audio is the leveler's job, not the user's.
+const UI_QUIET_DBFS: f32 = audio::LEVELER_FULL_RANGE_DBFS;
 const WAITING_AUDIO_AFTER: Duration = Duration::from_secs(5);
 const QUIET_AUDIO_AFTER: Duration = Duration::from_secs(5);
 const WAITING_CAPTIONS_AFTER: Duration = Duration::from_secs(10);
+const LOUD_RUN_GAP: Duration = Duration::from_secs(2);
 const MAX_LOOPBACK_RETRIES: u8 = 3;
 const WARNING_NOTICE: &str = "Stopping in 1 min";
 
@@ -162,7 +163,11 @@ struct CaptureMonitor {
     last_activity_at: Instant,
     last_non_silent_at: Instant,
     status_cleared_at: Instant,
-    quiet_since: Option<Instant>,
+    /// Start of the current stretch of non-silent audio.
+    present_since: Option<Instant>,
+    last_loud_at: Option<Instant>,
+    /// Start of the current stretch of loud audio, which pauses shorter than [`LOUD_RUN_GAP`]
+    /// don't break.
     loud_since: Option<Instant>,
 }
 
@@ -172,32 +177,37 @@ impl CaptureMonitor {
             last_activity_at,
             last_non_silent_at: now,
             status_cleared_at: now,
-            quiet_since: None,
+            present_since: None,
+            last_loud_at: None,
             loud_since: None,
         }
     }
 
-    /// Observes one loopback chunk's pre-gain metrics. Returns `true` when real audio met the raw
+    /// Observes one loopback chunk's pre-gain level. Returns `true` when it met the raw
     /// audibility threshold.
-    fn on_audio(&mut self, now: Instant, raw_dbfs: f32, has_real_audio: bool) -> bool {
-        if !has_real_audio || raw_dbfs <= RAW_SILENT_DBFS {
+    fn on_audio(&mut self, now: Instant, raw_dbfs: f32) -> bool {
+        if raw_dbfs <= RAW_SILENT_DBFS {
             return false;
         }
         if now.saturating_duration_since(self.last_non_silent_at) >= WAITING_AUDIO_AFTER {
-            self.quiet_since = None;
+            self.present_since = None;
+            self.last_loud_at = None;
             self.loud_since = None;
         }
+        self.present_since.get_or_insert(now);
         self.last_non_silent_at = now;
         let audible = raw_dbfs >= RAW_AUDIBLE_DBFS;
         if audible {
             self.last_activity_at = now;
         }
-        if raw_dbfs < UI_QUIET_DBFS {
-            self.quiet_since.get_or_insert(now);
-            self.loud_since = None;
-        } else {
-            self.loud_since.get_or_insert(now);
-            self.quiet_since = None;
+        if raw_dbfs >= UI_QUIET_DBFS {
+            if self
+                .last_loud_at
+                .is_none_or(|last| now.saturating_duration_since(last) > LOUD_RUN_GAP)
+            {
+                self.loud_since = Some(now);
+            }
+            self.last_loud_at = Some(now);
         }
         audible
     }
@@ -205,14 +215,13 @@ impl CaptureMonitor {
     fn on_caption_progress(&mut self, now: Instant) {
         self.last_activity_at = now;
         self.status_cleared_at = now;
-        self.quiet_since = None;
-        self.loud_since = None;
     }
 
     fn on_device_changed(&mut self, now: Instant) {
         self.last_non_silent_at = now;
         self.status_cleared_at = now;
-        self.quiet_since = None;
+        self.present_since = None;
+        self.last_loud_at = None;
         self.loud_since = None;
     }
 
@@ -221,17 +230,18 @@ impl CaptureMonitor {
     }
 
     fn status(&self, now: Instant) -> Option<CaptureStatus> {
-        let silent_anchor = self.last_non_silent_at.max(self.status_cleared_at);
-        if now.saturating_duration_since(silent_anchor) >= WAITING_AUDIO_AFTER {
+        let since = |at: Instant| now.saturating_duration_since(at.max(self.status_cleared_at));
+        if since(self.last_non_silent_at) >= WAITING_AUDIO_AFTER {
             return Some(CaptureStatus::WaitingForAudio);
         }
-        if let Some(since) = self.quiet_since
-            && now.saturating_duration_since(since) >= QUIET_AUDIO_AFTER
+        if let Some(present) = self.present_since
+            && since(self.last_loud_at.unwrap_or(present)) >= QUIET_AUDIO_AFTER
         {
             return Some(CaptureStatus::QuietAudio);
         }
-        if let Some(since) = self.loud_since
-            && now.saturating_duration_since(since) >= WAITING_CAPTIONS_AFTER
+        if let (Some(loud), Some(last)) = (self.loud_since, self.last_loud_at)
+            && now.saturating_duration_since(last) <= LOUD_RUN_GAP
+            && since(loud) >= WAITING_CAPTIONS_AFTER
         {
             return Some(CaptureStatus::WaitingForCaptions);
         }
@@ -639,13 +649,8 @@ impl Controller {
         let audio_events = self.events.clone();
         let relay_task = self.runtime.spawn(async move {
             while let Some(chunk) = relay.recv().await {
-                audio_events.send(Event::CaptionsAudio(
-                    id,
-                    generation,
-                    chunk.raw_dbfs,
-                    chunk.has_real_audio,
-                ));
-                let audible = chunk.has_real_audio && chunk.raw_dbfs >= RAW_AUDIBLE_DBFS;
+                audio_events.send(Event::CaptionsAudio(id, generation, chunk.raw_dbfs));
+                let audible = chunk.raw_dbfs >= RAW_AUDIBLE_DBFS;
                 if stream_tx
                     .send(CaptionAudio {
                         pcm: chunk.pcm,
@@ -748,7 +753,6 @@ impl Controller {
         id: u64,
         generation: u64,
         raw_dbfs: f32,
-        has_real_audio: bool,
         cx: &mut App,
     ) {
         let now = Instant::now();
@@ -761,18 +765,13 @@ impl Controller {
                 return;
             };
             let before = session.monitor.status(now);
-            if session.monitor.on_audio(now, raw_dbfs, has_real_audio) {
+            if session.monitor.on_audio(now, raw_dbfs) {
                 session.device.loopback_retries = 0;
             }
             session.monitor.status(now) != before
         };
         if let Some(handle) = self.captions_window {
-            let level = if has_real_audio {
-                audio::dbfs_to_level(raw_dbfs)
-            } else {
-                0.0
-            };
-            captions::push_level(handle, level, cx);
+            captions::push_level(handle, audio::dbfs_to_level(raw_dbfs), cx);
         }
         if status_changed {
             self.refresh_captions_window(cx);
@@ -1408,11 +1407,11 @@ mod tests {
     {
         let t0 = Instant::now();
         let mut hiss = CaptureMonitor::new(t0, t0);
-        // 5 minutes of steady -55 dBFS hiss + inserted padding with no captions.
+        // 5 minutes of steady -55 dBFS hiss and inserted padding with no captions.
         for sec in 1..=300 {
             let now = t0 + Duration::from_secs(sec);
-            assert!(!hiss.on_audio(now, -55.0, true));
-            assert!(!hiss.on_audio(now, -20.0, false));
+            assert!(!hiss.on_audio(now, -55.0));
+            assert!(!hiss.on_audio(now, f32::NEG_INFINITY));
         }
         let t_end = t0 + Duration::from_secs(300);
         assert_eq!(hiss.since_activity(t_end), Duration::from_secs(300));
@@ -1436,7 +1435,7 @@ mod tests {
         let mut quiet_speech = CaptureMonitor::new(t0, t0);
         for sec in 1..=300 {
             let now = t0 + Duration::from_secs(sec);
-            assert!(!quiet_speech.on_audio(now, -52.0, true));
+            assert!(!quiet_speech.on_audio(now, -52.0));
             if sec % 4 == 0 {
                 quiet_speech.on_caption_progress(now);
             }
@@ -1478,8 +1477,8 @@ mod tests {
 
         // Absent or <= -80 dBFS real frames for 5 s -> Waiting for audio on <device>.
         assert_eq!(monitor.status(t0 + Duration::from_secs(4)), None);
-        assert!(!monitor.on_audio(t0 + Duration::from_secs(4), -80.0, true));
-        assert!(!monitor.on_audio(t0 + Duration::from_secs(5), f32::NEG_INFINITY, true));
+        assert!(!monitor.on_audio(t0 + Duration::from_secs(4), -80.0));
+        assert!(!monitor.on_audio(t0 + Duration::from_secs(5), f32::NEG_INFINITY));
         assert_eq!(
             monitor.status(t0 + Duration::from_secs(5)),
             Some(CaptureStatus::WaitingForAudio)
@@ -1489,15 +1488,18 @@ mod tests {
             "Waiting for audio on Headphones"
         );
 
-        // -45 dBFS real audio resets inactivity (>= -47.5) and clears waiting immediately, then
-        // shows quiet status after 5 s (< -36).
+        // -45 dBFS audio resets inactivity (>= -47.5) and clears waiting immediately. The leveler
+        // fully raises it, so it never counts as quiet.
         let t6 = t0 + Duration::from_secs(6);
-        assert!(monitor.on_audio(t6, -45.0, true));
+        assert!(monitor.on_audio(t6, -45.0));
         assert_eq!(monitor.since_activity(t6), Duration::ZERO);
         assert_eq!(monitor.status(t6), None);
+
+        // Audio below the leveler's full range (-50 dBFS) for 5 s -> quiet.
         for sec in 7..=11 {
-            assert!(monitor.on_audio(t0 + Duration::from_secs(sec), -45.0, true));
+            assert!(!monitor.on_audio(t0 + Duration::from_secs(sec), -55.0));
         }
+        assert_eq!(monitor.status(t0 + Duration::from_secs(10)), None);
         assert_eq!(
             monitor.status(t0 + Duration::from_secs(11)),
             Some(CaptureStatus::QuietAudio)
@@ -1513,7 +1515,7 @@ mod tests {
 
         // Loud audio (-20 dBFS) for 10 s without new captions -> Hearing audio, waiting for captions.
         for sec in 13..=23 {
-            assert!(monitor.on_audio(t0 + Duration::from_secs(sec), -20.0, true));
+            assert!(monitor.on_audio(t0 + Duration::from_secs(sec), -20.0));
         }
         assert_eq!(monitor.status(t0 + Duration::from_secs(22)), None);
         assert_eq!(
@@ -1531,14 +1533,49 @@ mod tests {
             Some(CaptureStatus::WaitingForAudio)
         );
         for sec in 29..=38 {
-            assert!(monitor.on_audio(t0 + Duration::from_secs(sec), -20.0, true));
+            assert!(monitor.on_audio(t0 + Duration::from_secs(sec), -20.0));
         }
         assert_eq!(monitor.status(t0 + Duration::from_secs(38)), None);
-        assert!(monitor.on_audio(t0 + Duration::from_secs(39), -20.0, true));
+        assert!(monitor.on_audio(t0 + Duration::from_secs(39), -20.0));
         assert_eq!(
             monitor.status(t0 + Duration::from_secs(39)),
             Some(CaptureStatus::WaitingForCaptions)
         );
+    }
+
+    #[test]
+    fn speech_with_pauses_counts_as_one_stretch_and_working_captions_hide_status() {
+        let t0 = Instant::now();
+        let mut monitor = CaptureMonitor::new(t0, t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Words at -20 dBFS with quieter gaps and a 1 s pause of digital silence: the pauses don't
+        // restart the stretch, so 10 s without captions shows "waiting for captions".
+        for step in 0..=120_u64 {
+            let ms = step * 100;
+            let raw = match step {
+                40..=49 => f32::NEG_INFINITY,
+                _ if step % 4 == 0 => -20.0,
+                _ => -65.0,
+            };
+            monitor.on_audio(at(ms), raw);
+        }
+        assert_eq!(monitor.status(at(9_900)), None);
+        assert_eq!(
+            monitor.status(at(10_000)),
+            Some(CaptureStatus::WaitingForCaptions)
+        );
+
+        // The same audio with captions arriving every 8 s keeps the overlay free of status lines.
+        let mut captioned = CaptureMonitor::new(t0, t0);
+        for step in 0..=300_u64 {
+            let ms = step * 100;
+            captioned.on_audio(at(ms), if step % 4 == 0 { -45.0 } else { -65.0 });
+            if ms % 8_000 == 0 {
+                captioned.on_caption_progress(at(ms));
+            }
+            assert_eq!(captioned.status(at(ms)), None, "at {ms} ms");
+        }
     }
 
     #[test]

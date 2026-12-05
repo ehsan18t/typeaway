@@ -148,7 +148,7 @@ On Linux, <kbd>Win</kbd> is your <kbd>Super</kbd> key. Shortcuts and microphone 
 
 - **GPU:** Direct3D 11 on Windows, or a working Vulkan driver on Linux. Environments without hardware GPU acceleration (such as some VMs) are not supported.
 - **Windows:** Windows blocks pasting into applications running **as administrator**, and global shortcuts do not fire while an elevated window has focus.
-- **Linux:** Requires a running Secret Service keyring (GNOME Keyring or KWallet) for API key storage. On GNOME Wayland, the floating overlay pill is unavailable because GNOME does not expose layer-shell; the tray icon and audio cues still show dictation state.
+- **Linux:** Requires the PipeWire client library (`libpipewire-0.3`, installed by default on current GNOME and KDE distributions) to start, and a running Secret Service keyring (GNOME Keyring or KWallet) for API key storage. On GNOME Wayland, the floating overlay pill is unavailable because GNOME does not expose layer-shell; the tray icon and audio cues still show dictation state.
 
 <details>
 <summary><strong>Build from source</strong> (requires stable Rust 1.95 or newer)</summary>

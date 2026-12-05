@@ -89,7 +89,7 @@ Things to know:
   upgrade on purpose.
 - **Build requirements:** Rust 1.95+.
   - Windows: Visual Studio 2022 Build Tools (C++), the MSVC toolchain and CMake.
-  - Linux: dev packages for ALSA, PipeWire (`libpipewire-0.3-dev`), `libclang-dev` (for `pipewire-sys` bindings), D-Bus, fontconfig, wayland, xkbcommon-x11, x11-xcb, vulkan.
+  - Linux: dev packages for ALSA, PipeWire (`libpipewire-0.3-dev`), `libclang-dev` (for `pipewire-sys` bindings), D-Bus, fontconfig, wayland, xkbcommon-x11, x11-xcb, vulkan. At runtime the binary needs the PipeWire client library (`libpipewire-0.3-0`), even when only dictation is used.
 - **GPU requirement:**
   - Windows needs a Direct3D 11 GPU with compute-shader support.
   - Linux needs a working Vulkan driver.
@@ -208,11 +208,17 @@ for apps that hand a developer's key to clients, so we don't need them.
   pauses without ending the session or timers, temporarily suspends click-through, and offers
   **Retry** and **Use default output** while monotonic recorder generations ignore stale events.
   Before i16 quantization, 16 kHz mono system audio passes through a loudness leveler (−20 dBFS
-  target, −12 to +30 dB gain, 100 ms attack / 1.5 s release, −60 dBFS gate holding the gain
-  estimate and smoothly blending to unity, 0.9 soft peak limiter). Pre-gain RMS in dBFS and
-  real-vs-padded frame counts stay independent of the leveler to drive inactivity timeouts,
-  session-end debug telemetry, and device-named overlay capture statuses (`Waiting for audio on
-  <device>`, `Audio on <device> is quiet`, `Hearing audio, waiting for captions`). When loopback
+  target, −12 to +30 dB gain, 100 ms attack / 1.5 s release, 0.9 soft peak limiter; starting
+  values pending calibration). The first block above the −60 dBFS gate sets the gain directly;
+  below the gate the gain estimate is held and applied gain eases back to unity over ~200 ms, then
+  returns within one block when sound resumes, so neither a session's opening nor the first words
+  after a pause stay quiet. Each chunk's pre-gain RMS in dBFS (padding reads as silence) drives
+  inactivity timeouts and device-named overlay statuses: `Waiting for audio on <device>` after 5 s
+  at or below −80 dBFS; `Audio on <device> is quiet` after 5 s with nothing at or above −50 dBFS
+  (the quietest level the leveler fully raises); `Hearing audio, waiting for captions` after 10 s
+  of audio at or above −50 dBFS whose loud chunks are never more than 2 s apart. New caption text
+  clears a status and restarts its clock. Real-vs-padded frame counts go to session-end debug
+  telemetry only. When loopback
   callbacks pause during silence, up to ~1.5 s of zero frames flush through `Converter` at 100 ms
   intervals so buffered tail samples drain and server-side VAD commits the final utterance.
 - **Model & translation:**
@@ -284,9 +290,12 @@ for apps that hand a developer's key to clients, so we don't need them.
     directly to **Settings → Captions** showing the free-tier notice and a **Start live captions**
     confirmation button. Reset the acknowledgement whenever a new API key is committed.
   - **Platform availability:** live captions are enabled on both Windows (WASAPI loopback) and
-    Linux (PipeWire sink monitors, keeping microphones on ALSA). On Linux systems without a running
-    PipeWire audio daemon (e.g. plain PulseAudio), Settings → Captions shows an actionable warning
-    and starting captions reports that PipeWire is required.
+    Linux (PipeWire sink monitors, keeping microphones on ALSA). The Linux binary links
+    `libpipewire-0.3` dynamically (via `pipewire-sys`), so the PipeWire client library must be
+    installed for Typeaway to start at all, dictation included; current GNOME and KDE distributions
+    ship it. When the library is present but no PipeWire daemon is running (e.g. plain
+    PulseAudio), Settings → Captions shows an actionable warning and starting captions reports
+    that PipeWire is required.
   - Tray icon shows an active state while live captions are running, and idle working-set memory
     trimming is suppressed while captions are active.
 

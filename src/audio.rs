@@ -1,6 +1,5 @@
 //! Microphone capture as 16 kHz mono 16-bit PCM, the format the Gemini Live API expects.
 
-use std::collections::VecDeque;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,16 +20,13 @@ pub const CHUNK_BYTES: usize = BYTES_PER_SECOND / 10;
 /// Little-endian PCM bytes, about 100 ms of audio.
 pub type Chunk = Vec<u8>;
 
-/// One chunk of system audio paired with its pre-gain capture measurements.
+/// One chunk of system audio paired with its level before leveling.
 #[derive(Debug, Clone)]
 pub struct LoopbackChunk {
     pub pcm: Chunk,
-    /// Pre-gain mono RMS in dBFS over the real device frames in this chunk (`-inf` if silent or
-    /// padding-only).
+    /// Pre-gain mono RMS in dBFS. Digital silence and inserted padding read far below -80 dBFS
+    /// (`-inf`, or resampler float noise).
     pub raw_dbfs: f32,
-    /// `true` when at least one real device frame contributed to this chunk (false for pure
-    /// inserted silence padding).
-    pub has_real_audio: bool,
 }
 
 /// Trailing zero-PCM ticks (~1.5 s at 100 ms each) fed through the resampler when system audio
@@ -38,14 +34,19 @@ pub struct LoopbackChunk {
 const LOOPBACK_PAD_CHUNKS: usize = 15;
 const LOOPBACK_PAD_TICK: Duration = Duration::from_millis(100);
 
-/// Calibrated system-audio leveler parameters (applied to 16 kHz mono float before i16).
+// System-audio leveler starting values (applied to 16 kHz mono float before i16), pending
+// calibration against recorded fixtures.
 const LEVELER_TARGET_DBFS: f32 = -20.0;
 const LEVELER_MIN_GAIN_DB: f32 = -12.0;
 const LEVELER_MAX_GAIN_DB: f32 = 30.0;
+/// Quietest pre-gain level the leveler can still raise all the way to its target.
+pub const LEVELER_FULL_RANGE_DBFS: f32 = LEVELER_TARGET_DBFS - LEVELER_MAX_GAIN_DB;
 const LEVELER_GATE_DBFS: f32 = -60.0;
 const LEVELER_ATTACK_SECS: f32 = 0.1;
 const LEVELER_RELEASE_SECS: f32 = 1.5;
-const LEVELER_GATE_TRANSITION_SECS: f32 = 0.2;
+/// How fast applied gain falls back to unity below the gate. Reopening is immediate (ramped over
+/// one block) so the first words after a pause aren't left quiet.
+const LEVELER_GATE_CLOSE_SECS: f32 = 0.2;
 const LEVELER_CEILING: f32 = 0.9;
 const LEVELER_WINDOW_SAMPLES: usize = CHUNK_BYTES / 2;
 
@@ -475,12 +476,8 @@ fn is_non_fatal(err: &cpal::Error) -> bool {
     )
 }
 
-struct RawSegment {
-    out_frames: f64,
-    sum_sq: f64,
-    real_frames: f64,
-}
-
+/// Session totals for the debug log. Per-chunk decisions use [`LoopbackChunk::raw_dbfs`] instead:
+/// padding is digital silence, so it never needs telling apart from silent device frames there.
 #[derive(Default)]
 struct LoopbackStats {
     real_frames: u64,
@@ -488,76 +485,20 @@ struct LoopbackStats {
     last_real_at: Option<Instant>,
     total_real_sum_sq: f64,
     raw_peak: f32,
-    pending_raw: VecDeque<RawSegment>,
 }
 
 impl LoopbackStats {
-    fn record(&mut self, input_rate: usize, frames: usize, sum_sq: f64, peak: f32, is_real: bool) {
-        if frames == 0 {
-            return;
-        }
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "audio frame counts and sample rates fit f64 cleanly"
-        )]
-        let (real_count, out_frames) = (
-            frames as f64,
-            frames as f64 * (SAMPLE_RATE as f64 / input_rate as f64),
-        );
-        let count = u64::try_from(frames).expect("frame count fits u64");
+    fn record(&mut self, mono: &[f32], is_real: bool) {
+        let count = u64::try_from(mono.len()).expect("frame count fits u64");
         if is_real {
+            let (sum_sq, peak) = mono_energy(mono);
             self.real_frames += count;
             self.last_real_at = Some(Instant::now());
             self.total_real_sum_sq += sum_sq;
             self.raw_peak = self.raw_peak.max(peak);
-            self.pending_raw.push_back(RawSegment {
-                out_frames,
-                sum_sq,
-                real_frames: real_count,
-            });
         } else {
             self.padded_frames += count;
-            self.pending_raw.push_back(RawSegment {
-                out_frames,
-                sum_sq: 0.0,
-                real_frames: 0.0,
-            });
         }
-    }
-
-    fn take_chunk_metrics(&mut self, emitted_bytes: usize, flush_all: bool) -> (f32, bool) {
-        #[allow(clippy::cast_precision_loss, reason = "chunk frame counts fit f64")]
-        let mut need = (emitted_bytes / 2) as f64;
-        let mut sum_sq = 0.0_f64;
-        let mut real_frames = 0.0_f64;
-        while let Some(front) = self.pending_raw.front_mut() {
-            if !flush_all && need <= 1e-6 {
-                break;
-            }
-            if flush_all || front.out_frames <= need + 1e-6 {
-                let seg = self.pending_raw.pop_front().expect("checked front_mut");
-                need = (need - seg.out_frames).max(0.0);
-                sum_sq += seg.sum_sq;
-                real_frames += seg.real_frames;
-            } else {
-                let frac = need / front.out_frames;
-                let taken_sq = front.sum_sq * frac;
-                let taken_real = front.real_frames * frac;
-                front.out_frames -= need;
-                front.sum_sq -= taken_sq;
-                front.real_frames -= taken_real;
-                sum_sq += taken_sq;
-                real_frames += taken_real;
-                break;
-            }
-        }
-        let has_real_audio = real_frames > 0.0;
-        let raw_dbfs = if has_real_audio {
-            rms_dbfs(sum_sq, real_frames)
-        } else {
-            f32::NEG_INFINITY
-        };
-        (raw_dbfs, has_real_audio)
     }
 }
 
@@ -593,7 +534,9 @@ pub(crate) struct LevelerStats {
 
 /// Automatic loudness leveler and soft peak limiter for 16 kHz mono system audio.
 struct Leveler {
-    held_gain_db: f32,
+    /// `None` until the first block above the gate, which sets it directly so a quiet session
+    /// isn't left under-leveled while the slow release catches up.
+    held_gain_db: Option<f32>,
     gate_blend: f32,
     applied_gain_db: f32,
     min_gain_db: f32,
@@ -604,7 +547,7 @@ struct Leveler {
 impl Leveler {
     fn new() -> Self {
         Self {
-            held_gain_db: 0.0,
+            held_gain_db: None,
             gate_blend: 0.0,
             applied_gain_db: 0.0,
             min_gain_db: f32::INFINITY,
@@ -613,7 +556,8 @@ impl Leveler {
         }
     }
 
-    fn process_block(&mut self, samples: &mut [f32]) {
+    /// `block_dbfs` is the block's RMS before any gain.
+    fn process_block(&mut self, samples: &mut [f32], block_dbfs: f32) {
         if samples.is_empty() {
             return;
         }
@@ -622,29 +566,26 @@ impl Leveler {
             reason = "100 ms block length is at most 1,600 samples"
         )]
         let dt = samples.len() as f32 / SAMPLE_RATE as f32;
-        let (sum_sq, _) = mono_energy(samples);
-        #[allow(clippy::cast_precision_loss, reason = "block length fits f64")]
-        let block_dbfs = rms_dbfs(sum_sq, samples.len() as f64);
 
-        let gate_alpha = 1.0 - (-dt / LEVELER_GATE_TRANSITION_SECS).exp();
         if block_dbfs >= LEVELER_GATE_DBFS {
             let desired_db =
                 (LEVELER_TARGET_DBFS - block_dbfs).clamp(LEVELER_MIN_GAIN_DB, LEVELER_MAX_GAIN_DB);
-            let tau = if desired_db < self.held_gain_db {
+            let held = self.held_gain_db.get_or_insert(desired_db);
+            let tau = if desired_db < *held {
                 LEVELER_ATTACK_SECS
             } else {
                 LEVELER_RELEASE_SECS
             };
-            let alpha = 1.0 - (-dt / tau).exp();
-            self.held_gain_db += alpha * (desired_db - self.held_gain_db);
-            self.gate_blend += gate_alpha * (1.0 - self.gate_blend);
+            *held += (1.0 - (-dt / tau).exp()) * (desired_db - *held);
+            self.gate_blend = 1.0;
         } else {
-            // Below the noise gate, hold the gain estimate and smoothly return applied gain to unity.
-            self.gate_blend += gate_alpha * (0.0 - self.gate_blend);
+            // Below the gate, hold the gain estimate and ease applied gain back to unity so hiss
+            // isn't boosted.
+            self.gate_blend *= (-dt / LEVELER_GATE_CLOSE_SECS).exp();
         }
 
         let start_gain_db = self.applied_gain_db;
-        let end_gain_db = self.held_gain_db * self.gate_blend;
+        let end_gain_db = self.held_gain_db.unwrap_or(0.0) * self.gate_blend;
         self.applied_gain_db = end_gain_db;
         self.min_gain_db = self.min_gain_db.min(end_gain_db);
         self.max_gain_db = self.max_gain_db.max(end_gain_db);
@@ -703,6 +644,24 @@ enum ChunkSink {
     },
 }
 
+/// Measures `block` before gain, levels it, and sends it as one [`LoopbackChunk`].
+fn send_loopback_block(
+    block: &mut [f32],
+    leveler: Option<&mut Leveler>,
+    tx: &UnboundedSender<LoopbackChunk>,
+) -> usize {
+    let (sum_sq, _) = mono_energy(block);
+    #[allow(clippy::cast_precision_loss, reason = "block length fits f64")]
+    let raw_dbfs = rms_dbfs(sum_sq, block.len() as f64);
+    if let Some(leveler) = leveler {
+        leveler.process_block(block, raw_dbfs);
+    }
+    let pcm: Chunk = block.iter().copied().flat_map(sample_to_le_bytes).collect();
+    let len = pcm.len();
+    let _ = tx.send(LoopbackChunk { pcm, raw_dbfs });
+    len
+}
+
 impl ChunkSink {
     fn push_mono(&mut self, samples: &[f32]) -> usize {
         match self {
@@ -718,7 +677,6 @@ impl ChunkSink {
             }
             Self::Loopback {
                 tx,
-                stats,
                 float_pending,
                 leveler,
                 ..
@@ -726,19 +684,12 @@ impl ChunkSink {
                 float_pending.extend_from_slice(samples);
                 let mut sent = 0;
                 while float_pending.len() >= LEVELER_WINDOW_SAMPLES {
-                    let block = &mut float_pending[..LEVELER_WINDOW_SAMPLES];
-                    if let Some(leveler) = leveler.as_mut() {
-                        leveler.process_block(block);
-                    }
-                    let pcm: Chunk = block.iter().copied().flat_map(sample_to_le_bytes).collect();
+                    sent += send_loopback_block(
+                        &mut float_pending[..LEVELER_WINDOW_SAMPLES],
+                        leveler.as_mut(),
+                        tx,
+                    );
                     float_pending.drain(..LEVELER_WINDOW_SAMPLES);
-                    let (raw_dbfs, has_real_audio) = stats.take_chunk_metrics(pcm.len(), false);
-                    sent += pcm.len();
-                    let _ = tx.send(LoopbackChunk {
-                        pcm,
-                        raw_dbfs,
-                        has_real_audio,
-                    });
                 }
                 sent
             }
@@ -757,7 +708,6 @@ impl ChunkSink {
             }
             Self::Loopback {
                 tx,
-                stats,
                 float_pending,
                 leveler,
                 ..
@@ -765,23 +715,9 @@ impl ChunkSink {
                 if float_pending.is_empty() {
                     return 0;
                 }
-                if let Some(leveler) = leveler.as_mut() {
-                    leveler.process_block(float_pending);
-                }
-                let pcm: Chunk = float_pending
-                    .iter()
-                    .copied()
-                    .flat_map(sample_to_le_bytes)
-                    .collect();
+                let sent = send_loopback_block(float_pending, leveler.as_mut(), tx);
                 float_pending.clear();
-                let (raw_dbfs, has_real_audio) = stats.take_chunk_metrics(pcm.len(), true);
-                let len = pcm.len();
-                let _ = tx.send(LoopbackChunk {
-                    pcm,
-                    raw_dbfs,
-                    has_real_audio,
-                });
-                len
+                sent
             }
         }
     }
@@ -881,12 +817,7 @@ impl Converter {
 
     fn record_raw(&mut self, mono: &[f32], is_real: bool) {
         if let ChunkSink::Loopback { stats, .. } = &mut self.sink {
-            let (sum_sq, peak) = if is_real {
-                mono_energy(mono)
-            } else {
-                (0.0, 0.0)
-            };
-            stats.record(self.rate, mono.len(), sum_sq, peak, is_real);
+            stats.record(mono, is_real);
         }
     }
 
@@ -916,15 +847,9 @@ impl Converter {
                             .map(|frame| frame.iter().sum::<f32>() * self.channel_scale),
                     );
                 }
-                let added = mono.len() - before;
-                state.total_input_frames += added;
+                state.total_input_frames += mono.len() - before;
                 if let ChunkSink::Loopback { stats, .. } = &mut self.sink {
-                    let (sum_sq, peak) = if is_real {
-                        mono_energy(&mono[before..])
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    stats.record(self.rate, added, sum_sq, peak, is_real);
+                    stats.record(&mono[before..], is_real);
                 }
 
                 while mono.len() >= state.resampler.input_frames_next() {
@@ -1244,8 +1169,8 @@ mod tests {
     use super::{
         CHUNK_BYTES, Chunk, ChunkSink, Converter, Error, LEVELER_WINDOW_SAMPLES, Leveler,
         LoopbackChunk, LoopbackPad, LoopbackStats, Mode, RawEvent, Source, SpeechDetector,
-        WAV_HEADER, convert_loopback_for_test, dbfs_to_level, has_speech, level, run_converter,
-        to_pcm, wav,
+        WAV_HEADER, convert_loopback_for_test, dbfs_to_level, has_speech, level, mono_energy,
+        rms_dbfs, run_converter, to_pcm, wav,
     };
 
     #[test]
@@ -1614,20 +1539,11 @@ mod tests {
             "expected bounded trailing silence flush, got {} chunks",
             chunks.len()
         );
-        // First chunk is real digital silence; second has real audible audio; trailing padded
-        // chunks carry `has_real_audio = false` and `-inf` dBFS.
-        assert!(chunks[0].has_real_audio);
-        assert!(chunks[0].raw_dbfs.is_infinite() && chunks[0].raw_dbfs.is_sign_negative());
-        assert!(
-            chunks
-                .iter()
-                .any(|c| c.has_real_audio && c.raw_dbfs > -20.0)
-        );
-        let padded_chunks = chunks.iter().filter(|c| !c.has_real_audio).count();
-        assert!(
-            padded_chunks >= 2,
-            "expected trailing padded chunks with has_real_audio=false, got {chunks:?}"
-        );
+        // Device silence and inserted padding both read as silence before gain (resampling leaves
+        // only float noise far below the -80 dBFS silence line).
+        assert!(chunks[0].raw_dbfs < -90.0);
+        assert!(chunks.iter().any(|c| c.raw_dbfs > -20.0));
+        assert!(chunks.last().expect("padded tail").raw_dbfs < -90.0);
     }
 
     #[test]
@@ -1669,7 +1585,7 @@ mod tests {
                 };
                 converter.push(&interleaved, true);
             }
-            // Append one 100 ms inserted padding block and confirm it reports has_real_audio=false.
+            // Inserted padding reads as digital silence.
             converter.push(&vec![0.0; frames * usize::from(channels)], false);
             converter.finish();
 
@@ -1677,11 +1593,10 @@ mod tests {
             assert_eq!(chunks.len(), cases.len() + 1, "rate={rate}, ch={channels}");
             for (idx, &(expected_db, _)) in cases.iter().enumerate() {
                 let chunk = &chunks[idx];
-                assert!(chunk.has_real_audio, "case {idx} must be real");
                 match expected_db {
                     None => assert!(
-                        chunk.raw_dbfs == f32::NEG_INFINITY,
-                        "expected -inf for digital silence, got {}",
+                        chunk.raw_dbfs < -90.0,
+                        "expected silence, got {}",
                         chunk.raw_dbfs
                     ),
                     Some(target) => assert!(
@@ -1691,14 +1606,21 @@ mod tests {
                     ),
                 }
             }
-            let padded = chunks.last().expect("padded chunk");
-            assert!(!padded.has_real_audio);
-            assert_eq!(padded.raw_dbfs, f32::NEG_INFINITY);
+            // Padding right after a hard cut carries the resampler's ringing, still far below the
+            // audible threshold.
+            let padded = chunks.last().expect("padded chunk").raw_dbfs;
+            assert!(padded < -60.0, "rate={rate} ch={channels} padded={padded}");
         }
         assert_eq!(dbfs_to_level(f32::NEG_INFINITY), 0.0);
         assert_eq!(dbfs_to_level(-55.0), 0.0);
         assert!((dbfs_to_level(-47.5) - 0.05).abs() < 1e-5);
         assert!((dbfs_to_level(0.0) - 1.0).abs() < 1e-5);
+    }
+
+    fn level_block(leveler: &mut Leveler, block: &mut [f32]) {
+        let (sum_sq, _) = mono_energy(block);
+        #[allow(clippy::cast_precision_loss, reason = "block length fits f64")]
+        leveler.process_block(block, rms_dbfs(sum_sq, block.len() as f64));
     }
 
     fn pcm_rms_dbfs(pcm: &[u8]) -> f32 {
@@ -1723,6 +1645,47 @@ mod tests {
         )]
         let db = (10.0 * (sum_sq / samples.len() as f64).log10()) as f32;
         db
+    }
+
+    #[test]
+    fn leveler_reaches_target_from_the_start_of_a_session_and_after_silence() {
+        let amp_for_dbfs = |db: f32| 10_f32.powf(db / 20.0) * std::f32::consts::SQRT_2;
+
+        // The first chunk above the gate sets the gain directly, so a quiet session is at target
+        // from its second chunk instead of waiting on the slow release.
+        for (rate, channels) in [(16_000, 1_u16), (48_000, 2_u16)] {
+            let mono = sine_wave(rate, rate * 2, 440.0, amp_for_dbfs(-45.0));
+            let interleaved: Vec<f32> = if channels == 1 {
+                mono
+            } else {
+                mono.into_iter().flat_map(|s| [s, s]).collect()
+            };
+            let (chunks, _) = convert_loopback_for_test(rate, channels, &interleaved, true);
+            for (idx, chunk) in chunks.iter().enumerate().skip(1).take(10) {
+                let db = pcm_rms_dbfs(&chunk.pcm);
+                assert!(
+                    (-23.0..=-17.0).contains(&db),
+                    "rate={rate} chunk {idx} not at target at session start: {db}"
+                );
+            }
+        }
+
+        // After 5 s of silence, the held gain applies from the first chunk of the next phrase,
+        //    ramped across that chunk, and is at target by the second.
+        let mut gap = sine_wave(16_000, 16_000 * 4, 440.0, amp_for_dbfs(-45.0));
+        gap.extend(vec![0.0_f32; 16_000 * 5]);
+        gap.extend(sine_wave(16_000, 4_800, 440.0, amp_for_dbfs(-45.0)));
+        let (gap_chunks, _) = convert_loopback_for_test(16_000, 1, &gap, true);
+        let first_after_gap = pcm_rms_dbfs(&gap_chunks[90].pcm);
+        let second_after_gap = pcm_rms_dbfs(&gap_chunks[91].pcm);
+        assert!(
+            first_after_gap > -27.0,
+            "first chunk after silence left quiet: {first_after_gap}"
+        );
+        assert!(
+            (-23.0..=-17.0).contains(&second_after_gap),
+            "second chunk after silence not at target: {second_after_gap}"
+        );
     }
 
     #[test]
@@ -1777,7 +1740,7 @@ mod tests {
         // 4. Peaks above 1.0 are softly limited below full scale and counted.
         let mut loud = vec![1.5_f32; LEVELER_WINDOW_SAMPLES];
         let mut leveler = Leveler::new();
-        leveler.process_block(&mut loud);
+        level_block(&mut leveler, &mut loud);
         assert!(loud.iter().all(|&s| s.abs() < 1.0));
         assert!(leveler.stats().limited_samples > 0);
 
@@ -1796,7 +1759,7 @@ mod tests {
         let mut ramp_samples = ramp;
         let mut ramp_leveler = Leveler::new();
         for block in ramp_samples.chunks_mut(LEVELER_WINDOW_SAMPLES) {
-            ramp_leveler.process_block(block);
+            level_block(&mut ramp_leveler, block);
         }
         let max_step = ramp_samples
             .windows(2)
@@ -1821,20 +1784,7 @@ mod tests {
             "expected quiet->loud tail attenuated near -20 dBFS, got {loud_tail_db}"
         );
 
-        // 7. Short utterance after a long silence gap retains held gain estimate and blends back fast.
-        let mut gap = sine_wave(16_000, 16_000 * 4, 440.0, amp_for_dbfs(-45.0));
-        gap.extend(vec![0.0_f32; 16_000 * 5]); // 5 s digital silence
-        gap.extend(sine_wave(16_000, 4_800, 440.0, amp_for_dbfs(-45.0))); // 300 ms utterance
-        let (gap_chunks, _) = convert_loopback_for_test(16_000, 1, &gap, true);
-        // Last chunk of the 300 ms utterance should already be strongly boosted (> -30 dBFS) because
-        // `held_gain_db` survived the 5 s silence gap.
-        let post_gap_db = pcm_rms_dbfs(&gap_chunks.last().expect("post-gap").pcm);
-        assert!(
-            post_gap_db > -30.0,
-            "expected fast post-gap recovery via held gain, got {post_gap_db}"
-        );
-
-        // 8. Final partial buffer at 48 kHz drains completely and is leveled.
+        // 7. Final partial buffer at 48 kHz drains completely and is leveled.
         let partial = sine_wave(48_000, 4_320, 440.0, amp_for_dbfs(-45.0)); // 90 ms
         let (raw_p, _) = convert_loopback_for_test(48_000, 1, &partial, false);
         let (lev_p, _) = convert_loopback_for_test(48_000, 1, &partial, true);
