@@ -1,3 +1,4 @@
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, SharedString, Task};
@@ -142,6 +143,10 @@ impl DeviceTracker {
         self.recorder_gen == generation && self.issue.is_none()
     }
 
+    fn accepts_open(&self, generation: u64) -> bool {
+        self.recorder_gen == generation
+    }
+
     fn on_failure(&mut self, generation: u64, err: &audio::Error) -> FailurePlan {
         if generation != self.recorder_gen || self.issue.is_some() {
             return FailurePlan::Ignore;
@@ -168,8 +173,13 @@ impl DeviceTracker {
         self.issue = None;
     }
 
-    fn on_reopen_err(&mut self, err: &audio::Error) {
-        self.issue = Some(DeviceIssue::from_error(err));
+    fn on_open_err(&mut self, err: &audio::Error) -> bool {
+        if self.is_pinned() {
+            self.issue = Some(DeviceIssue::from_error(err));
+            true
+        } else {
+            false
+        }
     }
 
     fn begin_switch(&mut self, new_device_id: String, saved_name: &str) -> u64 {
@@ -180,16 +190,6 @@ impl DeviceTracker {
         }
         self.loopback_retries = 0;
         self.recorder_gen
-    }
-
-    fn on_switch_err(&mut self, saved_name: &str, err: &audio::Error) -> bool {
-        if self.is_pinned() {
-            self.device_name = pinned_device_label(&self.output_device_id, saved_name);
-            self.issue = Some(DeviceIssue::from_error(err));
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -342,10 +342,113 @@ enum CaptionsStopReason {
     Restart,
 }
 
-struct OpenedLoopback {
-    recorder: Option<Recorder>,
-    relay_task: Option<JoinHandle<()>>,
-    device: DeviceTracker,
+pub struct OpenedLoopbackStream {
+    recorder: Recorder,
+    relay: UnboundedReceiver<LoopbackChunk>,
+    device_name: String,
+}
+
+pub(super) struct PendingCaptionsStart {
+    id: u64,
+    provider: &'static dyn Provider,
+    request: CaptionRequest,
+    active_config: ActiveCaptionConfig,
+    carry: Option<CaptionsCarryOver>,
+    output_device_id: String,
+    saved_device_name: String,
+}
+
+impl PendingCaptionsStart {
+    fn matches_config(&self, config: &Config) -> bool {
+        config.captions_output_device == self.output_device_id
+            && ActiveCaptionConfig::from_config(config) == self.active_config
+            && config.key.as_ref().map(crate::keys::ApiKey::expose)
+                == Some(self.request.key.expose())
+    }
+}
+
+/// Guarantees `Event::LoopbackOpened` is enqueued on the FIFO event channel before any
+/// `Event::LoopbackFailed` from the same recorder generation, without blocking the converter
+/// worker thread.
+struct LoopbackOpenGate {
+    state: Mutex<LoopbackOpenState>,
+}
+
+enum LoopbackOpenState {
+    Pending(Option<audio::Error>),
+    Opened,
+}
+
+impl LoopbackOpenGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LoopbackOpenState::Pending(None)),
+        }
+    }
+
+    fn emit_failure(&self, err: audio::Error, send: impl FnOnce(audio::Error)) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *state {
+            LoopbackOpenState::Pending(slot) => *slot = Some(err),
+            LoopbackOpenState::Opened => send(err),
+        }
+    }
+
+    fn emit_opened<T>(
+        &self,
+        result: Result<T, audio::Error>,
+        send_opened: impl FnOnce(Result<T, audio::Error>),
+        send_failed: impl FnOnce(audio::Error),
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let early_err = match &mut *state {
+            LoopbackOpenState::Pending(slot) => slot.take(),
+            LoopbackOpenState::Opened => None,
+        };
+        let opened_ok = result.is_ok();
+        send_opened(result);
+        if opened_ok && let Some(err) = early_err {
+            send_failed(err);
+        }
+        *state = LoopbackOpenState::Opened;
+    }
+}
+
+fn needs_free_tier_consent(config: &Config) -> bool {
+    config.free_tier && !config.captions_free_tier_acknowledged
+}
+
+fn resolve_initial_loopback(
+    id: u64,
+    initial_gen: u64,
+    output_device_id: String,
+    saved_device_name: &str,
+    result: Result<OpenedLoopbackStream, audio::Error>,
+) -> Result<(Option<OpenedLoopbackStream>, DeviceTracker), audio::Error> {
+    match result {
+        Ok(opened) => {
+            let device =
+                DeviceTracker::connected(output_device_id, opened.device_name.clone(), initial_gen);
+            Ok((Some(opened), device))
+        }
+        Err(err)
+            if !output_device_id.is_empty()
+                && !matches!(err, audio::Error::PipeWireUnavailable) =>
+        {
+            let issue = DeviceIssue::from_error(&err);
+            tracing::warn!(
+                captions_id = id,
+                error = %err,
+                disconnected = matches!(issue, DeviceIssue::Disconnected),
+                "pinned captions output device failed to open at startup; starting paused"
+            );
+            Ok((
+                None,
+                DeviceTracker::paused(output_device_id, saved_device_name, initial_gen, issue),
+            ))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub(super) struct CaptionsCarryOver {
@@ -376,6 +479,44 @@ pub(super) struct CaptionsSession {
 }
 
 impl CaptionsSession {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "constructs an active captions session from its owned handles"
+    )]
+    fn new(
+        id: u64,
+        started_at: Instant,
+        monitor: CaptureMonitor,
+        device: DeviceTracker,
+        carry_over: String,
+        active_config: ActiveCaptionConfig,
+        audio_tx: UnboundedSender<CaptionAudio>,
+        recorder: Option<Recorder>,
+        relay_task: Option<JoinHandle<()>>,
+        task: JoinHandle<()>,
+        tick_task: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            id,
+            started_at,
+            monitor,
+            device,
+            carry_over,
+            stream_committed: String::new(),
+            interim: String::new(),
+            notice: None,
+            warning_soon: false,
+            active_config,
+            audio_tx: Some(audio_tx),
+            recorder,
+            relay_task,
+            task: Some(task),
+            tick_task,
+            drain_timer: None,
+            stopping: None,
+        }
+    }
+
     fn combined_committed(&self) -> String {
         join_transcript(&self.carry_over, &self.stream_committed)
     }
@@ -426,16 +567,51 @@ impl Controller {
         }
         if self.captions.is_some() {
             self.begin_captions_stop(CaptionsStopReason::User, cx);
+        } else if let Some(pending) = self.pending_captions.take() {
+            if let Some(carry) = pending.carry {
+                self.finish_captions_session(&carry.text, carry.started_at, cx);
+            }
         } else {
             self.start_captions(None, cx);
         }
     }
 
     pub(super) fn stop_captions_for_quit(&mut self, cx: &mut App) {
+        if let Some(pending) = self.pending_captions.take() {
+            if let Some(carry) = pending.carry {
+                self.finish_captions_session(&carry.text, carry.started_at, cx);
+            }
+            cx.quit();
+            return;
+        }
         self.begin_captions_stop(CaptionsStopReason::Quit, cx);
     }
 
     pub(super) fn on_captions_config_changed(&mut self, cx: &mut App) {
+        if self.captions.is_none() {
+            if let Some(pending) = self.pending_captions.as_ref() {
+                let config = cx.global::<Config>();
+                if config.key.is_none() {
+                    let pending = self
+                        .pending_captions
+                        .take()
+                        .expect("checked pending_captions");
+                    self.abort_pending_start(pending.carry, cx);
+                    self.captions_message("Live captions stopped — API key removed".into(), cx);
+                } else if !pending.matches_config(config) {
+                    let pending = self
+                        .pending_captions
+                        .take()
+                        .expect("checked pending_captions");
+                    tracing::info!(
+                        captions_id = pending.id,
+                        "captions settings changed while opening; restarting startup"
+                    );
+                    self.start_captions(pending.carry, cx);
+                }
+            }
+            return;
+        }
         let Some(session) = self.captions.as_ref() else {
             return;
         };
@@ -454,7 +630,7 @@ impl Controller {
         } else if config.captions_output_device != session.device.output_device_id {
             let new_id = config.captions_output_device.clone();
             let saved_name = config.captions_output_device_name.clone();
-            self.switch_captions_device(&new_id, &saved_name, cx);
+            self.switch_captions_device(&new_id, &saved_name);
         } else if !self.check_captions_guardrails(cx) {
             self.refresh_captions_window(cx);
         }
@@ -466,126 +642,167 @@ impl Controller {
     }
 
     pub(super) fn start_captions(&mut self, carry: Option<CaptionsCarryOver>, cx: &mut App) {
-        if !LIVE_CAPTIONS_SUPPORTED || self.captions.is_some() {
+        if !LIVE_CAPTIONS_SUPPORTED || self.captions.is_some() || self.pending_captions.is_some() {
             return;
         }
-        let Some((provider, request, active_config)) =
-            self.prepare_captions_request(carry.is_some(), cx)
-        else {
+        let Some((provider, request, active_config)) = self.prepare_captions_request(cx) else {
             if let Some(carry) = carry {
                 self.finish_captions_session(&carry.text, carry.started_at, cx);
             }
             return;
         };
         let id = self.allocate_captions_id();
-        let (stream_tx, stream_rx) = mpsc::unbounded_channel();
-        let opened = match self.open_initial_loopback(id, stream_tx.clone(), cx) {
-            Ok(opened) => opened,
+        let config = cx.global::<Config>();
+        let output_device_id = config.captions_output_device.clone();
+        let saved_device_name = config.captions_output_device_name.clone();
+        self.pending_captions = Some(PendingCaptionsStart {
+            id,
+            provider,
+            request,
+            active_config,
+            carry,
+            output_device_id: output_device_id.clone(),
+            saved_device_name,
+        });
+        self.spawn_loopback_open(id, 1, output_device_id);
+    }
+
+    fn abort_pending_start(&mut self, carry: Option<CaptionsCarryOver>, cx: &mut App) {
+        if let Some(carry) = carry {
+            self.finish_captions_session(&carry.text, carry.started_at, cx);
+        }
+    }
+
+    fn reject_stale_pending_start(
+        &mut self,
+        pending: &mut PendingCaptionsStart,
+        result: &mut Option<Result<OpenedLoopbackStream, audio::Error>>,
+        cx: &mut App,
+    ) -> bool {
+        let config = cx.global::<Config>();
+        let consent_needed = needs_free_tier_consent(config);
+        let key_missing = config.key.is_none();
+        if !key_missing && !consent_needed && pending.matches_config(config) {
+            return false;
+        }
+        if let Some(Ok(opened)) = result.take() {
+            self.drop_recorder_async(opened.recorder);
+        }
+        let carry = pending.carry.take();
+        if key_missing || consent_needed {
+            self.abort_pending_start(carry, cx);
+            if consent_needed {
+                self.open_settings_captions(cx);
+            }
+        } else {
+            self.start_captions(carry, cx);
+        }
+        true
+    }
+
+    fn finish_captions_start(
+        &mut self,
+        mut pending: PendingCaptionsStart,
+        result: Result<OpenedLoopbackStream, audio::Error>,
+        cx: &mut App,
+    ) {
+        let mut result = Some(result);
+        if self.reject_stale_pending_start(&mut pending, &mut result, cx) {
+            return;
+        }
+        let id = pending.id;
+        let result = result.expect("non-stale start kept result");
+        let initial_gen = 1;
+        let (opened_stream, device) = match resolve_initial_loopback(
+            id,
+            initial_gen,
+            pending.output_device_id,
+            &pending.saved_device_name,
+            result,
+        ) {
+            Ok(resolved) => resolved,
             Err(err) => {
                 tracing::warn!(captions_id = id, error = %err, "system audio capture failed");
-                if let Some(carry) = carry {
-                    self.finish_captions_session(&carry.text, carry.started_at, cx);
-                }
+                self.abort_pending_start(pending.carry, cx);
                 self.captions_message(err.to_string(), cx);
                 return;
             }
         };
+
+        let now = Instant::now();
+        let (started_at, last_activity_at, carry_over) =
+            pending.carry.map_or((now, now, String::new()), |c| {
+                (c.started_at, c.last_activity_at, c.text)
+            });
+        let monitor = CaptureMonitor::new(now, last_activity_at);
+        let initial_view = build_captions_view(
+            &pending.active_config,
+            &device,
+            &monitor,
+            &carry_over,
+            "",
+            "",
+            None,
+            false,
+            started_at,
+            cx.global::<Config>(),
+            now,
+        );
+        if let Err(err) = self.show_captions_window(initial_view, cx) {
+            tracing::error!(captions_id = id, "can't open live captions window: {err:#}");
+            if let Some(opened) = opened_stream {
+                self.drop_recorder_async(opened.recorder);
+            }
+            self.finish_captions_session(&carry_over, started_at, cx);
+            self.captions_message("Can't open live captions window".into(), cx);
+            return;
+        }
+
         self.pending_captions_message = None;
+        let (stream_tx, stream_rx) = mpsc::unbounded_channel();
+        let (recorder, relay_task) = opened_stream.map_or((None, None), |opened| {
+            let relay_task =
+                self.spawn_loopback_relay(id, initial_gen, opened.relay, stream_tx.clone());
+            (Some(opened.recorder), Some(relay_task))
+        });
         let (task, tick_task) = self.spawn_captions_tasks(
             id,
-            provider,
-            request,
-            active_config.translate_to.is_some(),
+            pending.provider,
+            pending.request,
+            pending.active_config.translate_to.is_some(),
             stream_rx,
         );
-        let now = Instant::now();
-        let (started_at, last_activity_at, carry_over) = match carry {
-            Some(c) => (c.started_at, c.last_activity_at, c.text),
-            None => (now, now, String::new()),
-        };
         tracing::info!(
             captions_id = id,
-            provider = provider.id(),
-            translating = active_config.translate_to.is_some(),
-            device = %opened.device.device_name,
-            pinned = opened.device.is_pinned(),
-            paused = opened.device.is_paused(),
+            provider = pending.provider.id(),
+            translating = pending.active_config.translate_to.is_some(),
+            device = %device.device_name,
+            pinned = device.is_pinned(),
+            paused = device.is_paused(),
             "live captions started"
         );
-        let session = CaptionsSession {
+        self.idle_id += 1;
+        self.captions = Some(CaptionsSession::new(
             id,
             started_at,
-            monitor: CaptureMonitor::new(now, last_activity_at),
-            device: opened.device,
+            monitor,
+            device,
             carry_over,
-            stream_committed: String::new(),
-            interim: String::new(),
-            notice: None,
-            warning_soon: false,
-            active_config,
-            audio_tx: Some(stream_tx),
-            recorder: opened.recorder,
-            relay_task: opened.relay_task,
-            task: Some(task),
+            pending.active_config,
+            stream_tx,
+            recorder,
+            relay_task,
+            task,
             tick_task,
-            drain_timer: None,
-            stopping: None,
-        };
-        let view = captions_view(&session, cx.global::<Config>(), now);
-        self.idle_id += 1;
-        self.captions = Some(session);
-        self.show_captions_window(view, cx);
+        ));
         if let Err(err) = self.tray.set_captions_active(true) {
             tracing::warn!(error = %err, "can't update the tray icon");
         }
         self.reposition_pill(cx);
     }
 
-    fn open_initial_loopback(
-        &self,
-        id: u64,
-        stream_tx: UnboundedSender<CaptionAudio>,
-        cx: &App,
-    ) -> Result<OpenedLoopback, audio::Error> {
-        let config = cx.global::<Config>();
-        let output_device_id = config.captions_output_device.clone();
-        let saved_device_name = config.captions_output_device_name.clone();
-        let initial_gen = 1;
-        match self.start_loopback_relay(id, initial_gen, &output_device_id, stream_tx) {
-            Ok((recorder, relay_task, device_name)) => Ok(OpenedLoopback {
-                recorder: Some(recorder),
-                relay_task: Some(relay_task),
-                device: DeviceTracker::connected(output_device_id, device_name, initial_gen),
-            }),
-            Err(err)
-                if !output_device_id.is_empty()
-                    && !matches!(err, audio::Error::PipeWireUnavailable) =>
-            {
-                let issue = DeviceIssue::from_error(&err);
-                tracing::warn!(
-                    captions_id = id,
-                    error = %err,
-                    disconnected = matches!(issue, DeviceIssue::Disconnected),
-                    "pinned captions output device failed to open at startup; starting paused"
-                );
-                Ok(OpenedLoopback {
-                    recorder: None,
-                    relay_task: None,
-                    device: DeviceTracker::paused(
-                        output_device_id,
-                        &saved_device_name,
-                        initial_gen,
-                        issue,
-                    ),
-                })
-            }
-            Err(err) => Err(err),
-        }
-    }
-
     fn prepare_captions_request(
         &mut self,
-        is_restart: bool,
         cx: &mut App,
     ) -> Option<(&'static dyn Provider, CaptionRequest, ActiveCaptionConfig)> {
         let config = cx.global::<Config>();
@@ -601,7 +818,7 @@ impl Controller {
             );
             return None;
         };
-        if !is_restart && config.free_tier && !config.captions_free_tier_acknowledged {
+        if needs_free_tier_consent(config) {
             tracing::info!("captions paused for first-time free-tier confirmation");
             self.open_settings_captions(cx);
             return None;
@@ -621,7 +838,9 @@ impl Controller {
                 }
             }
             None => CaptionMode::Transcribe {
-                languages: config.languages.clone(),
+                // System audio comes from arbitrary videos, meetings, and music; always auto-detect
+                // instead of forwarding dictation language hints that bias live interim hypotheses.
+                languages: Vec::new(),
                 vocabulary: config.vocabulary(),
             },
         };
@@ -671,21 +890,41 @@ impl Controller {
         (task, tick_task)
     }
 
-    fn start_loopback_relay(
+    fn spawn_loopback_open(&self, id: u64, generation: u64, output_device: String) {
+        let events = self.events.clone();
+        self.runtime.spawn_blocking(move || {
+            let (captured, relay) = mpsc::unbounded_channel::<LoopbackChunk>();
+            let gate = Arc::new(LoopbackOpenGate::new());
+            let err_gate = Arc::clone(&gate);
+            let err_events = events.clone();
+            let result =
+                Recorder::start_loopback_with_error(id, &output_device, captured, move |err| {
+                    err_gate.emit_failure(err, |err| {
+                        err_events.send(Event::LoopbackFailed(id, generation, err));
+                    });
+                })
+                .map(|(recorder, device_name)| OpenedLoopbackStream {
+                    recorder,
+                    relay,
+                    device_name,
+                });
+            gate.emit_opened(
+                result,
+                |res| events.send(Event::LoopbackOpened(id, generation, res)),
+                |err| events.send(Event::LoopbackFailed(id, generation, err)),
+            );
+        });
+    }
+
+    fn spawn_loopback_relay(
         &self,
         id: u64,
         generation: u64,
-        output_device: &str,
+        mut relay: UnboundedReceiver<LoopbackChunk>,
         stream_tx: UnboundedSender<CaptionAudio>,
-    ) -> Result<(Recorder, JoinHandle<()>, String), audio::Error> {
-        let (captured, mut relay) = mpsc::unbounded_channel::<LoopbackChunk>();
-        let err_events = self.events.clone();
-        let (recorder, device_name) =
-            Recorder::start_loopback_with_error(id, output_device, captured, move |err| {
-                err_events.send(Event::LoopbackFailed(id, generation, err));
-            })?;
+    ) -> JoinHandle<()> {
         let audio_events = self.events.clone();
-        let relay_task = self.runtime.spawn(async move {
+        self.runtime.spawn(async move {
             while let Some(chunk) = relay.recv().await {
                 audio_events.send(Event::CaptionsAudio(id, generation, chunk.raw_dbfs));
                 let audible = chunk.raw_dbfs >= RAW_AUDIBLE_DBFS;
@@ -699,33 +938,56 @@ impl Controller {
                     break;
                 }
             }
-        });
-        Ok((recorder, relay_task, device_name))
+        })
     }
 
-    fn show_captions_window(&mut self, view: captions::ViewState, cx: &mut App) {
+    fn drop_recorder_async(&self, recorder: Recorder) {
+        self.runtime.spawn_blocking(move || drop(recorder));
+    }
+
+    fn show_captions_window(
+        &mut self,
+        view: captions::ViewState,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
         if let Some(handle) = self.captions_window {
             if captions::show(handle, view.clone(), cx) {
-                return;
+                return Ok(());
             }
             self.captions_window = None;
         }
         let events = self.events.clone();
-        match captions::open(view, move || events.send(Event::CaptionsMoved), cx) {
-            Ok(handle) => self.captions_window = Some(handle),
-            Err(err) => tracing::error!("can't open live captions window: {err:#}"),
-        }
+        let handle = captions::open(view, move || events.send(Event::CaptionsMoved), cx)?;
+        self.captions_window = Some(handle);
+        Ok(())
     }
 
     fn refresh_captions_window(&mut self, cx: &mut App) {
         let Some(session) = self.captions.as_ref() else {
             return;
         };
+        let id = session.id;
+        let stopping = session.stopping.is_some();
         let view = captions_view(session, cx.global::<Config>(), Instant::now());
-        if let Some(handle) = self.captions_window
-            && !captions::update(handle, view, cx)
-        {
+        if let Some(handle) = self.captions_window {
+            if captions::update(handle, view.clone(), cx) {
+                return;
+            }
             self.captions_window = None;
+        }
+        if stopping {
+            return;
+        }
+        tracing::warn!(
+            captions_id = id,
+            "captions overlay closed unexpectedly; reopening"
+        );
+        if let Err(err) = self.show_captions_window(view, cx) {
+            tracing::error!(
+                captions_id = id,
+                "can't reopen live captions window: {err:#}"
+            );
+            self.stop_captions_after_error(id, "Live captions stopped — overlay closed".into(), cx);
         }
     }
 
@@ -816,6 +1078,78 @@ impl Controller {
         }
     }
 
+    pub(super) fn on_loopback_opened(
+        &mut self,
+        id: u64,
+        generation: u64,
+        result: Result<OpenedLoopbackStream, audio::Error>,
+        cx: &mut App,
+    ) {
+        if self.pending_captions.as_ref().is_some_and(|p| p.id == id) {
+            let pending = self
+                .pending_captions
+                .take()
+                .expect("checked pending_captions id");
+            self.finish_captions_start(pending, result, cx);
+            return;
+        }
+
+        let Some(stream_tx) = self
+            .captions
+            .as_ref()
+            .filter(|s| s.id == id && s.stopping.is_none() && s.device.accepts_open(generation))
+            .and_then(|s| s.audio_tx.clone())
+        else {
+            if let Ok(opened) = result {
+                self.drop_recorder_async(opened.recorder);
+            }
+            return;
+        };
+
+        match result {
+            Ok(opened) => {
+                let relay_task = self.spawn_loopback_relay(id, generation, opened.relay, stream_tx);
+                if let Some(session) = self.captions.as_mut().filter(|s| s.id == id) {
+                    tracing::info!(
+                        captions_id = id,
+                        device = %opened.device_name,
+                        pinned = session.device.is_pinned(),
+                        "captions loopback device opened"
+                    );
+                    session.recorder = Some(opened.recorder);
+                    session.relay_task = Some(relay_task);
+                    session.device.on_reopen_ok(opened.device_name);
+                    session.monitor.on_device_changed(Instant::now());
+                }
+                self.refresh_captions_window(cx);
+            }
+            Err(err) => {
+                let paused = !matches!(err, audio::Error::PipeWireUnavailable)
+                    && self
+                        .captions
+                        .as_mut()
+                        .filter(|s| s.id == id)
+                        .is_some_and(|s| s.device.on_open_err(&err));
+                if paused {
+                    tracing::warn!(
+                        captions_id = id,
+                        error = %err,
+                        disconnected = err.is_device_missing(),
+                        "pinned captions output device failed to open; pausing capture"
+                    );
+                    self.refresh_captions_window(cx);
+                } else {
+                    tracing::error!(
+                        captions_id = id,
+                        error = %err,
+                        "opening default captions output device failed"
+                    );
+                    self.stop_captions_after_error(id, err.to_string(), cx);
+                }
+            }
+        }
+    }
+
     pub(super) fn on_loopback_failed(
         &mut self,
         id: u64,
@@ -823,7 +1157,7 @@ impl Controller {
         err: &audio::Error,
         cx: &mut App,
     ) {
-        let (plan, output_device_id, retry, stream_tx) = {
+        let (plan, output_device_id, retry, has_stream) = {
             let Some(session) = self
                 .captions
                 .as_mut()
@@ -840,7 +1174,7 @@ impl Controller {
                 plan,
                 session.device.output_device_id.clone(),
                 session.device.loopback_retries,
-                session.audio_tx.clone(),
+                session.audio_tx.is_some(),
             )
         };
 
@@ -850,50 +1184,15 @@ impl Controller {
                 generation: next_gen,
                 pause_on_error,
             } => {
-                if let Some(stream_tx) = stream_tx {
+                if has_stream {
                     tracing::info!(
                         captions_id = id,
                         retry,
                         pinned = pause_on_error,
                         "output device changed; reopening loopback"
                     );
-                    match self.start_loopback_relay(id, next_gen, &output_device_id, stream_tx) {
-                        Ok((recorder, relay_task, device_name)) => {
-                            if let Some(session) = self.captions.as_mut().filter(|s| s.id == id) {
-                                session.recorder = Some(recorder);
-                                session.relay_task = Some(relay_task);
-                                session.device.on_reopen_ok(device_name);
-                                session.monitor.on_device_changed(Instant::now());
-                            }
-                            self.refresh_captions_window(cx);
-                            return;
-                        }
-                        Err(reopen_err)
-                            if pause_on_error
-                                && !matches!(reopen_err, audio::Error::PipeWireUnavailable) =>
-                        {
-                            tracing::warn!(
-                                captions_id = id,
-                                error = %reopen_err,
-                                disconnected = reopen_err.is_device_missing(),
-                                "pinned captions output device reopen failed; pausing capture"
-                            );
-                            if let Some(session) = self.captions.as_mut().filter(|s| s.id == id) {
-                                session.device.on_reopen_err(&reopen_err);
-                            }
-                            self.refresh_captions_window(cx);
-                            return;
-                        }
-                        Err(reopen_err) => {
-                            tracing::warn!(
-                                captions_id = id,
-                                error = %reopen_err,
-                                "reopening loopback after device change failed"
-                            );
-                            self.stop_captions_after_error(id, reopen_err.to_string(), cx);
-                            return;
-                        }
-                    }
+                    self.spawn_loopback_open(id, next_gen, output_device_id);
+                    return;
                 }
                 self.stop_captions_after_error(id, err.to_string(), cx);
             }
@@ -913,7 +1212,7 @@ impl Controller {
         }
     }
 
-    pub(super) fn retry_captions_device(&mut self, cx: &mut App) {
+    pub(super) fn retry_captions_device(&mut self) {
         let Some((device_id, saved_name)) = self
             .captions
             .as_ref()
@@ -927,7 +1226,7 @@ impl Controller {
         else {
             return;
         };
-        self.switch_captions_device(&device_id, &saved_name, cx);
+        self.switch_captions_device(&device_id, &saved_name);
     }
 
     pub(super) fn use_default_captions_device(&mut self, cx: &mut App) {
@@ -938,11 +1237,11 @@ impl Controller {
             c.captions_output_device.clear();
             c.captions_output_device_name.clear();
         });
-        self.switch_captions_device("", "", cx);
+        self.switch_captions_device("", "");
     }
 
-    fn switch_captions_device(&mut self, new_device_id: &str, saved_name: &str, cx: &mut App) {
-        let (id, next_gen, stream_tx) = {
+    fn switch_captions_device(&mut self, new_device_id: &str, saved_name: &str) {
+        let (id, next_gen, has_stream) = {
             let Some(session) = self.captions.as_mut().filter(|s| s.stopping.is_none()) else {
                 return;
             };
@@ -950,51 +1249,10 @@ impl Controller {
             let next_gen = session
                 .device
                 .begin_switch(new_device_id.to_owned(), saved_name);
-            (session.id, next_gen, session.audio_tx.clone())
+            (session.id, next_gen, session.audio_tx.is_some())
         };
-        let Some(stream_tx) = stream_tx else {
-            return;
-        };
-        match self.start_loopback_relay(id, next_gen, new_device_id, stream_tx) {
-            Ok((recorder, relay_task, device_name)) => {
-                tracing::info!(
-                    captions_id = id,
-                    device = %device_name,
-                    pinned = !new_device_id.is_empty(),
-                    "switched live captions output device"
-                );
-                if let Some(session) = self.captions.as_mut().filter(|s| s.id == id) {
-                    session.recorder = Some(recorder);
-                    session.relay_task = Some(relay_task);
-                    session.device.on_reopen_ok(device_name);
-                    session.monitor.on_device_changed(Instant::now());
-                }
-                self.refresh_captions_window(cx);
-            }
-            Err(err) => {
-                let paused = !matches!(err, audio::Error::PipeWireUnavailable)
-                    && self
-                        .captions
-                        .as_mut()
-                        .filter(|s| s.id == id)
-                        .is_some_and(|s| s.device.on_switch_err(saved_name, &err));
-                if paused {
-                    tracing::warn!(
-                        captions_id = id,
-                        error = %err,
-                        disconnected = err.is_device_missing(),
-                        "pinned captions output device failed to open"
-                    );
-                    self.refresh_captions_window(cx);
-                } else {
-                    tracing::error!(
-                        captions_id = id,
-                        error = %err,
-                        "switching to default captions output device failed"
-                    );
-                    self.stop_captions_after_error(id, err.to_string(), cx);
-                }
-            }
+        if has_stream {
+            self.spawn_loopback_open(id, next_gen, new_device_id.to_owned());
         }
     }
 
@@ -1162,34 +1420,62 @@ fn eval_guardrails(
 }
 
 fn captions_view(session: &CaptionsSession, config: &Config, now: Instant) -> captions::ViewState {
-    let target_language = session.active_config.translate_to.as_deref().map(|code| {
+    build_captions_view(
+        &session.active_config,
+        &session.device,
+        &session.monitor,
+        &session.carry_over,
+        &session.stream_committed,
+        &session.interim,
+        session.notice.as_deref(),
+        session.warning_soon,
+        session.started_at,
+        config,
+        now,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "renders captions view both before session activation and during updates"
+)]
+fn build_captions_view(
+    active_config: &ActiveCaptionConfig,
+    device: &DeviceTracker,
+    monitor: &CaptureMonitor,
+    carry_over: &str,
+    stream_committed: &str,
+    interim: &str,
+    notice: Option<&str>,
+    warning_soon: bool,
+    started_at: Instant,
+    config: &Config,
+    now: Instant,
+) -> captions::ViewState {
+    let target_language = active_config.translate_to.as_deref().map(|code| {
         languages::translate_name(code)
             .unwrap_or(code)
             .to_owned()
             .into()
     });
     // Device issues and connection notices take priority over ordinary waiting/quiet capture status.
-    let device_issue = session.device.banner_message().map(Into::into);
-    let has_connection_notice = session
-        .notice
-        .as_deref()
-        .is_some_and(|notice| notice != WARNING_NOTICE);
+    let device_issue = device.banner_message().map(Into::into);
+    let has_connection_notice = notice.is_some_and(|notice| notice != WARNING_NOTICE);
     let capture_status = if device_issue.is_some() || has_connection_notice {
         None
     } else {
-        session
-            .monitor
+        monitor
             .status(now)
-            .map(|status| format_capture_status(status, &session.device.device_name).into())
+            .map(|status| format_capture_status(status, &device.device_name).into())
     };
     captions::ViewState {
-        committed: captions::tail_join(&session.carry_over, &session.stream_committed).into(),
-        interim: session.interim.clone().into(),
+        committed: captions::tail_join(carry_over, stream_committed).into(),
+        interim: interim.to_owned().into(),
         target_language,
-        elapsed: format_elapsed(now.saturating_duration_since(session.started_at)),
+        elapsed: format_elapsed(now.saturating_duration_since(started_at)),
         max_label: config.captions_max_duration.short_label().into(),
-        warning_soon: session.warning_soon,
-        notice: session.notice.clone().map(Into::into),
+        warning_soon,
+        notice: notice.map(|s| s.to_owned().into()),
         capture_status,
         device_issue,
         stop_hint: config
@@ -1253,7 +1539,7 @@ mod tests {
         ActiveCaptionConfig, CaptionsStopReason, CaptureMonitor, CaptureStatus, DeviceIssue,
         DeviceTracker, FailurePlan, GuardrailAction, WARNING_NOTICE, eval_guardrails,
         format_capture_status, format_elapsed, is_caption_progress, join_transcript,
-        upgrade_stop_reason,
+        needs_free_tier_consent, upgrade_stop_reason,
     };
     use crate::audio;
     use crate::config::{CaptionsMaxDuration, Config, SilenceTimeout};
@@ -1697,7 +1983,7 @@ mod tests {
                 pause_on_error: true,
             }
         );
-        startup_missing.on_reopen_err(&missing);
+        assert!(startup_missing.on_open_err(&missing));
         assert_eq!(
             startup_missing.banner_message().as_deref(),
             Some("Headphones disconnected")
@@ -1716,10 +2002,13 @@ mod tests {
         );
         assert_eq!(mid_play.on_failure(1, &removed), FailurePlan::Ignore);
 
-        // Deliberate switch while captioning bumps generation so late events from the old
-        // recorder cannot affect the new one.
+        // Deliberate switch while captioning bumps generation so late events or stale async opens
+        // from an older generation cannot affect the new one.
         let switch_gen = mid_play.begin_switch("dev-2".into(), "USB DAC");
         assert!(switch_gen > 2);
+        assert!(!mid_play.accepts_open(1));
+        assert!(!mid_play.accepts_open(2));
+        assert!(mid_play.accepts_open(switch_gen));
         assert_eq!(mid_play.on_failure(1, &removed), FailurePlan::Ignore);
         assert_eq!(mid_play.on_failure(2, &invalidated), FailurePlan::Ignore);
         mid_play.on_reopen_ok("USB DAC".into());
@@ -1743,20 +2032,129 @@ mod tests {
         assert!(!busy_banner.contains("disconnected"), "{busy_banner}");
 
         let _ = mid_play.begin_switch("dev-bad-fmt".into(), "Studio Monitor");
-        assert!(mid_play.on_switch_err("Studio Monitor", &bad_format));
+        assert!(mid_play.on_open_err(&bad_format));
         let fmt_banner = mid_play.banner_message().expect("format error banner");
         assert!(fmt_banner.starts_with("Studio Monitor: "), "{fmt_banner}");
         assert!(fmt_banner.contains("sample format"), "{fmt_banner}");
         assert!(!fmt_banner.contains("disconnected"), "{fmt_banner}");
         // Retry after the issue resolves clears the error and resumes capture.
         let recovered_gen = mid_play.begin_switch("dev-bad-fmt".into(), "Studio Monitor");
+        assert!(mid_play.accepts_open(recovered_gen));
         mid_play.on_reopen_ok("Studio Monitor".into());
         assert!(!mid_play.is_paused());
         assert!(mid_play.accepts_audio(recovered_gen));
 
-        // Switching to default that fails is fatal (`on_switch_err` returns false).
+        // Switching to default that fails is fatal (`on_open_err` returns false).
         let _ = mid_play.begin_switch(String::new(), "");
-        assert!(!mid_play.on_switch_err("", &missing));
+        assert!(!mid_play.on_open_err(&missing));
+    }
+
+    #[test]
+    fn free_tier_consent_required_after_key_replacement_and_skipped_when_acknowledged_or_paid() {
+        let mut config = Config::default();
+        assert!(needs_free_tier_consent(&config));
+
+        config.captions_free_tier_acknowledged = true;
+        assert!(!needs_free_tier_consent(&config));
+
+        // Replacing a key resets free_tier = true and clears acknowledgement; restarts must re-check.
+        config.free_tier = true;
+        config.captions_free_tier_acknowledged = false;
+        assert!(needs_free_tier_consent(&config));
+
+        // Paid keys never need free-tier consent.
+        config.free_tier = false;
+        assert!(!needs_free_tier_consent(&config));
+    }
+
+    #[test]
+    fn loopback_open_gate_always_orders_open_before_early_or_late_failure() {
+        use std::cell::RefCell;
+
+        use super::LoopbackOpenGate;
+
+        // Early failure before open finishes is held and emitted right after Ok(open).
+        let early_gate = LoopbackOpenGate::new();
+        let order = RefCell::new(Vec::new());
+        early_gate.emit_failure(audio::Error::NoOutputDevice, |_| {
+            order.borrow_mut().push("unexpected-early");
+        });
+        assert!(order.borrow().is_empty());
+        early_gate.emit_opened(
+            Ok(()),
+            |_| order.borrow_mut().push("opened"),
+            |_| order.borrow_mut().push("failed-after-open"),
+        );
+        assert_eq!(*order.borrow(), vec!["opened", "failed-after-open"]);
+
+        // Early failure when open itself fails is suppressed (only Err(open) is emitted).
+        let failed_open_gate = LoopbackOpenGate::new();
+        let order = RefCell::new(Vec::new());
+        failed_open_gate.emit_failure(audio::Error::NoOutputDevice, |_| {
+            order.borrow_mut().push("unexpected-early");
+        });
+        failed_open_gate.emit_opened::<()>(
+            Err(audio::Error::NoOutputDevice),
+            |_| order.borrow_mut().push("open-err"),
+            |_| order.borrow_mut().push("redundant-failed"),
+        );
+        assert_eq!(*order.borrow(), vec!["open-err"]);
+
+        // Late failure after open finishes is emitted immediately.
+        let late_gate = LoopbackOpenGate::new();
+        let order = RefCell::new(Vec::new());
+        late_gate.emit_opened(
+            Ok(()),
+            |_| order.borrow_mut().push("opened"),
+            |_| order.borrow_mut().push("unexpected-early"),
+        );
+        late_gate.emit_failure(audio::Error::NoOutputDevice, |_| {
+            order.borrow_mut().push("late-failed");
+        });
+        assert_eq!(*order.borrow(), vec!["opened", "late-failed"]);
+    }
+
+    #[test]
+    fn pending_captions_start_detects_output_mode_and_key_changes() {
+        use super::PendingCaptionsStart;
+        use crate::keys::ApiKey;
+        use crate::provider::{self, CaptionMode, CaptionRequest};
+
+        let mut config = Config {
+            key: Some(ApiKey::new("key-1".into())),
+            captions_output_device: "speakers".into(),
+            ..Config::default()
+        };
+        let pending = PendingCaptionsStart {
+            id: 1,
+            provider: provider::ALL[0],
+            request: CaptionRequest {
+                key: ApiKey::new("key-1".into()),
+                mode: CaptionMode::Transcribe {
+                    languages: Vec::new(),
+                    vocabulary: Vec::new(),
+                },
+            },
+            active_config: ActiveCaptionConfig::from_config(&config),
+            carry: None,
+            output_device_id: "speakers".into(),
+            saved_device_name: "Speakers".into(),
+        };
+        assert!(pending.matches_config(&config));
+
+        // Changing output device while open is pending invalidates the pending start.
+        config.captions_output_device = "headphones".into();
+        assert!(!pending.matches_config(&config));
+
+        // Restoring output device but changing mode invalidates it.
+        config.captions_output_device = "speakers".into();
+        config.captions_translate_to = Some("es".into());
+        assert!(!pending.matches_config(&config));
+
+        // Restoring mode but replacing key invalidates it.
+        config.captions_translate_to = None;
+        config.key = Some(ApiKey::new("key-2".into()));
+        assert!(!pending.matches_config(&config));
     }
 
     #[test]
@@ -1777,7 +2175,7 @@ mod tests {
         );
         // When reopening also fails with StreamInvalidated (connected endpoint), keep the pin and
         // surface the real error rather than misreporting "disconnected".
-        tracker.on_reopen_err(&resources_invalidated);
+        assert!(tracker.on_open_err(&resources_invalidated));
         let banner = tracker.banner_message().expect("invalidated reopen banner");
         assert!(banner.starts_with("Studio Monitor: "), "{banner}");
         assert!(banner.contains("audio resources invalidated"), "{banner}");

@@ -27,7 +27,7 @@ use crate::tray::menu::{self as tray_menu, TrayMenu};
 use crate::tray::{Action, Tray};
 use crate::{instance, keys, paste, ui};
 
-use self::captions::CaptionsSession;
+use self::captions::{CaptionsSession, OpenedLoopbackStream, PendingCaptionsStart};
 use self::dictation::ActiveJob;
 
 /// How long a message such as an error stays on screen.
@@ -63,6 +63,7 @@ pub enum Event {
     CaptionsUpdate(u64, CaptionUpdate),
     CaptionsAudio(u64, u64, f32),
     CaptionsEnded(u64, Result<(), provider::Error>),
+    LoopbackOpened(u64, u64, Result<OpenedLoopbackStream, audio::Error>),
     LoopbackFailed(u64, u64, audio::Error),
     CaptionsTick(u64),
     CaptionsDrainTimeout(u64),
@@ -215,6 +216,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         menu: None,
         captions_window: None,
         captions: None,
+        pending_captions: None,
         next_captions_id: 0,
         pending_paste_message: None,
         pending_captions_message: None,
@@ -289,6 +291,7 @@ struct Controller {
     menu: Option<WindowHandle<TrayMenu>>,
     captions_window: Option<WindowHandle<Captions>>,
     captions: Option<CaptionsSession>,
+    pending_captions: Option<PendingCaptionsStart>,
     next_captions_id: u64,
     /// Paste error deferred while a new dictation owns the pill, shown once dictation ends.
     pending_paste_message: Option<String>,
@@ -363,19 +366,22 @@ impl Controller {
             }
             Event::CaptionsEnded(id, result) => self.on_captions_ended(id, Some(result), cx),
             Event::CaptionsDrainTimeout(id) => self.on_captions_ended(id, None, cx),
+            Event::LoopbackOpened(id, generation, result) => {
+                self.on_loopback_opened(id, generation, result, cx);
+            }
             Event::LoopbackFailed(id, generation, err) => {
                 self.on_loopback_failed(id, generation, &err, cx);
             }
             Event::CaptionsTick(id) => self.on_captions_tick(id, cx),
             Event::CaptionsMoved => self.reposition_pill(cx),
-            Event::RetryCaptionsDevice => self.retry_captions_device(cx),
+            Event::RetryCaptionsDevice => self.retry_captions_device(),
             Event::UseDefaultCaptionsDevice => self.use_default_captions_device(cx),
         }
     }
 
     fn request_quit(&mut self, cx: &mut App) {
         tracing::info!("quit requested");
-        if self.captions.is_some() {
+        if self.captions.is_some() || self.pending_captions.is_some() {
             self.stop_captions_for_quit(cx);
         } else {
             cx.quit();

@@ -223,8 +223,8 @@ for apps that hand a developer's key to clients, so we don't need them.
   intervals so buffered tail samples drain and server-side VAD commits the final utterance.
 - **Model & translation:**
   - **Original language (default, `Translate to = Off`):** always uses `gemini-3.5-transcribe-live`
-    in `SMART` mode with automatic VAD and the user's selected `languageCodes` + vocabulary,
-    independent of whichever batch or live model is picked for dictation.
+    in `SMART` mode with automatic VAD, automatic language detection (`languageCodes: []`), and
+    vocabulary, independent of dictation's model and language hints.
   - **Translate to [language]:** searchable single-select `Combobox` (`Off` plus Gemini Live
     Translate's distinct 70+ target languages). When a target language is chosen, live captions use
     the selected **Translation model** (`responseModalities: ["AUDIO"]`,
