@@ -205,6 +205,10 @@ pub struct Config {
     pub captions_click_through: bool,
     /// Whether the user confirmed sending meeting audio on a free-tier key.
     pub captions_free_tier_acknowledged: bool,
+    /// Output playback device id from `audio::output_devices`, or empty to follow the system default.
+    pub captions_output_device: String,
+    /// Last-known human-readable name for `captions_output_device`, used when disconnected.
+    pub captions_output_device_name: String,
     /// Device id from `audio::microphones`, or empty for the system default.
     pub microphone: String,
     pub overlay: Overlay,
@@ -242,6 +246,8 @@ impl Default for Config {
             captions_size: None,
             captions_click_through: false,
             captions_free_tier_acknowledged: false,
+            captions_output_device: String::new(),
+            captions_output_device_name: String::new(),
             microphone: String::new(),
             overlay: Overlay::default(),
             keep_history: true,
@@ -532,14 +538,20 @@ captions_translate_to = \"ar\"
 
         let legacy: Config = toml::from_str("smart = false\n").expect("parses legacy config");
         assert!(!legacy.debug_logging);
+        assert_eq!(legacy.captions_output_device, "");
+        assert_eq!(legacy.captions_output_device_name, "");
 
         let enabled = Config {
             debug_logging: true,
+            captions_output_device: "wasapi:headset-1".into(),
+            captions_output_device_name: "Headphones".into(),
             ..Config::default()
         };
         let encoded = toml::to_string(&enabled).expect("serializes");
         let decoded: Config = toml::from_str(&encoded).expect("deserializes");
         assert!(decoded.debug_logging);
+        assert_eq!(decoded.captions_output_device, "wasapi:headset-1");
+        assert_eq!(decoded.captions_output_device_name, "Headphones");
     }
 
     #[test]

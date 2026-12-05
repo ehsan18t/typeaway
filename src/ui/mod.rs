@@ -157,6 +157,10 @@ struct MainView {
     microphones: Vec<(SharedString, SharedString)>,
     /// Tracks `Config::microphone` so unrelated config edits don't re-enumerate devices.
     last_microphone: String,
+    /// `(id, name)` playback outputs, refreshed when opening the window, Settings, or Captions.
+    output_devices: Vec<(SharedString, SharedString)>,
+    /// Tracks `Config::captions_output_device` so unrelated config edits don't re-enumerate outputs.
+    last_output_device: String,
     /// Cached OS start-up setting, refreshed when the window opens or reopens.
     autostart: bool,
     recorder: Entity<ShortcutRecorder>,
@@ -200,17 +204,7 @@ impl MainView {
                 if config.key.is_none() {
                     this.setup = Some(setup::Step::Key);
                 }
-                if config.microphone != this.last_microphone {
-                    this.last_microphone.clone_from(&config.microphone);
-                    if !this.last_microphone.is_empty()
-                        && !this
-                            .microphones
-                            .iter()
-                            .any(|(id, _)| id.as_ref() == this.last_microphone.as_str())
-                    {
-                        this.microphones = list_microphones();
-                    }
-                }
+                this.sync_devices_from_config(config);
                 cx.notify();
             }),
             cx.observe_global::<History>(|_, cx| cx.notify()),
@@ -235,6 +229,9 @@ impl MainView {
                     if page == SettingsPage::Input.index() {
                         this.microphones = list_microphones();
                         cx.notify();
+                    } else if LIVE_CAPTIONS_SUPPORTED && page == SettingsPage::Captions.index() {
+                        this.output_devices = list_output_devices();
+                        cx.notify();
                     }
                     this.recorder.update(cx, ShortcutRecorder::cancel);
                 }
@@ -257,6 +254,8 @@ impl MainView {
             search,
             microphones: list_microphones(),
             last_microphone: cx.global::<Config>().microphone.clone(),
+            output_devices: list_output_devices(),
+            last_output_device: cx.global::<Config>().captions_output_device.clone(),
             autostart: settings::read_autostart(),
             recorder,
             key_saver,
@@ -278,9 +277,36 @@ impl MainView {
         }
     }
 
+    fn sync_devices_from_config(&mut self, config: &Config) {
+        if config.microphone != self.last_microphone {
+            self.last_microphone.clone_from(&config.microphone);
+            if !self.last_microphone.is_empty()
+                && !self
+                    .microphones
+                    .iter()
+                    .any(|(id, _)| id.as_ref() == self.last_microphone.as_str())
+            {
+                self.microphones = list_microphones();
+            }
+        }
+        if config.captions_output_device != self.last_output_device {
+            self.last_output_device
+                .clone_from(&config.captions_output_device);
+            if !self.last_output_device.is_empty()
+                && !self
+                    .output_devices
+                    .iter()
+                    .any(|(id, _)| id.as_ref() == self.last_output_device.as_str())
+            {
+                self.output_devices = list_output_devices();
+            }
+        }
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.visible = true;
         self.microphones = list_microphones();
+        self.output_devices = list_output_devices();
         self.autostart = settings::read_autostart();
         cx.notify();
     }
@@ -288,6 +314,13 @@ impl MainView {
     pub(super) fn refresh_autostart(&mut self, cx: &mut Context<Self>) {
         self.autostart = settings::read_autostart();
         cx.notify();
+    }
+
+    pub(super) fn output_device_name(&self, id: &str) -> Option<&str> {
+        self.output_devices
+            .iter()
+            .find(|(dev_id, _)| dev_id.as_ref() == id)
+            .map(|(_, name)| name.as_ref())
     }
 
     fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -305,6 +338,7 @@ impl MainView {
         self.screen = screen;
         if screen == Screen::Settings {
             self.microphones = list_microphones();
+            self.output_devices = list_output_devices();
         }
         self.recorder.update(cx, ShortcutRecorder::cancel);
         cx.notify();
@@ -379,6 +413,19 @@ fn list_microphones() -> Vec<(SharedString, SharedString)> {
     microphones
 }
 
+fn list_output_devices() -> Vec<(SharedString, SharedString)> {
+    let mut devices = vec![(SharedString::default(), "Follow system default".into())];
+    if LIVE_CAPTIONS_SUPPORTED {
+        match audio::output_devices() {
+            Ok(found) => {
+                devices.extend(found.into_iter().map(|(id, name)| (id.into(), name.into())));
+            }
+            Err(err) => tracing::warn!("listing output devices failed: {err}"),
+        }
+    }
+    devices
+}
+
 /// The window's own title bar: app mark on the left, screen switcher in the middle. The rest of
 /// it is the window's drag area.
 fn title_bar(view: &WeakEntity<MainView>, main: &MainView, cx: &App) -> impl IntoElement {
@@ -450,6 +497,7 @@ impl Render for MainView {
                 SettingsProps {
                     view: view.clone(),
                     microphones: self.microphones.clone(),
+                    output_devices: self.output_devices.clone(),
                     autostart: self.autostart,
                     recorder: self.recorder.clone(),
                     key_saver: self.key_saver.clone(),

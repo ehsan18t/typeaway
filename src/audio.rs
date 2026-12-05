@@ -99,6 +99,21 @@ pub fn microphones() -> Result<Vec<(String, String)>, Error> {
         .collect())
 }
 
+/// Output playback devices as `(id, name)` pairs, for the captions audio picker.
+pub fn output_devices() -> Result<Vec<(String, String)>, Error> {
+    Ok(cpal::default_host()
+        .output_devices()
+        .map_err(|source| Error::Device {
+            kind: Source::SystemAudio,
+            source,
+        })?
+        .filter_map(|device| {
+            let id = device.id().ok()?.to_string();
+            Some((id, device.description().ok()?.name().to_owned()))
+        })
+        .collect())
+}
+
 /// Maps a level in dBFS onto the 0..=1 UI meter range (`<= -50 dBFS` is 0, `0 dBFS` is 1).
 pub fn dbfs_to_level(dbfs: f32) -> f32 {
     ((dbfs + 50.) / 50.).clamp(0., 1.)

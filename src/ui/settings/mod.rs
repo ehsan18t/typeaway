@@ -50,6 +50,7 @@ const CAPTIONS_FREE_TIER_WARNING: &str = "Live captions stream all system audio 
 pub(super) struct Props {
     pub(super) view: WeakEntity<MainView>,
     pub(super) microphones: Vec<(SharedString, SharedString)>,
+    pub(super) output_devices: Vec<(SharedString, SharedString)>,
     pub(super) autostart: bool,
     pub(super) recorder: Entity<ShortcutRecorder>,
     pub(super) key_saver: Entity<KeySaver>,
@@ -91,18 +92,22 @@ fn page_header() -> StyleRefinement {
 fn pages(props: Props, cx: &App) -> Vec<SettingPage> {
     let config = cx.global::<Config>();
     let mut pages = vec![
-        general_page(config, props.autostart, props.view),
+        general_page(config, props.autostart, props.view.clone()),
         speech_page(config, props.key_saver),
     ];
     if LIVE_CAPTIONS_SUPPORTED {
-        pages.push(captions_page(config));
+        pages.push(captions_page(config, props.output_devices, props.view));
     }
     pages.push(input_page(props.recorder, props.microphones));
     pages.push(history_page(config.keep_history));
     pages
 }
 
-fn captions_page(config: &Config) -> SettingPage {
+fn captions_page(
+    config: &Config,
+    mut output_devices: Vec<(SharedString, SharedString)>,
+    view: WeakEntity<MainView>,
+) -> SettingPage {
     let translating = config.captions_translate_to.is_some();
     let translate_models: Vec<(SharedString, SharedString)> = config
         .provider()
@@ -110,6 +115,22 @@ fn captions_page(config: &Config) -> SettingPage {
         .iter()
         .map(|m| (m.id.into(), m.name.into()))
         .collect();
+    if !config.captions_output_device.is_empty()
+        && !output_devices
+            .iter()
+            .any(|(id, _)| id.as_ref() == config.captions_output_device.as_str())
+    {
+        let label = if config.captions_output_device_name.trim().is_empty() {
+            "Selected output device (disconnected)".into()
+        } else {
+            format!(
+                "{} (disconnected)",
+                config.captions_output_device_name.trim()
+            )
+            .into()
+        };
+        output_devices.push((config.captions_output_device.clone().into(), label));
+    }
     let mut main_items = Vec::new();
     if config.free_tier {
         main_items.push(captions_free_tier_item(
@@ -117,6 +138,38 @@ fn captions_page(config: &Config) -> SettingPage {
         ));
     }
     main_items.extend([
+        SettingItem::new(
+            "Audio output",
+            select(
+                "select-captions-output",
+                output_devices,
+                |cx| cx.global::<Config>().captions_output_device.clone().into(),
+                move |value, cx| {
+                    // Read the live device list from `MainView` rather than a first-render
+                    // snapshot so devices plugged in after Settings opened get their real name.
+                    let live_name = view
+                        .read_with(cx, |main, _| {
+                            main.output_device_name(value.as_ref()).map(str::to_owned)
+                        })
+                        .ok()
+                        .flatten();
+                    config::update(cx, |c| {
+                        let changed = c.captions_output_device != value.as_ref();
+                        c.captions_output_device = value.to_string();
+                        if c.captions_output_device.is_empty() {
+                            c.captions_output_device_name.clear();
+                        } else if let Some(name) = live_name {
+                            c.captions_output_device_name = name;
+                        } else if changed {
+                            c.captions_output_device_name.clear();
+                        }
+                    });
+                },
+            ),
+        )
+        .description(
+            "Follow your default playback device, or pin a specific output for live captions.",
+        ),
         SettingItem::new(
             "Translate to",
             SettingField::render(|options, window, cx| {

@@ -53,9 +53,16 @@ pub struct ViewState {
     pub warning_soon: bool,
     pub notice: Option<SharedString>,
     pub capture_status: Option<SharedString>,
+    /// Name of a pinned output device that is currently unavailable; pauses capture and offers
+    /// Retry / Use default output buttons (temporarily suspending click-through so they work).
+    pub disconnected_device: Option<SharedString>,
     pub stop_hint: Option<SharedString>,
     /// Clicks pass through to the app underneath, and the background fades.
     pub click_through: bool,
+}
+
+fn effective_click_through(state: &ViewState) -> bool {
+    state.click_through && state.disconnected_device.is_none()
 }
 
 pub struct Captions {
@@ -71,6 +78,8 @@ pub struct Captions {
 impl Render for Captions {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let has_text = !self.state.committed.is_empty() || !self.state.interim.is_empty();
+        let click_through = effective_click_through(&self.state);
+        let disconnected = self.state.disconnected_device.clone();
 
         // `flex_none().w_full()` inside a `justify_end().overflow_hidden()` viewport keeps Taffy
         // from shrinking the text block, pinning the newest 2-3 lines at the bottom.
@@ -86,7 +95,7 @@ impl Render for Captions {
                     .gap_0p5()
                     .text_size(px(14.))
                     .line_height(px(20.))
-                    .when(!has_text, |this| {
+                    .when(!has_text && disconnected.is_none(), |this| {
                         let empty_label = self
                             .state
                             .capture_status
@@ -118,7 +127,7 @@ impl Render for Captions {
             .py_2()
             .rounded_2xl()
             .map(|this| {
-                if self.state.click_through {
+                if click_through {
                     this.bg(rgba(BACKGROUND_THROUGH))
                         .border_color(rgba(BORDER_THROUGH))
                 } else {
@@ -128,28 +137,34 @@ impl Render for Captions {
             .border_1()
             .text_color(rgb(TEXT))
             .window_control_area(WindowControlArea::Drag)
-            .child(self.header())
+            .child(self.header(click_through))
             .child(body)
-            .when(has_text, |this| {
-                this.when_some(self.state.capture_status.clone(), |this, status| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .w_full()
-                            .pt_0p5()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(status),
-                    )
-                })
-            });
+            .when_some(disconnected, |this, device| {
+                this.child(disconnected_bar(&device))
+            })
+            .when(
+                has_text && self.state.disconnected_device.is_none(),
+                |this| {
+                    this.when_some(self.state.capture_status.clone(), |this, status| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .w_full()
+                                .pt_0p5()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(status),
+                        )
+                    })
+                },
+            );
 
         div().size_full().p(px(4.)).child(card)
     }
 }
 
 impl Captions {
-    fn header(&self) -> impl IntoElement {
+    fn header(&self, click_through: bool) -> impl IntoElement {
         h_flex()
             .flex_none()
             .items_center()
@@ -209,7 +224,7 @@ impl Captions {
                         this.child(div().text_xs().text_color(rgb(MUTED)).child(hint))
                     })
                     .map(|this| {
-                        if self.state.click_through {
+                        if click_through {
                             // Nothing here can be clicked; the tray menu turns this off.
                             this.child(
                                 Icon::new(Lucide::PointerOff)
@@ -267,6 +282,63 @@ fn header_button(id: &'static str, tip: &'static str) -> gpui_kit::Stateful<gpui
         .hover(|this| this.bg(rgb(BADGE_BG)).text_color(rgb(TEXT)))
         .cursor_pointer()
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+}
+
+fn action_button(id: &'static str, label: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .occlude()
+        .flex()
+        .items_center()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .bg(rgb(BADGE_BG))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .text_xs()
+        .font_medium()
+        .text_color(rgb(TEXT))
+        .hover(|this| this.border_color(rgb(MUTED)))
+        .cursor_pointer()
+        .child(label)
+}
+
+fn disconnected_bar(device: &SharedString) -> impl IntoElement {
+    h_flex()
+        .flex_none()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pt_1()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .font_medium()
+                .text_color(rgb(ACCENT))
+                .child(format!("{device} disconnected")),
+        )
+        .child(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    action_button("captions-retry-device", "Retry").on_click(|_, _, cx| {
+                        cx.global::<Events>().send(Event::RetryCaptionsDevice);
+                    }),
+                )
+                .child(
+                    action_button("captions-default-device", "Use default output").on_click(
+                        |_, _, cx| {
+                            cx.global::<Events>().send(Event::UseDefaultCaptionsDevice);
+                        },
+                    ),
+                ),
+        )
 }
 
 fn live_dot() -> impl IntoElement {
@@ -352,7 +424,7 @@ pub fn open(
         if let Some((x, y, width, height)) = saved_rect(window, cx) {
             os_window::move_resize(window, x, y, width, height, cx);
         }
-        let click_through = state.click_through;
+        let click_through = effective_click_through(&state);
         os_window::set_click_through(window, click_through);
         cx.new(|cx| {
             cx.observe_window_bounds(window, move |captions: &mut Captions, window, cx| {
@@ -415,9 +487,10 @@ fn save_placement(rect: PhysicalRect, initial: Option<PhysicalRect>, cx: &mut Ap
 
 /// Matches the native window's click handling to `state`.
 fn apply_click_through(captions: &mut Captions, window: &Window) {
-    if captions.click_through_applied != captions.state.click_through {
-        os_window::set_click_through(window, captions.state.click_through);
-        captions.click_through_applied = captions.state.click_through;
+    let want = effective_click_through(&captions.state);
+    if captions.click_through_applied != want {
+        os_window::set_click_through(window, want);
+        captions.click_through_applied = want;
     }
 }
 
