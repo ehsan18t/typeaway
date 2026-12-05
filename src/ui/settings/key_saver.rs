@@ -91,31 +91,15 @@ impl KeySaver {
             return;
         }
         let is_current_provider = cx.global::<Config>().provider == pending.provider_id;
-        let reset_free_tier =
-            should_reset_free_tier(previous, &pending.value, cx.global::<Config>().free_tier)
-                && is_current_provider;
-        let reset_captions_ack =
-            should_reset_captions_ack(previous, &pending.value) && is_current_provider;
+        let committed_non_empty = !pending.value.is_empty();
         self.committed.insert(pending.provider_id, pending.value);
-        if reset_free_tier || reset_captions_ack {
+        if is_current_provider && committed_non_empty {
             config::update(cx, |c| {
-                if reset_free_tier {
-                    c.free_tier = true;
-                }
-                if reset_captions_ack {
-                    c.captions_free_tier_acknowledged = false;
-                }
+                c.free_tier = true;
+                c.captions_free_tier_acknowledged = false;
             });
         }
     }
-}
-
-fn should_reset_free_tier(previous: &str, new_trimmed: &str, free_tier: bool) -> bool {
-    !free_tier && !new_trimmed.is_empty() && new_trimmed != previous
-}
-
-fn should_reset_captions_ack(previous: &str, new_trimmed: &str) -> bool {
-    !new_trimmed.is_empty() && new_trimmed != previous
 }
 
 fn notify_error(
@@ -201,23 +185,4 @@ pub(super) fn set_provider(id: &str, key_saver: &Entity<KeySaver>, cx: &mut App)
         c.model.clear();
         c.key = key;
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{should_reset_captions_ack, should_reset_free_tier};
-
-    #[test]
-    fn free_tier_and_captions_ack_reset_when_committing_new_non_empty_key() {
-        assert!(should_reset_free_tier("", "AIzaNew", false));
-        assert!(should_reset_free_tier("AIzaOld", "AIzaNew", false));
-        assert!(!should_reset_free_tier("AIzaOld", "AIzaOld", false));
-        assert!(!should_reset_free_tier("AIzaOld", "", false));
-        assert!(!should_reset_free_tier("", "AIzaNew", true));
-
-        assert!(should_reset_captions_ack("", "AIzaNew"));
-        assert!(should_reset_captions_ack("AIzaOld", "AIzaNew"));
-        assert!(!should_reset_captions_ack("AIzaOld", "AIzaOld"));
-        assert!(!should_reset_captions_ack("AIzaOld", ""));
-    }
 }

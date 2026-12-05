@@ -5,6 +5,9 @@ mod shortcuts;
 pub(super) use key_saver::{KeySaver, api_key_input};
 pub(super) use shortcuts::ShortcutRecorder;
 
+use std::io;
+use std::path::PathBuf;
+
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -21,7 +24,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Axis, Entity, ParentElement as _, SharedString, StyleRefinement, Styled as _, WeakEntity,
-    div, px, transparent_black,
+    Window, div, px, transparent_black,
 };
 
 use super::MainView;
@@ -381,7 +384,7 @@ fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) ->
     let overlay_hint = if config.provider().model(&config.model).live {
         "A small pill at the bottom of your screen. Errors show either way."
     } else {
-        "A small pill at the bottom of your screen. Your words need a live model; this one          shows just the status."
+        "A small pill at the bottom of your screen. Your words need a live model; this one shows just the status."
     };
     SettingPage::new("General")
         .icon(Icon::new(Lucide::SlidersHorizontal))
@@ -514,16 +517,8 @@ fn history_page(keep_history: bool) -> SettingPage {
                     .outline()
                     .on_click(|_, window, cx| {
                         let history = cx.global::<History>();
-                        if let Err(err) = history.ensure_dir() {
-                            tracing::warn!(error = %err, "opening history folder failed");
-                            window.push_notification(
-                                Notification::error(format!("Can't open history folder: {err}")),
-                                cx,
-                            );
-                            return;
-                        }
-                        let dir = history.dir().to_owned();
-                        cx.open_with_system(&dir);
+                        let dir = history.ensure_dir().map(|()| history.dir().to_owned());
+                        open_folder("history", dir, window, cx);
                     })
             }),
         )
@@ -580,22 +575,26 @@ fn diagnostics_group() -> SettingGroup {
                     .label("Open folder")
                     .outline()
                     .disabled(options.is_disabled())
-                    .on_click(|_, window, cx| match logging::ensure_dir() {
-                        Ok(dir) => cx.open_with_system(&dir),
-                        Err(err) => {
-                            tracing::warn!(error = %err, "opening logs folder failed");
-                            window.push_notification(
-                                Notification::error(format!("Can't open log folder: {err}")),
-                                cx,
-                            );
-                        }
-                    })
+                    .on_click(|_, window, cx| open_folder("log", logging::ensure_dir(), window, cx))
             }),
         )
         .disabled(!logs_ok)
         .description("Where diagnostic logs are stored."),
     ]);
     SettingGroup::new().items(items)
+}
+
+fn open_folder(label: &str, dir: io::Result<PathBuf>, window: &mut Window, cx: &mut App) {
+    match dir {
+        Ok(dir) => cx.open_with_system(&dir),
+        Err(err) => {
+            tracing::warn!(folder = label, error = %err, "opening folder failed");
+            window.push_notification(
+                Notification::error(format!("Can't open {label} folder: {err}")),
+                cx,
+            );
+        }
+    }
 }
 
 #[cfg(windows)]

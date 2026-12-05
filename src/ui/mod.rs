@@ -95,11 +95,7 @@ fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
         let view = cx.new(|cx| MainView::new(window, cx));
         let weak = view.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak.update(cx, |view, cx| view.prepare_hide(Some(window), cx));
-            os_window::hide(window);
-            if !cx.global::<CaptionsActive>().0 {
-                os_window::release_idle_memory();
-            }
+            let _ = weak.update(cx, |view, cx| view.hide_to_tray(window, cx));
             false
         });
         view
@@ -195,11 +191,7 @@ impl MainView {
         let subscriptions = vec![
             cx.observe_window_visibility(window, |this, _, window, cx| {
                 if os_window::is_minimized(window) {
-                    this.prepare_hide(Some(window), cx);
-                    os_window::hide(window);
-                    if !cx.global::<CaptionsActive>().0 {
-                        os_window::release_idle_memory();
-                    }
+                    this.hide_to_tray(window, cx);
                 }
             }),
             cx.observe_global::<Config>(|this, cx| {
@@ -297,11 +289,15 @@ impl MainView {
         cx.notify();
     }
 
-    fn prepare_hide(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = false;
         self.recorder.update(cx, ShortcutRecorder::cancel);
         self.key_saver
-            .update(cx, |saver, cx| saver.flush(window, cx));
+            .update(cx, |saver, cx| saver.flush(Some(window), cx));
+        os_window::hide(window);
+        if !cx.global::<CaptionsActive>().0 {
+            os_window::release_idle_memory();
+        }
     }
 
     fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
@@ -382,8 +378,8 @@ fn list_microphones() -> Vec<(SharedString, SharedString)> {
     microphones
 }
 
-/// The window's own title bar: the screen switcher in the middle, and what dictation is doing on
-/// the right. The rest of it is the window's drag area.
+/// The window's own title bar: app mark on the left, screen switcher in the middle. The rest of
+/// it is the window's drag area.
 fn title_bar(view: &WeakEntity<MainView>, main: &MainView, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let current = main.screen;

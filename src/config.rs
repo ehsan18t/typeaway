@@ -388,7 +388,6 @@ impl Config {
     }
 }
 
-/// Applies `change` to the global config and writes it to disk.
 /// How many recent picks the language lists show above the rest.
 const RECENT_PICKS: usize = 5;
 
@@ -398,6 +397,7 @@ fn remember(recent: &mut Vec<String>, code: &str) {
     recent.truncate(RECENT_PICKS);
 }
 
+/// Applies `change` to the global config and writes it to disk.
 pub fn update(cx: &mut App, change: impl FnOnce(&mut Config)) {
     cx.update_global::<Config, _>(|config, _| {
         change(config);

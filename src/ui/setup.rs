@@ -298,8 +298,10 @@ fn try_step(view: &WeakEntity<MainView>, state: &MainView, cx: &App) -> impl Int
                             button.ghost()
                         }
                     })
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         let _ = done.update(cx, |main, cx| {
+                            main.try_it
+                                .update(cx, |input, cx| input.set_value("", window, cx));
                             main.setup = None;
                             cx.notify();
                         });
