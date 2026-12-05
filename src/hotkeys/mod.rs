@@ -31,6 +31,8 @@ pub enum HotkeyEvent {
 pub enum Error {
     #[error("can't watch the keyboard: {0}")]
     Tap(#[from] keytap::Error),
+    #[error("{0} can't use Esc; Esc cancels dictation")]
+    UsesEscape(Shortcut),
     #[error("{0} would fire while you type; add Ctrl, Alt or Win")]
     NeedsModifier(Shortcut),
     #[error("{0} is already used by another shortcut; pick another in Settings")]
@@ -56,21 +58,26 @@ impl From<Vec<Key>> for Shortcut {
 
 impl Shortcut {
     /// Needs Ctrl, Alt or Win (two modifiers if there's no other key), except for a lone function
-    /// key: anything else would fire while typing.
+    /// key: anything else would fire while typing. Esc is reserved to cancel dictation.
     pub fn new(keys: impl IntoIterator<Item = Key>) -> Result<Self, Error> {
         let shortcut = Self(normalize(keys.into_iter().collect()));
-        if shortcut.is_valid() {
-            Ok(shortcut)
-        } else {
-            Err(Error::NeedsModifier(shortcut))
-        }
+        shortcut.validate()?;
+        Ok(shortcut)
     }
 
-    pub fn is_valid(&self) -> bool {
+    pub fn validate(&self) -> Result<(), Error> {
+        // Check Esc before modifiers so bare `["Escape"]` in config reports why Esc is reserved.
+        if self.contains(Key::Escape) {
+            return Err(Error::UsesEscape(self.clone()));
+        }
         let has_modifier = self.0.iter().any(|&key| matches!(rank(key), 0 | 1 | 3));
         let modifiers_only = self.0.iter().all(|&key| is_modifier(key));
         let function_key = matches!(self.0.as_slice(), [key] if is_function_key(*key));
-        function_key || (has_modifier && !(modifiers_only && self.0.len() < 2))
+        if function_key || (has_modifier && !(modifiers_only && self.0.len() < 2)) {
+            Ok(())
+        } else {
+            Err(Error::NeedsModifier(self.clone()))
+        }
     }
 
     fn is_held(&self, held: &HashSet<Key>) -> bool {
@@ -179,16 +186,10 @@ impl Hotkeys {
         captions_toggle: Option<Shortcut>,
         on_event: impl Fn(HotkeyEvent) + Send + 'static,
     ) -> Result<Self, Error> {
-        if !hold.is_valid() {
-            return Err(Error::NeedsModifier(hold));
-        }
-        if !toggle.is_valid() {
-            return Err(Error::NeedsModifier(toggle));
-        }
-        if let Some(captions) = &captions_toggle
-            && !captions.is_valid()
-        {
-            return Err(Error::NeedsModifier(captions.clone()));
+        hold.validate()?;
+        toggle.validate()?;
+        if let Some(captions) = &captions_toggle {
+            captions.validate()?;
         }
         if hold == toggle {
             return Err(Error::Duplicate(hold));
@@ -576,7 +577,10 @@ mod tests {
         }
 
         let parsed: Doc = toml::from_str("keys = [\"K\"]").expect("deserializes without crashing");
-        assert!(!parsed.keys.is_valid());
+        assert!(matches!(
+            parsed.keys.validate(),
+            Err(Error::NeedsModifier(_))
+        ));
         let valid = shortcut([Key::ControlLeft, Key::MetaLeft]);
         let other = shortcut([Key::ControlLeft, Key::AltLeft, Key::J]);
         assert!(matches!(
@@ -604,6 +608,52 @@ mod tests {
             ),
             Err(Error::Duplicate(_))
         ));
+    }
+
+    #[test]
+    fn shortcuts_reject_escape_in_new_recording_and_start() {
+        #[derive(serde::Deserialize)]
+        struct Doc {
+            keys: Shortcut,
+        }
+
+        assert!(matches!(
+            Shortcut::new([Key::Escape]),
+            Err(Error::UsesEscape(_))
+        ));
+        assert!(matches!(
+            Shortcut::new([Key::ControlLeft, Key::Escape]),
+            Err(Error::UsesEscape(_))
+        ));
+
+        let recorded = record(&[
+            KeyDown(Key::ControlLeft),
+            KeyDown(Key::Escape),
+            KeyUp(Key::Escape),
+            KeyUp(Key::ControlLeft),
+        ]);
+        assert!(matches!(recorded, Some(Err(Error::UsesEscape(_)))));
+
+        let valid = shortcut([Key::ControlLeft, Key::MetaLeft]);
+        let other = shortcut([Key::ControlLeft, Key::AltLeft, Key::J]);
+        for toml_doc in [
+            "keys = [\"Escape\"]",
+            "keys = [\"ControlLeft\", \"Escape\"]",
+        ] {
+            let parsed: Doc = toml::from_str(toml_doc).expect("deserializes without crashing");
+            assert!(matches!(
+                super::Hotkeys::start(parsed.keys.clone(), valid.clone(), None, |_| {}),
+                Err(Error::UsesEscape(_))
+            ));
+            assert!(matches!(
+                super::Hotkeys::start(valid.clone(), parsed.keys.clone(), None, |_| {}),
+                Err(Error::UsesEscape(_))
+            ));
+            assert!(matches!(
+                super::Hotkeys::start(valid.clone(), other.clone(), Some(parsed.keys), |_| {}),
+                Err(Error::UsesEscape(_))
+            ));
+        }
     }
 
     #[test]
