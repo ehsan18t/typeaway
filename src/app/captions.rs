@@ -6,17 +6,18 @@ use tokio::task::JoinHandle;
 use tracing::Instrument as _;
 
 use super::{Controller, Event};
-use crate::audio::{self, Chunk, Recorder};
+use crate::audio::{self, LoopbackChunk, Recorder};
 use crate::captions;
 use crate::config::{CaptionsMaxDuration, Config, LIVE_CAPTIONS_SUPPORTED, SilenceTimeout};
 use crate::history;
 use crate::languages;
-use crate::provider::{self, CaptionMode, CaptionRequest, CaptionUpdate, Provider};
+use crate::provider::{self, CaptionAudio, CaptionMode, CaptionRequest, CaptionUpdate, Provider};
 
 const CAPTIONS_TICK: Duration = Duration::from_secs(1);
 const CAPTIONS_WARNING_BEFORE: Duration = Duration::from_secs(60);
 const CAPTIONS_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTIONS_AUDIBLE_LEVEL: f32 = 0.05;
+const RAW_AUDIBLE_DBFS: f32 = -47.5;
 const MAX_LOOPBACK_RETRIES: u8 = 3;
 const WARNING_NOTICE: &str = "Stopping in 1 min";
 
@@ -79,7 +80,7 @@ pub(super) struct CaptionsSession {
     warning_soon: bool,
     active_config: ActiveCaptionConfig,
     /// Kept open across WASAPI default-device swaps so the WebSocket continues uninterrupted.
-    audio_tx: Option<UnboundedSender<Chunk>>,
+    audio_tx: Option<UnboundedSender<CaptionAudio>>,
     recorder: Option<Recorder>,
     task: Option<JoinHandle<()>>,
     tick_task: JoinHandle<()>,
@@ -294,7 +295,7 @@ impl Controller {
         provider: &'static dyn Provider,
         request: CaptionRequest,
         translating: bool,
-        stream_rx: UnboundedReceiver<Chunk>,
+        stream_rx: UnboundedReceiver<CaptionAudio>,
     ) -> (JoinHandle<()>, JoinHandle<()>) {
         let events = self.events.clone();
         let span = tracing::info_span!(
@@ -330,22 +331,35 @@ impl Controller {
     fn start_loopback_relay(
         &self,
         id: u64,
-        stream_tx: UnboundedSender<Chunk>,
+        stream_tx: UnboundedSender<CaptionAudio>,
     ) -> Result<Recorder, audio::Error> {
-        let (captured, mut relay) = mpsc::unbounded_channel::<Chunk>();
+        let (captured, mut relay) = mpsc::unbounded_channel::<LoopbackChunk>();
         let level_events = self.events.clone();
         self.runtime.spawn(async move {
             while let Some(chunk) = relay.recv().await {
-                level_events.send(Event::CaptionsLevel(id, audio::level(&chunk)));
-                if stream_tx.send(chunk).is_err() {
+                let level = if chunk.has_real_audio {
+                    audio::dbfs_to_level(chunk.raw_dbfs)
+                } else {
+                    0.0
+                };
+                level_events.send(Event::CaptionsLevel(id, level));
+                let audible = chunk.has_real_audio && chunk.raw_dbfs >= RAW_AUDIBLE_DBFS;
+                if stream_tx
+                    .send(CaptionAudio {
+                        pcm: chunk.pcm,
+                        audible,
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
         });
         let err_events = self.events.clone();
-        Recorder::start_loopback_with_error(id, captured, move |err| {
+        Recorder::start_loopback_with_error(id, "", captured, move |err| {
             err_events.send(Event::LoopbackFailed(id, err));
         })
+        .map(|(recorder, _device_name)| recorder)
     }
 
     fn show_captions_window(&mut self, view: captions::ViewState, cx: &mut App) {

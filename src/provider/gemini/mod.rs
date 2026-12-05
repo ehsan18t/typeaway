@@ -17,7 +17,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use super::{
-    CaptionRequest, Error, KeySource, Model, OnCaptionUpdate, OnInterim, Provider, Request,
+    CaptionAudio, CaptionRequest, Error, KeySource, Model, OnCaptionUpdate, OnInterim, Provider,
+    Request,
 };
 use crate::audio::Chunk;
 use crate::keys::ApiKey;
@@ -100,7 +101,7 @@ impl Provider for Gemini {
     fn stream_captions(
         &self,
         request: CaptionRequest,
-        audio: UnboundedReceiver<Chunk>,
+        audio: UnboundedReceiver<CaptionAudio>,
         on_update: OnCaptionUpdate,
     ) -> BoxFuture<'static, Result<(), Error>> {
         async move { captions::stream(&request, audio, &on_update).await }.boxed()

@@ -40,7 +40,7 @@ pub trait Provider: Sync {
     fn stream_captions(
         &self,
         _request: CaptionRequest,
-        _audio: UnboundedReceiver<Chunk>,
+        _audio: UnboundedReceiver<CaptionAudio>,
         _on_update: OnCaptionUpdate,
     ) -> BoxFuture<'static, Result<(), Error>> {
         let name = self.name();
@@ -100,6 +100,14 @@ pub struct Request {
     pub smart: bool,
     pub languages: Vec<String>,
     pub vocabulary: Vec<String>,
+}
+
+/// One chunk of system audio sent to a live-captions provider, paired with whether the
+/// pre-gain capture was audible.
+#[derive(Debug, Clone)]
+pub struct CaptionAudio {
+    pub pcm: Chunk,
+    pub audible: bool,
 }
 
 #[derive(Debug, Clone)]

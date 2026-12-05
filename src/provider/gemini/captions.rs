@@ -8,15 +8,14 @@ use super::ws::{
     self, ActivityKind, ServerMessage, Socket, connect_socket, receive, send, send_audio,
 };
 use super::{LIVE_MODEL, SETUP_TIMEOUT, elapsed_ms};
-use crate::audio::{self, Chunk};
-use crate::provider::{CaptionMode, CaptionRequest, CaptionUpdate, Error};
+use crate::audio;
+use crate::provider::{CaptionAudio, CaptionMode, CaptionRequest, CaptionUpdate, Error};
 
 const CAPTION_ROLLOVER: Duration = Duration::from_mins(9);
 const CAPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const ROLLOVER_MAX_WAIT: Duration = Duration::from_secs(30);
 const ROLLOVER_DRAIN_RESERVE: Duration = Duration::from_secs(2);
 const TRANSLATE_SILENCE_BOUNDARY: Duration = Duration::from_millis(700);
-const TRANSLATE_SILENCE_LEVEL: f32 = 0.05;
 const RECONNECT_BUFFER_MAX_CHUNKS: usize = 100;
 const MAX_CONNECT_FAILURES: usize = 5;
 const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
@@ -24,7 +23,7 @@ const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(4);
 
 pub(super) async fn stream(
     request: &CaptionRequest,
-    audio: UnboundedReceiver<Chunk>,
+    audio: UnboundedReceiver<CaptionAudio>,
     on_update: &impl Fn(CaptionUpdate),
 ) -> Result<(), Error> {
     stream_captions_at(
@@ -96,6 +95,17 @@ enum StreamMode {
     Translate { turn_boundary: bool },
 }
 
+#[derive(Default)]
+struct DeliveryStats {
+    ws_bytes_sent: usize,
+    rx_messages: u64,
+    vad_events: u64,
+    interim_events: u64,
+    final_events: u64,
+    translation_events: u64,
+    discarded_finals: u64,
+}
+
 struct CaptionState {
     mode: StreamMode,
     socket_final: String,
@@ -129,9 +139,9 @@ impl CaptionState {
         matches!(self.mode, StreamMode::Translate { .. })
     }
 
-    fn observe_audio(&mut self, chunk: &[u8]) {
-        self.speech.push(chunk);
-        if audio::level(chunk) >= TRANSLATE_SILENCE_LEVEL {
+    fn observe_audio(&mut self, chunk: &CaptionAudio) {
+        self.speech.push(&chunk.pcm);
+        if chunk.audible {
             self.last_audible = tokio::time::Instant::now();
         }
     }
@@ -139,8 +149,13 @@ impl CaptionState {
     fn apply(
         &mut self,
         message: ServerMessage,
+        metrics: &mut DeliveryStats,
         on_update: &impl Fn(CaptionUpdate),
     ) -> MessageBoundary {
+        metrics.rx_messages += 1;
+        if message.voice_activity.is_some() {
+            metrics.vad_events += 1;
+        }
         let mut boundary = MessageBoundary::None;
         match &mut self.mode {
             StreamMode::Transcribe { heard_interim } => {
@@ -149,16 +164,19 @@ impl CaptionState {
                         let trimmed = interim.text.trim();
                         if !trimmed.is_empty() {
                             *heard_interim = true;
+                            metrics.interim_events += 1;
                         }
                         trimmed.clone_into(&mut self.interim);
                     }
                     if let Some(segment) = content.input_transcription {
                         if *heard_interim || self.speech.detected() {
                             if !segment.text.trim().is_empty() {
+                                metrics.final_events += 1;
                                 self.socket_final = segment.text;
                                 self.interim.clear();
                             }
-                        } else if !segment.text.is_empty() {
+                        } else if !segment.text.trim().is_empty() {
+                            metrics.discarded_finals += 1;
                             tracing::debug!(
                                 had_interim = false,
                                 heard_speech = false,
@@ -182,6 +200,9 @@ impl CaptionState {
                 if let Some(output) = content.output_transcription
                     && !output.text.is_empty()
                 {
+                    if !output.text.trim().is_empty() {
+                        metrics.translation_events += 1;
+                    }
                     if *turn_boundary {
                         if !self.socket_final.is_empty()
                             && !self
@@ -264,7 +285,7 @@ fn append_boundary(target: &mut String, addition: &str) {
 }
 
 struct PendingAudio {
-    chunks: VecDeque<Chunk>,
+    chunks: VecDeque<CaptionAudio>,
     overflowed: bool,
     notice_active: bool,
 }
@@ -278,7 +299,7 @@ impl PendingAudio {
         }
     }
 
-    fn push(&mut self, chunk: Chunk, on_update: &impl Fn(CaptionUpdate)) {
+    fn push(&mut self, chunk: CaptionAudio, on_update: &impl Fn(CaptionUpdate)) {
         if self.chunks.len() >= RECONNECT_BUFFER_MAX_CHUNKS {
             self.chunks.pop_front();
             if !self.overflowed {
@@ -327,15 +348,45 @@ fn parse_duration(value: &str) -> Option<Duration> {
 async fn stream_captions_at(
     url: &str,
     request: &CaptionRequest,
-    mut audio: UnboundedReceiver<Chunk>,
+    audio: UnboundedReceiver<CaptionAudio>,
     on_update: &impl Fn(CaptionUpdate),
     rollover: Duration,
     drain_timeout: Duration,
 ) -> Result<(), Error> {
-    let timings = CaptionTimings {
-        rollover,
-        drain: drain_timeout,
-    };
+    let mut metrics = DeliveryStats::default();
+    let result = stream_captions_loop(
+        url,
+        request,
+        audio,
+        on_update,
+        CaptionTimings {
+            rollover,
+            drain: drain_timeout,
+        },
+        &mut metrics,
+    )
+    .await;
+    tracing::debug!(
+        ws_bytes_sent = metrics.ws_bytes_sent,
+        rx_messages = metrics.rx_messages,
+        vad_events = metrics.vad_events,
+        interim_events = metrics.interim_events,
+        final_events = metrics.final_events,
+        translation_events = metrics.translation_events,
+        discarded_finals = metrics.discarded_finals,
+        "Gemini live captions delivery summary"
+    );
+    result
+}
+
+async fn stream_captions_loop(
+    url: &str,
+    request: &CaptionRequest,
+    mut audio: UnboundedReceiver<CaptionAudio>,
+    on_update: &impl Fn(CaptionUpdate),
+    timings: CaptionTimings,
+    metrics: &mut DeliveryStats,
+) -> Result<(), Error> {
     let mut state = CaptionState::new(&request.mode);
     let mut pending = PendingAudio::new();
     let mut audio_closed = false;
@@ -364,6 +415,7 @@ async fn stream_captions_at(
                     &mut audio_closed,
                     &mut pending,
                     timings,
+                    metrics,
                     on_update,
                 )
                 .await
@@ -423,7 +475,7 @@ async fn stream_captions_at(
 async fn connect_and_setup_captions(
     url: &str,
     request: &CaptionRequest,
-    audio: &mut UnboundedReceiver<Chunk>,
+    audio: &mut UnboundedReceiver<CaptionAudio>,
     audio_closed: &mut bool,
     pending: &mut PendingAudio,
     reconnecting: bool,
@@ -463,7 +515,7 @@ async fn connect_and_setup_captions(
         tokio::select! {
             result = &mut connect_and_setup => return result.map(Some),
             chunk = audio.recv(), if !*audio_closed => match chunk {
-                Some(chunk) if !chunk.is_empty() => pending.push(chunk, on_update),
+                Some(chunk) if !chunk.pcm.is_empty() => pending.push(chunk, on_update),
                 Some(_) => {}
                 None => {
                     *audio_closed = true;
@@ -478,13 +530,13 @@ async fn connect_and_setup_captions(
 
 /// Waits for the next chunk of sound and queues it. Returns `false` if captions stopped first.
 async fn wait_for_sound(
-    audio: &mut UnboundedReceiver<Chunk>,
+    audio: &mut UnboundedReceiver<CaptionAudio>,
     pending: &mut PendingAudio,
     on_update: &impl Fn(CaptionUpdate),
 ) -> bool {
     loop {
         match audio.recv().await {
-            Some(chunk) if chunk.is_empty() => {}
+            Some(chunk) if chunk.pcm.is_empty() => {}
             Some(chunk) => {
                 pending.push(chunk, on_update);
                 return true;
@@ -496,7 +548,7 @@ async fn wait_for_sound(
 
 async fn backoff_draining_audio(
     delay: Duration,
-    audio: &mut UnboundedReceiver<Chunk>,
+    audio: &mut UnboundedReceiver<CaptionAudio>,
     audio_closed: &mut bool,
     pending: &mut PendingAudio,
     on_update: &impl Fn(CaptionUpdate),
@@ -505,7 +557,7 @@ async fn backoff_draining_audio(
     loop {
         tokio::select! {
             chunk = audio.recv(), if !*audio_closed => match chunk {
-                Some(chunk) if !chunk.is_empty() => pending.push(chunk, on_update),
+                Some(chunk) if !chunk.pcm.is_empty() => pending.push(chunk, on_update),
                 Some(_) => {}
                 None => {
                     *audio_closed = true;
@@ -517,13 +569,18 @@ async fn backoff_draining_audio(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal socket loop threading state, audio channel, and delivery counters"
+)]
 async fn run_captions_socket(
     mut socket: Socket,
     state: &mut CaptionState,
-    audio: &mut UnboundedReceiver<Chunk>,
+    audio: &mut UnboundedReceiver<CaptionAudio>,
     audio_closed: &mut bool,
     pending: &mut PendingAudio,
     timings: CaptionTimings,
+    metrics: &mut DeliveryStats,
     on_update: &impl Fn(CaptionUpdate),
 ) -> Result<SocketExit, (Error, bool)> {
     let connected_at = tokio::time::Instant::now();
@@ -537,11 +594,12 @@ async fn run_captions_socket(
     };
 
     while let Some(chunk) = pending.chunks.front() {
-        if !chunk.is_empty() {
+        if !chunk.pcm.is_empty() {
             state.observe_audio(chunk);
-            if let Err(err) = send_audio(&mut socket, chunk, "captions_stream").await {
+            if let Err(err) = send_audio(&mut socket, &chunk.pcm, "captions_stream").await {
                 return Err(fail(err, made_progress));
             }
+            metrics.ws_bytes_sent += chunk.pcm.len();
         }
         pending.chunks.pop_front();
     }
@@ -556,6 +614,7 @@ async fn run_captions_socket(
             audio_closed,
             &mut made_progress,
             timings.rollover,
+            metrics,
             on_update,
         )
         .await
@@ -569,6 +628,7 @@ async fn run_captions_socket(
         audio_closed,
         pending,
         timings.drain,
+        metrics,
         on_update,
     )
     .await
@@ -583,13 +643,18 @@ async fn run_captions_socket(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal socket select loop threading state and delivery counters"
+)]
 async fn stream_until_boundary(
     socket: &mut Socket,
     state: &mut CaptionState,
-    audio: &mut UnboundedReceiver<Chunk>,
+    audio: &mut UnboundedReceiver<CaptionAudio>,
     audio_closed: &mut bool,
     made_progress: &mut bool,
     rollover: Duration,
+    metrics: &mut DeliveryStats,
     on_update: &impl Fn(CaptionUpdate),
 ) -> Result<SocketExit, Error> {
     let rollover_at = tokio::time::Instant::now() + rollover;
@@ -601,9 +666,10 @@ async fn stream_until_boundary(
         let silence_deadline = state.last_audible + TRANSLATE_SILENCE_BOUNDARY;
         tokio::select! {
             chunk = audio.recv() => match chunk {
-                Some(chunk) if !chunk.is_empty() => {
+                Some(chunk) if !chunk.pcm.is_empty() => {
                     state.observe_audio(&chunk);
-                    send_audio(socket, &chunk, "captions_stream").await?;
+                    send_audio(socket, &chunk.pcm, "captions_stream").await?;
+                    metrics.ws_bytes_sent += chunk.pcm.len();
                 }
                 Some(_) => {}
                 None => {
@@ -632,7 +698,7 @@ async fn stream_until_boundary(
                         "Gemini GoAway received; armed live captions rollover"
                     );
                 }
-                let boundary = state.apply(message, on_update);
+                let boundary = state.apply(message, metrics, on_update);
                 if let Some(deadline) = rollover_deadline
                     && (boundary != MessageBoundary::None
                         || tokio::time::Instant::now() >= deadline)
@@ -654,13 +720,18 @@ async fn stream_until_boundary(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal drain loop threading state, pending buffer, and delivery counters"
+)]
 async fn drain_captions_socket(
     socket: &mut Socket,
     state: &mut CaptionState,
-    audio: &mut UnboundedReceiver<Chunk>,
+    audio: &mut UnboundedReceiver<CaptionAudio>,
     audio_closed: &mut bool,
     pending: &mut PendingAudio,
     drain_timeout: Duration,
+    metrics: &mut DeliveryStats,
     on_update: &impl Fn(CaptionUpdate),
 ) -> Result<(), Error> {
     if let Err(err) = send(
@@ -679,13 +750,13 @@ async fn drain_captions_socket(
     loop {
         tokio::select! {
             chunk = audio.recv(), if !*audio_closed => match chunk {
-                Some(chunk) if !chunk.is_empty() => pending.push(chunk, on_update),
+                Some(chunk) if !chunk.pcm.is_empty() => pending.push(chunk, on_update),
                 Some(_) => {}
                 None => *audio_closed = true,
             },
             message = receive(socket, "captions_drain") => match message {
                 Ok(message) => {
-                    if state.apply(message, on_update) == MessageBoundary::TurnEnd {
+                    if state.apply(message, metrics, on_update) == MessageBoundary::TurnEnd {
                         return Ok(());
                     }
                 }
@@ -720,20 +791,30 @@ mod tests {
     use super::super::test_support::{END, final_text, install_crypto_provider};
     use super::{RECONNECT_BUFFER_MAX_CHUNKS, stream_captions_at};
     use crate::keys::ApiKey;
-    use crate::provider::{CaptionMode, CaptionRequest, CaptionUpdate, Error};
+    use crate::provider::{CaptionAudio, CaptionMode, CaptionRequest, CaptionUpdate, Error};
 
     type ServerWs = tokio_tungstenite::WebSocketStream<TcpStream>;
 
     /// 100 ms of "speech" tagged for ordering checks. Every third chunk is a quiet breath so the
     /// speech check sees a voice rising above its floor, as it does with a real one.
-    fn audible_chunk(tag: u16) -> Vec<u8> {
+    fn audible_chunk(tag: u16) -> CaptionAudio {
         let amplitude: i16 = if tag.is_multiple_of(3) { 300 } else { 6_000 };
         let mut chunk = vec![0u8; crate::audio::CHUNK_BYTES];
         for sample in chunk.as_chunks_mut::<2>().0 {
             *sample = amplitude.to_le_bytes();
         }
         chunk[..2].copy_from_slice(&tag.to_le_bytes());
-        chunk
+        CaptionAudio {
+            pcm: chunk,
+            audible: true,
+        }
+    }
+
+    fn silent_chunk() -> CaptionAudio {
+        CaptionAudio {
+            pcm: vec![0u8; crate::audio::CHUNK_BYTES],
+            audible: false,
+        }
     }
 
     async fn accept_ws(listener: &TcpListener) -> (ServerWs, serde_json::Value) {
@@ -874,8 +955,7 @@ mod tests {
                 vocabulary: vec!["Typeaway".into()],
             },
         };
-        tx.send(vec![0u8; crate::audio::CHUNK_BYTES])
-            .expect("send silent");
+        tx.send(silent_chunk()).expect("send silent");
         let client = tokio::spawn(async move {
             stream_captions_at(
                 &format!("ws://{addr}/ws"),
@@ -1655,5 +1735,76 @@ mod tests {
                 interim: String::new(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn caption_state_uses_pre_gain_audible_flag_and_tracks_delivery_stats() {
+        use super::{CaptionState, DeliveryStats};
+        use crate::provider::gemini::ws::ServerMessage;
+
+        fn apply_json(state: &mut CaptionState, metrics: &mut DeliveryStats, raw: &str) {
+            let msg: ServerMessage = serde_json::from_str(raw).expect("valid server message");
+            state.apply(msg, metrics, &|_| {});
+        }
+
+        let mut transcribe = CaptionState::new(&CaptionMode::Transcribe {
+            languages: Vec::new(),
+            vocabulary: Vec::new(),
+        });
+        let start = tokio::time::Instant::now() - Duration::from_secs(5);
+        transcribe.last_audible = start;
+        // Loud PCM marked pre-gain inaudible must not move the translate rollover silence clock.
+        let mut loud_inaudible = audible_chunk(1);
+        loud_inaudible.audible = false;
+        transcribe.observe_audio(&loud_inaudible);
+        assert_eq!(transcribe.last_audible, start);
+        // Quiet PCM marked pre-gain audible must advance `last_audible`.
+        transcribe.observe_audio(&CaptionAudio {
+            pcm: vec![0u8; crate::audio::CHUNK_BYTES],
+            audible: true,
+        });
+        assert!(transcribe.last_audible > start);
+
+        let mut metrics = DeliveryStats::default();
+
+        // Final without interim or detected speech is counted as discarded.
+        let mut silent_state = CaptionState::new(&CaptionMode::Transcribe {
+            languages: Vec::new(),
+            vocabulary: Vec::new(),
+        });
+        apply_json(&mut silent_state, &mut metrics, &final_text("Hallucinated"));
+        assert_eq!(metrics.discarded_finals, 1);
+        assert_eq!(metrics.final_events, 0);
+
+        // Interim + final + VAD end increment their respective counters.
+        apply_json(
+            &mut silent_state,
+            &mut metrics,
+            r#"{"serverContent":{"interimInputTranscription":{"text":"Hel"}}}"#,
+        );
+        apply_json(&mut silent_state, &mut metrics, &final_text("Hello."));
+        apply_json(&mut silent_state, &mut metrics, END);
+        assert_eq!(metrics.rx_messages, 4);
+        assert_eq!(metrics.vad_events, 1);
+        assert_eq!(metrics.interim_events, 1);
+        assert_eq!(metrics.final_events, 1);
+        assert_eq!(metrics.discarded_finals, 1);
+
+        // Translation nonempty deltas increment `translation_events` while whitespace-only does not.
+        let mut translate = CaptionState::new(&CaptionMode::Translate {
+            model: TRANSLATE_MODEL,
+            target_language: "en".into(),
+        });
+        apply_json(
+            &mut translate,
+            &mut metrics,
+            r#"{"serverContent":{"outputTranscription":{"text":"   "}}}"#,
+        );
+        apply_json(
+            &mut translate,
+            &mut metrics,
+            r#"{"serverContent":{"outputTranscription":{"text":"Hi"},"turnComplete":true}}"#,
+        );
+        assert_eq!(metrics.translation_events, 1);
     }
 }

@@ -1,8 +1,9 @@
 //! Microphone capture as 16 kHz mono 16-bit PCM, the format the Gemini Live API expects.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
@@ -19,6 +20,18 @@ pub const CHUNK_BYTES: usize = BYTES_PER_SECOND / 10;
 
 /// Little-endian PCM bytes, about 100 ms of audio.
 pub type Chunk = Vec<u8>;
+
+/// One chunk of system audio paired with its pre-gain capture measurements.
+#[derive(Debug, Clone)]
+pub struct LoopbackChunk {
+    pub pcm: Chunk,
+    /// Pre-gain mono RMS in dBFS over the real device frames in this chunk (`-inf` if silent or
+    /// padding-only).
+    pub raw_dbfs: f32,
+    /// `true` when at least one real device frame contributed to this chunk (false for pure
+    /// inserted silence padding).
+    pub has_real_audio: bool,
+}
 
 /// Trailing zero-PCM ticks (~1.5 s at 100 ms each) fed through the resampler when system audio
 /// loopback pauses on silence so server-side VAD commits the final utterance.
@@ -86,6 +99,11 @@ pub fn microphones() -> Result<Vec<(String, String)>, Error> {
         .collect())
 }
 
+/// Maps a level in dBFS onto the 0..=1 UI meter range (`<= -50 dBFS` is 0, `0 dBFS` is 1).
+pub fn dbfs_to_level(dbfs: f32) -> f32 {
+    ((dbfs + 50.) / 50.).clamp(0., 1.)
+}
+
 /// How loud a chunk of PCM is, from 0 (silence, or below -50 dBFS) to 1 (full scale).
 pub fn level(chunk: &[u8]) -> f32 {
     let samples = chunk.as_chunks::<2>().0;
@@ -103,7 +121,7 @@ pub fn level(chunk: &[u8]) -> f32 {
         .sum::<f32>()
         / samples.len() as f32;
     let db = 10. * power.max(1e-10).log10();
-    ((db + 50.) / 50.).clamp(0., 1.)
+    dbfs_to_level(db)
 }
 
 // Levels are counted in steps of 0.01 (`level` × 100).
@@ -230,19 +248,34 @@ impl Recorder {
             &supported,
             "audio-convert",
             None,
-            chunks,
+            ChunkSink::Mic(chunks),
             on_error,
         )
     }
 
-    /// Captures the system's default output device via loopback (e.g. WASAPI loopback on Windows).
+    /// Captures an output playback device via loopback (e.g. WASAPI loopback on Windows).
+    /// `output_device` is a CPAL id from [`output_devices`], or empty for the system default.
+    /// Returns the active recorder and the human-readable name of the opened device.
     pub fn start_loopback_with_error(
         job_id: u64,
-        chunks: UnboundedSender<Chunk>,
+        output_device: &str,
+        chunks: UnboundedSender<LoopbackChunk>,
         on_error: impl FnOnce(Error) + Send + 'static,
-    ) -> Result<Self, Error> {
+    ) -> Result<(Self, String), Error> {
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or(Error::NoOutputDevice)?;
+        let device = if output_device.is_empty() {
+            host.default_output_device()
+        } else {
+            output_device
+                .parse()
+                .ok()
+                .and_then(|id| host.device_by_id(&id))
+        }
+        .ok_or(Error::NoOutputDevice)?;
+        let device_name = device
+            .description()
+            .ok()
+            .map_or_else(|| "system audio".into(), |d| d.name().to_owned());
         let supported = device
             .default_output_config()
             .map_err(|source| Error::Device {
@@ -251,7 +284,7 @@ impl Recorder {
             })?;
         let pad_samples =
             (supported.sample_rate() as usize / 10) * usize::from(supported.channels());
-        Self::start_device(
+        let recorder = Self::start_device(
             job_id,
             Source::SystemAudio,
             &device,
@@ -262,9 +295,14 @@ impl Recorder {
                 max_chunks: LOOPBACK_PAD_CHUNKS,
                 tick: LOOPBACK_PAD_TICK,
             }),
-            chunks,
+            ChunkSink::Loopback {
+                tx: chunks,
+                device_name: device_name.clone(),
+                stats: LoopbackStats::default(),
+            },
             on_error,
-        )
+        )?;
+        Ok((recorder, device_name))
     }
 
     #[allow(
@@ -278,11 +316,11 @@ impl Recorder {
         supported: &cpal::SupportedStreamConfig,
         thread_name: &str,
         pad: Option<LoopbackPad>,
-        chunks: UnboundedSender<Chunk>,
+        sink: ChunkSink,
         on_error: impl FnOnce(Error) + Send + 'static,
     ) -> Result<Self, Error> {
         let rate = supported.sample_rate() as usize;
-        let converter = Converter::new(job_id, rate, supported.channels(), chunks)
+        let converter = Converter::new(job_id, rate, supported.channels(), sink)
             .map_err(|source| Error::Resampler { kind, source })?;
 
         let (raw_tx, raw_rx) = mpsc::channel();
@@ -383,7 +421,7 @@ fn run_converter(
                 Ok(event) => Some(event),
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(zeros) = zeros.as_deref() {
-                        converter.push(zeros);
+                        converter.push(zeros, false);
                     }
                     pad_remaining -= 1;
                     continue;
@@ -402,7 +440,7 @@ fn run_converter(
                 {
                     pad_remaining = cfg.max_chunks;
                 }
-                converter.push(&samples);
+                converter.push(&samples, true);
             }
             RawEvent::Error(err) if is_non_fatal(&err) => {
                 tracing::debug!(
@@ -432,12 +470,148 @@ fn is_non_fatal(err: &cpal::Error) -> bool {
     )
 }
 
+struct RawSegment {
+    out_frames: f64,
+    sum_sq: f64,
+    real_frames: f64,
+}
+
+#[derive(Default)]
+struct LoopbackStats {
+    real_frames: u64,
+    padded_frames: u64,
+    last_real_at: Option<Instant>,
+    total_real_sum_sq: f64,
+    raw_peak: f32,
+    pending_raw: VecDeque<RawSegment>,
+}
+
+impl LoopbackStats {
+    fn record(&mut self, input_rate: usize, frames: usize, sum_sq: f64, peak: f32, is_real: bool) {
+        if frames == 0 {
+            return;
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "audio frame counts and sample rates fit f64 cleanly"
+        )]
+        let (real_count, out_frames) = (
+            frames as f64,
+            frames as f64 * (SAMPLE_RATE as f64 / input_rate as f64),
+        );
+        let count = u64::try_from(frames).expect("frame count fits u64");
+        if is_real {
+            self.real_frames += count;
+            self.last_real_at = Some(Instant::now());
+            self.total_real_sum_sq += sum_sq;
+            self.raw_peak = self.raw_peak.max(peak);
+            self.pending_raw.push_back(RawSegment {
+                out_frames,
+                sum_sq,
+                real_frames: real_count,
+            });
+        } else {
+            self.padded_frames += count;
+            self.pending_raw.push_back(RawSegment {
+                out_frames,
+                sum_sq: 0.0,
+                real_frames: 0.0,
+            });
+        }
+    }
+
+    fn take_chunk_metrics(&mut self, emitted_bytes: usize, flush_all: bool) -> (f32, bool) {
+        #[allow(clippy::cast_precision_loss, reason = "chunk frame counts fit f64")]
+        let mut need = (emitted_bytes / 2) as f64;
+        let mut sum_sq = 0.0_f64;
+        let mut real_frames = 0.0_f64;
+        while let Some(front) = self.pending_raw.front_mut() {
+            if !flush_all && need <= 1e-6 {
+                break;
+            }
+            if flush_all || front.out_frames <= need + 1e-6 {
+                let seg = self.pending_raw.pop_front().expect("checked front_mut");
+                need = (need - seg.out_frames).max(0.0);
+                sum_sq += seg.sum_sq;
+                real_frames += seg.real_frames;
+            } else {
+                let frac = need / front.out_frames;
+                let taken_sq = front.sum_sq * frac;
+                let taken_real = front.real_frames * frac;
+                front.out_frames -= need;
+                front.sum_sq -= taken_sq;
+                front.real_frames -= taken_real;
+                sum_sq += taken_sq;
+                real_frames += taken_real;
+                break;
+            }
+        }
+        let has_real_audio = real_frames > 0.0;
+        let raw_dbfs = if has_real_audio {
+            rms_dbfs(sum_sq, real_frames)
+        } else {
+            f32::NEG_INFINITY
+        };
+        (raw_dbfs, has_real_audio)
+    }
+}
+
+fn rms_dbfs(sum_sq: f64, frames: f64) -> f32 {
+    if frames <= 0.0 || sum_sq <= 0.0 {
+        return f32::NEG_INFINITY;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "dBFS fits comfortably in f32"
+    )]
+    let db = (10.0 * (sum_sq / frames).log10()) as f32;
+    db
+}
+
+fn mono_energy(samples: &[f32]) -> (f64, f32) {
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f32;
+    for &sample in samples {
+        let s = f64::from(sample);
+        sum_sq += s * s;
+        peak = peak.max(sample.abs());
+    }
+    (sum_sq, peak)
+}
+
+enum ChunkSink {
+    Mic(UnboundedSender<Chunk>),
+    Loopback {
+        tx: UnboundedSender<LoopbackChunk>,
+        device_name: String,
+        stats: LoopbackStats,
+    },
+}
+
+impl ChunkSink {
+    fn emit(&mut self, chunk: Chunk, flush_all: bool) {
+        match self {
+            Self::Mic(tx) => {
+                let _ = tx.send(chunk);
+            }
+            Self::Loopback { tx, stats, .. } => {
+                let (raw_dbfs, has_real_audio) = stats.take_chunk_metrics(chunk.len(), flush_all);
+                let _ = tx.send(LoopbackChunk {
+                    pcm: chunk,
+                    raw_dbfs,
+                    has_real_audio,
+                });
+            }
+        }
+    }
+}
+
 struct Converter {
     job_id: u64,
     channels: usize,
     channel_scale: f32,
     rate: usize,
-    chunks: UnboundedSender<Chunk>,
+    sink: ChunkSink,
     pcm_pending: Vec<u8>,
     output_bytes: usize,
     mode: Mode,
@@ -466,7 +640,7 @@ impl ResamplerState {
         indexing: Option<&Indexing>,
         max_total_frames: usize,
         pcm_pending: &mut Vec<u8>,
-        chunks: &UnboundedSender<Chunk>,
+        sink: &mut ChunkSink,
     ) -> usize {
         let input = InterleavedSlice::new(frames, 1, frames.len())
             .expect("slice holds `frames.len()` mono frames");
@@ -485,7 +659,7 @@ impl ResamplerState {
             .len()
             .min(max_total_frames.saturating_sub(self.emitted_frames));
         self.emitted_frames += take;
-        push_pcm(&valid[..take], pcm_pending, chunks)
+        push_pcm(&valid[..take], pcm_pending, sink)
     }
 }
 
@@ -494,7 +668,7 @@ impl Converter {
         job_id: u64,
         rate: usize,
         channels: u16,
-        chunks: UnboundedSender<Chunk>,
+        sink: ChunkSink,
     ) -> Result<Self, rubato::ResamplerConstructionError> {
         let mode = if rate == SAMPLE_RATE {
             Mode::Passthrough
@@ -520,26 +694,46 @@ impl Converter {
             channels: usize::from(channels),
             channel_scale: 1.0 / f32::from(channels),
             rate,
-            chunks,
+            sink,
             pcm_pending: Vec::with_capacity(CHUNK_BYTES * 2),
             output_bytes: 0,
             mode,
         })
     }
 
-    fn push(&mut self, samples: &[f32]) {
+    fn push(&mut self, samples: &[f32], is_real: bool) {
         match &mut self.mode {
             Mode::Passthrough => {
                 if self.channels == 1 {
-                    self.output_bytes += push_pcm(samples, &mut self.pcm_pending, &self.chunks);
+                    if let ChunkSink::Loopback { stats, .. } = &mut self.sink {
+                        let (sum_sq, peak) = if is_real {
+                            mono_energy(samples)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        stats.record(self.rate, samples.len(), sum_sq, peak, is_real);
+                    }
+                    self.output_bytes += push_pcm(samples, &mut self.pcm_pending, &mut self.sink);
                 } else {
-                    self.pcm_pending.extend(
-                        samples
-                            .chunks_exact(self.channels)
-                            .map(|frame| frame.iter().sum::<f32>() * self.channel_scale)
-                            .flat_map(sample_to_le_bytes),
-                    );
-                    self.output_bytes += drain_pcm(&mut self.pcm_pending, &self.chunks);
+                    let mut sum_sq = 0.0_f64;
+                    let mut peak = 0.0_f32;
+                    let mut frames = 0usize;
+                    let measure = is_real && matches!(self.sink, ChunkSink::Loopback { .. });
+                    for frame in samples.chunks_exact(self.channels) {
+                        let mono = frame.iter().sum::<f32>() * self.channel_scale;
+                        frames += 1;
+                        if measure {
+                            let s = f64::from(mono);
+                            sum_sq += s * s;
+                            peak = peak.max(mono.abs());
+                        }
+                        self.pcm_pending
+                            .extend_from_slice(&sample_to_le_bytes(mono));
+                    }
+                    if let ChunkSink::Loopback { stats, .. } = &mut self.sink {
+                        stats.record(self.rate, frames, sum_sq, peak, is_real);
+                    }
+                    self.output_bytes += drain_pcm(&mut self.pcm_pending, &mut self.sink);
                 }
             }
             Mode::Resample { state, mono } => {
@@ -553,7 +747,16 @@ impl Converter {
                             .map(|frame| frame.iter().sum::<f32>() * self.channel_scale),
                     );
                 }
-                state.total_input_frames += mono.len() - before;
+                let added = mono.len() - before;
+                state.total_input_frames += added;
+                if let ChunkSink::Loopback { stats, .. } = &mut self.sink {
+                    let (sum_sq, peak) = if is_real {
+                        mono_energy(&mono[before..])
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    stats.record(self.rate, added, sum_sq, peak, is_real);
+                }
 
                 while mono.len() >= state.resampler.input_frames_next() {
                     let needed = state.resampler.input_frames_next();
@@ -562,7 +765,7 @@ impl Converter {
                         None,
                         usize::MAX,
                         &mut self.pcm_pending,
-                        &self.chunks,
+                        &mut self.sink,
                     );
                     mono.drain(..needed);
                 }
@@ -586,7 +789,7 @@ impl Converter {
                     Some(&indexing),
                     expected,
                     &mut self.pcm_pending,
-                    &self.chunks,
+                    &mut self.sink,
                 );
                 mono.clear();
             }
@@ -601,20 +804,47 @@ impl Converter {
                     Some(&zero_indexing),
                     expected,
                     &mut self.pcm_pending,
-                    &self.chunks,
+                    &mut self.sink,
                 );
             }
         }
 
         if !self.pcm_pending.is_empty() {
             self.output_bytes += self.pcm_pending.len();
-            let _ = self.chunks.send(self.pcm_pending);
+            self.sink.emit(self.pcm_pending, true);
         }
-        tracing::debug!(
-            job_id = self.job_id,
-            output_bytes = self.output_bytes,
-            "audio capture finished"
-        );
+        match &self.sink {
+            ChunkSink::Mic(_) => {
+                tracing::debug!(
+                    job_id = self.job_id,
+                    output_bytes = self.output_bytes,
+                    "audio capture finished"
+                );
+            }
+            ChunkSink::Loopback {
+                device_name, stats, ..
+            } => {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "session frame counts fit f64 for RMS logging"
+                )]
+                let raw_rms_dbfs = rms_dbfs(stats.total_real_sum_sq, stats.real_frames as f64);
+                let since_last_real_ms = stats
+                    .last_real_at
+                    .map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+                tracing::debug!(
+                    job_id = self.job_id,
+                    device = %device_name,
+                    real_frames = stats.real_frames,
+                    padded_frames = stats.padded_frames,
+                    output_bytes = self.output_bytes,
+                    raw_rms_dbfs,
+                    raw_peak = stats.raw_peak,
+                    since_last_real_ms,
+                    "loopback capture finished"
+                );
+            }
+        }
     }
 }
 
@@ -630,17 +860,17 @@ fn sample_to_le_bytes(sample: f32) -> [u8; 2] {
     ((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).to_le_bytes()
 }
 
-fn push_pcm(samples: &[f32], pcm_pending: &mut Vec<u8>, chunks: &UnboundedSender<Chunk>) -> usize {
+fn push_pcm(samples: &[f32], pcm_pending: &mut Vec<u8>, sink: &mut ChunkSink) -> usize {
     pcm_pending.extend(samples.iter().copied().flat_map(sample_to_le_bytes));
-    drain_pcm(pcm_pending, chunks)
+    drain_pcm(pcm_pending, sink)
 }
 
-fn drain_pcm(pcm_pending: &mut Vec<u8>, chunks: &UnboundedSender<Chunk>) -> usize {
+fn drain_pcm(pcm_pending: &mut Vec<u8>, sink: &mut ChunkSink) -> usize {
     let mut sent = 0;
     while pcm_pending.len() >= CHUNK_BYTES {
         let chunk: Chunk = pcm_pending.drain(..CHUNK_BYTES).collect();
         sent += chunk.len();
-        let _ = chunks.send(chunk);
+        sink.emit(chunk, false);
     }
     sent
 }
@@ -687,8 +917,9 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::{
-        CHUNK_BYTES, Chunk, Converter, Error, LoopbackPad, Mode, RawEvent, Source, SpeechDetector,
-        WAV_HEADER, has_speech, level, run_converter, to_pcm, wav,
+        CHUNK_BYTES, Chunk, ChunkSink, Converter, Error, LoopbackChunk, LoopbackPad, LoopbackStats,
+        Mode, RawEvent, Source, SpeechDetector, WAV_HEADER, dbfs_to_level, has_speech, level,
+        run_converter, to_pcm, wav,
     };
 
     #[test]
@@ -762,6 +993,42 @@ mod tests {
         out
     }
 
+    fn collect_loopback_chunks(
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<LoopbackChunk>,
+    ) -> Vec<LoopbackChunk> {
+        let mut out = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            out.push(chunk);
+        }
+        out
+    }
+
+    fn mic_converter(
+        rate: usize,
+        channels: u16,
+        tx: tokio::sync::mpsc::UnboundedSender<Chunk>,
+    ) -> Converter {
+        Converter::new(1, rate, channels, ChunkSink::Mic(tx)).expect("valid converter")
+    }
+
+    fn loopback_converter(
+        rate: usize,
+        channels: u16,
+        tx: tokio::sync::mpsc::UnboundedSender<LoopbackChunk>,
+    ) -> Converter {
+        Converter::new(
+            1,
+            rate,
+            channels,
+            ChunkSink::Loopback {
+                tx,
+                device_name: "Test Headphones".into(),
+                stats: LoopbackStats::default(),
+            },
+        )
+        .expect("valid loopback converter")
+    }
+
     #[test]
     fn wav_header_describes_the_pcm() {
         let file = wav(&[1, 2, 3, 4]);
@@ -789,10 +1056,10 @@ mod tests {
     #[test]
     fn flushes_90ms_at_48khz() {
         let (tx, rx) = unbounded_channel();
-        let mut converter = Converter::new(1, 48_000, 1, tx).expect("valid converter");
+        let mut converter = mic_converter(48_000, 1, tx);
         let input = sine_wave(48_000, 4_320, 440.0, 0.5);
         for block in input.chunks(480) {
-            converter.push(block);
+            converter.push(block, true);
         }
         converter.finish();
 
@@ -806,14 +1073,14 @@ mod tests {
     #[test]
     fn flushes_199ms_at_48khz_preserving_tail() {
         let (tx, rx) = unbounded_channel();
-        let mut converter = Converter::new(1, 48_000, 2, tx).expect("valid converter");
+        let mut converter = mic_converter(48_000, 2, tx);
         // 100 ms silence followed by 99 ms tone in stereo, verifying downmix and tail flush.
         let mut mono = vec![0.0; 4_800];
         mono.extend(sine_wave(48_000, 4_752, 440.0, 0.5));
         let stereo: Vec<f32> = mono.into_iter().flat_map(|s| [s, s]).collect();
 
         for block in stereo.chunks(960) {
-            converter.push(block);
+            converter.push(block, true);
         }
         converter.finish();
 
@@ -831,13 +1098,13 @@ mod tests {
     #[test]
     fn passthrough_at_16khz_emits_exact_pcm_without_resampling() {
         let (tx, rx) = unbounded_channel();
-        let mut converter = Converter::new(1, 16_000, 1, tx).expect("valid converter");
+        let mut converter = mic_converter(16_000, 1, tx);
         assert!(matches!(converter.mode, Mode::Passthrough));
 
         let input = sine_wave(16_000, 2_000, 440.0, 0.6);
-        converter.push(&input[..500]);
-        converter.push(&input[500..1_600]);
-        converter.push(&input[1_600..]);
+        converter.push(&input[..500], true);
+        converter.push(&input[500..1_600], true);
+        converter.push(&input[1_600..], true);
         converter.finish();
 
         let chunks = collect_chunks(rx);
@@ -854,18 +1121,18 @@ mod tests {
             let mono = sine_wave(rate, frames, 440.0, 0.8);
 
             let (tx, rx) = unbounded_channel();
-            let mut cancel = Converter::new(1, rate, 2, tx).expect("valid converter");
+            let mut cancel = mic_converter(rate, 2, tx);
             let opposite: Vec<f32> = mono.iter().flat_map(|&s| [s, -s]).collect();
-            cancel.push(&opposite);
+            cancel.push(&opposite, true);
             cancel.finish();
             let cancelled = collect_chunks(rx).concat();
             assert_eq!(cancelled.len(), CHUNK_BYTES);
             assert_eq!(peak_pcm_amplitude(&cancelled), 0);
 
             let (tx, rx) = unbounded_channel();
-            let mut single = Converter::new(1, rate, 2, tx).expect("valid converter");
+            let mut single = mic_converter(rate, 2, tx);
             let left_only: Vec<f32> = mono.iter().flat_map(|&s| [s, 0.0]).collect();
-            single.push(&left_only);
+            single.push(&left_only, true);
             single.finish();
             let halved = collect_chunks(rx).concat();
             assert_eq!(halved.len(), CHUNK_BYTES);
@@ -875,9 +1142,9 @@ mod tests {
                 assert_eq!(halved, to_pcm(&expected));
             } else {
                 let (tx, rx) = unbounded_channel();
-                let mut dual = Converter::new(1, rate, 2, tx).expect("valid converter");
+                let mut dual = mic_converter(rate, 2, tx);
                 let both: Vec<f32> = mono.iter().flat_map(|&s| [s, s]).collect();
-                dual.push(&both);
+                dual.push(&both, true);
                 dual.finish();
                 let full = collect_chunks(rx).concat();
 
@@ -895,13 +1162,13 @@ mod tests {
     #[test]
     fn resamples_44100hz_fractional_ratio_and_flushes_tail() {
         let (tx, rx) = unbounded_channel();
-        let mut converter = Converter::new(1, 44_100, 1, tx).expect("valid 44.1 kHz converter");
+        let mut converter = mic_converter(44_100, 1, tx);
         // 100 ms silence + 5,590 frames (~126.8 ms) of tone = 10,000 frames, leaving a partial tail
         // block for finish().
         let mut input = vec![0.0; 4_410];
         input.extend(sine_wave(44_100, 5_590, 440.0, 0.5));
         for block in input.chunks(512) {
-            converter.push(block);
+            converter.push(block, true);
         }
         converter.finish();
 
@@ -921,7 +1188,7 @@ mod tests {
         let (chunks_tx, mut chunks_rx) = unbounded_channel();
         let (raw_tx, raw_rx) = mpsc::channel();
         let (err_tx, err_rx) = mpsc::channel();
-        let converter = Converter::new(1, 16_000, 1, chunks_tx).expect("valid converter");
+        let converter = mic_converter(16_000, 1, chunks_tx);
 
         let worker = std::thread::spawn(move || {
             run_converter(&raw_rx, converter, Source::Microphone, None, move |err| {
@@ -953,7 +1220,7 @@ mod tests {
         let (chunks_tx, mut chunks_rx) = unbounded_channel();
         let (raw_tx, raw_rx) = mpsc::channel();
         let (err_tx, err_rx) = mpsc::channel();
-        let converter = Converter::new(1, 16_000, 1, chunks_tx).expect("valid converter");
+        let converter = mic_converter(16_000, 1, chunks_tx);
 
         let worker = std::thread::spawn(move || {
             run_converter(&raw_rx, converter, Source::Microphone, None, move |err| {
@@ -980,7 +1247,7 @@ mod tests {
 
         let (chunks_tx, chunks_rx) = unbounded_channel();
         let (raw_tx, raw_rx) = mpsc::channel();
-        let converter = Converter::new(1, 48_000, 1, chunks_tx).expect("48 kHz converter");
+        let converter = loopback_converter(48_000, 1, chunks_tx);
         let pad = LoopbackPad {
             chunk_samples: 4_800,
             max_chunks: 3,
@@ -1003,13 +1270,97 @@ mod tests {
         drop(raw_tx);
         worker.join().expect("join worker");
 
-        let chunks = collect_chunks(chunks_rx);
-        // 1 initial silent + 1 audible + 3 padded = 5 × 100 ms chunks (approx, accounting for FFT delay).
+        let chunks = collect_loopback_chunks(chunks_rx);
+        // 1 initial silent + 1 audible + 3 padded = 5 × 100 ms chunks.
         assert!(
             chunks.len() >= 4 && chunks.len() <= 6,
             "expected bounded trailing silence flush, got {} chunks",
             chunks.len()
         );
-        assert!(chunks.iter().any(|c| level(c) > 0.2));
+        // First chunk is real digital silence; second has real audible audio; trailing padded
+        // chunks carry `has_real_audio = false` and `-inf` dBFS.
+        assert!(chunks[0].has_real_audio);
+        assert!(chunks[0].raw_dbfs.is_infinite() && chunks[0].raw_dbfs.is_sign_negative());
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.has_real_audio && c.raw_dbfs > -20.0)
+        );
+        let padded_chunks = chunks.iter().filter(|c| !c.has_real_audio).count();
+        assert!(
+            padded_chunks >= 2,
+            "expected trailing padded chunks with has_real_audio=false, got {chunks:?}"
+        );
+    }
+
+    #[test]
+    fn loopback_raw_dbfs_distinguishes_silence_hiss_quiet_and_normal_levels() {
+        for (rate, channels) in [(16_000, 1), (16_000, 2), (48_000, 2)] {
+            let (tx, rx) = unbounded_channel();
+            let mut converter = loopback_converter(rate, channels, tx);
+            let frames = rate / 10;
+            // Sine peak = 10^(target_dbfs/20) * sqrt(2) gives exact `target_dbfs` RMS.
+            let cases: &[(Option<f32>, f32)] = &[
+                (None, 0.0),
+                (
+                    Some(-80.0),
+                    10_f32.powf(-80.0 / 20.0) * std::f32::consts::SQRT_2,
+                ),
+                (
+                    Some(-55.0),
+                    10_f32.powf(-55.0 / 20.0) * std::f32::consts::SQRT_2,
+                ),
+                (
+                    Some(-45.0),
+                    10_f32.powf(-45.0 / 20.0) * std::f32::consts::SQRT_2,
+                ),
+                (
+                    Some(-20.0),
+                    10_f32.powf(-20.0 / 20.0) * std::f32::consts::SQRT_2,
+                ),
+            ];
+            for &(_, amp) in cases {
+                let mono = if amp == 0.0 {
+                    vec![0.0; frames]
+                } else {
+                    sine_wave(rate, frames, 440.0, amp)
+                };
+                let interleaved: Vec<f32> = if channels == 1 {
+                    mono
+                } else {
+                    mono.into_iter().flat_map(|s| [s, s]).collect()
+                };
+                converter.push(&interleaved, true);
+            }
+            // Append one 100 ms inserted padding block and confirm it reports has_real_audio=false.
+            converter.push(&vec![0.0; frames * usize::from(channels)], false);
+            converter.finish();
+
+            let chunks = collect_loopback_chunks(rx);
+            assert_eq!(chunks.len(), cases.len() + 1, "rate={rate}, ch={channels}");
+            for (idx, &(expected_db, _)) in cases.iter().enumerate() {
+                let chunk = &chunks[idx];
+                assert!(chunk.has_real_audio, "case {idx} must be real");
+                match expected_db {
+                    None => assert!(
+                        chunk.raw_dbfs == f32::NEG_INFINITY,
+                        "expected -inf for digital silence, got {}",
+                        chunk.raw_dbfs
+                    ),
+                    Some(target) => assert!(
+                        (chunk.raw_dbfs - target).abs() < 0.25,
+                        "rate={rate} ch={channels} case {idx}: expected {target} dBFS, got {}",
+                        chunk.raw_dbfs
+                    ),
+                }
+            }
+            let padded = chunks.last().expect("padded chunk");
+            assert!(!padded.has_real_audio);
+            assert_eq!(padded.raw_dbfs, f32::NEG_INFINITY);
+        }
+        assert_eq!(dbfs_to_level(f32::NEG_INFINITY), 0.0);
+        assert_eq!(dbfs_to_level(-55.0), 0.0);
+        assert!((dbfs_to_level(-47.5) - 0.05).abs() < 1e-5);
+        assert!((dbfs_to_level(0.0) - 1.0).abs() < 1e-5);
     }
 }
