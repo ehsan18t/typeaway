@@ -1,15 +1,19 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{fs, io};
 
 use directories::ProjectDirs;
 use gpui_kit::{App, BorrowAppContext as _, Global};
 use keytap::Key;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::history::{Retention, SaveAudio};
 use crate::hotkeys::Shortcut;
 use crate::keys::ApiKey;
 use crate::provider;
+
+/// Live captions ship on Windows first (WASAPI loopback); Linux loopback is M2.
+pub const LIVE_CAPTIONS_SUPPORTED: bool = cfg!(windows);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -47,6 +51,124 @@ impl Overlay {
     }
 }
 
+/// Maximum duration a live captions session can run before stopping automatically.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptionsMaxDuration {
+    Minutes30,
+    #[default]
+    Hour1,
+    Hours2,
+    Hours4,
+}
+
+impl CaptionsMaxDuration {
+    pub const ALL: [Self; 4] = [Self::Minutes30, Self::Hour1, Self::Hours2, Self::Hours4];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minutes30 => "30 minutes",
+            Self::Hour1 => "1 hour",
+            Self::Hours2 => "2 hours",
+            Self::Hours4 => "4 hours",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Minutes30 => "30m",
+            Self::Hour1 => "1h",
+            Self::Hours2 => "2h",
+            Self::Hours4 => "4h",
+        }
+    }
+
+    pub fn duration(self) -> Duration {
+        match self {
+            Self::Minutes30 => Duration::from_mins(30),
+            Self::Hour1 => Duration::from_hours(1),
+            Self::Hours2 => Duration::from_hours(2),
+            Self::Hours4 => Duration::from_hours(4),
+        }
+    }
+}
+
+/// How long system audio can stay silent before live captions automatically stop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SilenceTimeout {
+    #[default]
+    Minutes5,
+    Minutes15,
+    Off,
+}
+
+impl SilenceTimeout {
+    pub const ALL: [Self; 3] = [Self::Minutes5, Self::Minutes15, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minutes5 => "5 minutes",
+            Self::Minutes15 => "15 minutes",
+            Self::Off => "Never",
+        }
+    }
+
+    pub fn duration(self) -> Option<Duration> {
+        match self {
+            Self::Minutes5 => Some(Duration::from_mins(5)),
+            Self::Minutes15 => Some(Duration::from_mins(15)),
+            Self::Off => None,
+        }
+    }
+}
+
+mod optional_shortcut {
+    use super::{Deserialize, Deserializer, Key, Serialize, Serializer, Shortcut};
+
+    /// Serializes `None` explicitly as `[]` so clearing the shortcut survives restarts in TOML.
+    #[allow(
+        clippy::ref_option,
+        reason = "serde serialize_with passes &FieldType, which is &Option<Shortcut>"
+    )]
+    pub fn serialize<S: Serializer>(
+        shortcut: &Option<Shortcut>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match shortcut {
+            Some(shortcut) => shortcut.serialize(serializer),
+            None => Vec::<Key>::new().serialize(serializer),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Shortcut>, D::Error> {
+        let keys = Vec::<Key>::deserialize(deserializer)?;
+        if keys.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Shortcut::from(keys)))
+        }
+    }
+}
+
+fn default_captions_keys() -> Option<Shortcut> {
+    LIVE_CAPTIONS_SUPPORTED.then(|| {
+        Shortcut::new([Key::ControlLeft, Key::AltLeft, Key::K])
+            .expect("Ctrl+Alt+K is a valid shortcut")
+    })
+}
+
+#[allow(
+    clippy::ref_option,
+    reason = "serde skip_serializing_if passes &FieldType, which is &Option<Shortcut>"
+)]
+fn skip_captions_keys(_: &Option<Shortcut>) -> bool {
+    // On platforms without live captions, don't write `captions_keys = []` so M2 can supply the default.
+    !LIVE_CAPTIONS_SUPPORTED
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(from = "RawConfig")]
 #[allow(clippy::struct_excessive_bools, reason = "flat TOML settings toggles")]
@@ -57,12 +179,24 @@ pub struct Config {
     pub model: String,
     pub hold_keys: Shortcut,
     pub toggle_keys: Shortcut,
+    #[serde(with = "optional_shortcut", skip_serializing_if = "skip_captions_keys")]
+    pub captions_keys: Option<Shortcut>,
     pub smart: bool,
     /// BCP-47 language codes, or empty for automatic detection.
     pub languages: Vec<String>,
     /// Comma-separated terms Gemini should recognise.
     pub vocabulary: String,
     pub free_tier: bool,
+    /// Target language code for translated live captions, or `None` for original language.
+    pub captions_translate_to: Option<String>,
+    /// Translation model id, or empty for the provider's default.
+    pub translate_model: String,
+    pub captions_max_duration: CaptionsMaxDuration,
+    pub captions_silence_timeout: SilenceTimeout,
+    /// Saved physical screen position `(x, y)` of the live captions window.
+    pub captions_position: Option<(i32, i32)>,
+    /// Whether the user confirmed sending meeting audio on a free-tier key.
+    pub captions_free_tier_acknowledged: bool,
     /// Device id from `audio::microphones`, or empty for the system default.
     pub microphone: String,
     pub overlay: Overlay,
@@ -86,11 +220,19 @@ struct RawConfig {
     model: String,
     hold_keys: Shortcut,
     toggle_keys: Shortcut,
+    #[serde(with = "optional_shortcut")]
+    captions_keys: Option<Shortcut>,
     smart: bool,
     languages: Option<Vec<String>>,
     language: Option<String>,
     vocabulary: String,
     free_tier: bool,
+    captions_translate_to: Option<String>,
+    translate_model: String,
+    captions_max_duration: CaptionsMaxDuration,
+    captions_silence_timeout: SilenceTimeout,
+    captions_position: Option<(i32, i32)>,
+    captions_free_tier_acknowledged: bool,
     microphone: String,
     overlay: Overlay,
     keep_history: bool,
@@ -107,11 +249,18 @@ impl Default for RawConfig {
             model: d.model,
             hold_keys: d.hold_keys,
             toggle_keys: d.toggle_keys,
+            captions_keys: d.captions_keys,
             smart: d.smart,
             languages: None,
             language: None,
             vocabulary: d.vocabulary,
             free_tier: d.free_tier,
+            captions_translate_to: d.captions_translate_to,
+            translate_model: d.translate_model,
+            captions_max_duration: d.captions_max_duration,
+            captions_silence_timeout: d.captions_silence_timeout,
+            captions_position: d.captions_position,
+            captions_free_tier_acknowledged: d.captions_free_tier_acknowledged,
             microphone: d.microphone,
             overlay: d.overlay,
             keep_history: d.keep_history,
@@ -133,15 +282,32 @@ impl From<RawConfig> for Config {
                 .into_iter()
                 .collect(),
         };
+        let captions_keys = if LIVE_CAPTIONS_SUPPORTED {
+            raw.captions_keys
+                .filter(|k| *k != raw.hold_keys && *k != raw.toggle_keys)
+        } else {
+            None
+        };
+        let captions_translate_to = raw
+            .captions_translate_to
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Self {
             provider: raw.provider,
             model: raw.model,
             hold_keys: raw.hold_keys,
             toggle_keys: raw.toggle_keys,
+            captions_keys,
             smart: raw.smart,
             languages,
             vocabulary: raw.vocabulary,
             free_tier: raw.free_tier,
+            captions_translate_to,
+            translate_model: raw.translate_model,
+            captions_max_duration: raw.captions_max_duration,
+            captions_silence_timeout: raw.captions_silence_timeout,
+            captions_position: raw.captions_position,
+            captions_free_tier_acknowledged: raw.captions_free_tier_acknowledged,
             microphone: raw.microphone,
             overlay: raw.overlay,
             keep_history: raw.keep_history,
@@ -162,10 +328,17 @@ impl Default for Config {
                 .expect("Ctrl+Win is a valid shortcut"),
             toggle_keys: Shortcut::new([Key::ControlLeft, Key::AltLeft, Key::J])
                 .expect("Ctrl+Alt+J is a valid shortcut"),
+            captions_keys: default_captions_keys(),
             smart: true,
             languages: Vec::new(),
             vocabulary: String::new(),
             free_tier: true,
+            captions_translate_to: None,
+            translate_model: String::new(),
+            captions_max_duration: CaptionsMaxDuration::default(),
+            captions_silence_timeout: SilenceTimeout::default(),
+            captions_position: None,
+            captions_free_tier_acknowledged: false,
             microphone: String::new(),
             overlay: Overlay::default(),
             keep_history: true,
@@ -367,5 +540,25 @@ mod tests {
         let encoded = toml::to_string(&enabled).expect("serializes");
         let decoded: Config = toml::from_str(&encoded).expect("deserializes");
         assert!(decoded.debug_logging);
+    }
+
+    #[test]
+    fn cleared_captions_shortcut_persists_and_clash_clears_on_load() {
+        let cleared = Config {
+            captions_keys: None,
+            ..Config::default()
+        };
+        let encoded = toml::to_string(&cleared).expect("serializes");
+        if super::LIVE_CAPTIONS_SUPPORTED {
+            assert!(encoded.contains("captions_keys = []"), "got:\n{encoded}");
+            let reloaded: Config = toml::from_str(&encoded).expect("reloads cleared");
+            assert_eq!(reloaded.captions_keys, None);
+        }
+
+        // An upgraded config whose dictation toggle already uses Ctrl+Alt+K must not break dictation.
+        let clashing: Config =
+            toml::from_str("toggle_keys = [\"ControlLeft\", \"AltLeft\", \"K\"]\n")
+                .expect("loads clashing upgrade");
+        assert_eq!(clashing.captions_keys, None);
     }
 }

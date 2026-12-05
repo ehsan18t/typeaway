@@ -1,10 +1,10 @@
 # Typeaway — Spec
 
-> Draft v4 · 2026-12-04 · Facts, model IDs and versions were checked against official docs on this
+> Draft v5 · 2026-12-05 · Facts, model IDs and versions were checked against official docs on this
 > date (sources at the end).
 >
-> A small tray app for Windows and Linux. Hold a key and speak. A remote speech API turns it into
-> text, and the text is pasted where your cursor is.
+> A small tray app for Windows and Linux. Hold a key to dictate at your cursor, or toggle live
+> captions to follow system audio in real time.
 
 ---
 
@@ -29,8 +29,11 @@
    app window on **Home** (showing the provider, model, free/paid tier badge, and an **Add API
    key** button), while Settings shows a warning banner at the top of the Speech service page
    whenever a key is marked free.
-6. **Connected only while talking.** The WebSocket opens when a session starts and closes when it
-   ends. Sessions are capped at 10 minutes, which is also the API's limit.
+6. **Connected only while active.** The WebSocket opens when dictation or live captions start and
+   closes when they stop. Dictation sessions are capped at 10 minutes (the API's per-connection
+   limit). Live captions roll over cleanly across the 10-minute WebSocket boundary and are bounded
+   by a configurable max session duration (default 1 hour) and auto-stop after continuous silence
+   (default 5 minutes).
 7. **Native UI only.** No WebView. The UI is drawn natively in Rust.
 
 ---
@@ -42,13 +45,14 @@
 |---|------|-----------|
 | M0 | **Spike** (1 week): GPUI tray app with overlay pill + global hotkey + paste on Windows, X11, GNOME Wayland, KDE Wayland | Each platform's hotkey, paste and overlay approach is confirmed or replaced |
 | M1 | **MVP on Windows + Linux X11**: push-to-talk and toggle, Gemini live transcription, key storage, tray, overlay, errors, retry / paste-last | Usable every day on Windows and X11 |
-| M2 | **Wayland**: CLI trigger first, then the GlobalShortcuts portal, plus Wayland paste tools | Works on current GNOME and KDE, with limits documented |
+| M1b | **Live captions (Windows)**: WASAPI system audio loopback, auto-VAD streaming & live translation with sequential WebSocket rollover, spacious 3–4 line draggable caption overlay, max duration & silence guardrails, saved transcript | Live subtitles work continuously across multi-hour meetings on Windows |
+| M2 | **Linux & Wayland**: X11 verification, Wayland GlobalShortcuts portal & paste tools, Linux PipeWire/PulseAudio loopback (restoring default `Ctrl+Alt+K` captions shortcut on Linux) | Works on current GNOME and KDE, with limits documented |
 | M3 | **Translate-to-type + second provider** (OpenAI-compatible batch endpoint) | Both work end to end |
 | M4 | **Ship**: installers, code signing, autostart, first-run setup | Installable release |
 
 ### Not doing
-Local recognition, macOS (for now), mobile, file or meeting transcription, voice commands that
-control the OS, playing translated audio, cloud sync, telemetry.
+Local recognition, macOS (for now), mobile, pre-recorded file transcription, speaker diarization,
+voice commands that control the OS, playing translated audio, cloud sync, telemetry.
 
 ---
 
@@ -100,19 +104,25 @@ doesn't work on Linux), **Slint / iced** (no advantage here over gpui-kit's comp
 
 | Use | Model ID | API | Notes |
 |---|---|---|---|
-| Dictation, text as you speak | `gemini-3.5-transcribe-live` | Live API, WebSocket (`BidiGenerateContent`, `v1beta`) | GA. Input: raw 16-bit PCM, 16 kHz, mono, little-endian (`audio/pcm;rate=16000`), sent in ~100 ms chunks. Interim text arrives in `interimInputTranscription`, final text in `inputTranscription`. Up to 10 minutes of streaming per session. |
+| Dictation & live captions | `gemini-3.5-transcribe-live` | Live API, WebSocket (`BidiGenerateContent`, `v1beta`) | GA. Input: raw 16-bit PCM, 16 kHz, mono, little-endian (`audio/pcm;rate=16000`), sent in ~100 ms chunks. Interim text arrives in `interimInputTranscription`, final text in `inputTranscription`. Up to 10 minutes of streaming per WebSocket connection (server sends `GoAway` ~60 s before closing). |
 | Dictation (default) | `gemini-3.5-transcribe` | `POST /v1beta/models/{model}:generateContent`, key in `x-goog-api-key` | Stable. The whole recording is sent as inline `audio/wav` once the user stops. Settings go in `generationConfig.audioTranscriptionConfig` (`mode`, `languageCodes`, `customVocabulary`), the same as the Live model's. 7 s of speech took about 5 s. |
 | Dictation, other models | `gemini-3.5-flash-lite`, `gemini-3.6-flash`, `gemini-3.8-flash` | `generateContent` with a transcription prompt | Stable general models. Smart/verbatim, language and vocabulary go in the prompt, and `thinkingConfig.thinkingLevel` is set to their lowest level. Flash-Lite took about 4 s for the same 7 s clip, while the Flash models took 45-50 s even at their lowest level, so Settings labels them slow. |
-| Translate-to-type | `gemini-4-live-translate` | Live API, WebSocket | Stable, released 2026-12-02. Speech-to-speech: it always produces translated audio. We turn on `outputAudioTranscription` and use only the text. Target language: `translationConfig.targetLanguageCode`. Source language is detected automatically. |
+| Translate-to-type & translated live captions | `gemini-4-live-translate` | Live API, WebSocket | Stable, released 2026-12-02. Speech-to-speech across 70+ languages (including Arabic, Bengali, English) with automatic source detection and code-switching support. Config goes in `setup.generationConfig.translationConfig` (`targetLanguageCode`, `echoTargetLanguage: true`) alongside `outputAudioTranscription: {}`. `outputTranscription` arrives as incremental text chunks (we discard `modelTurn` audio). |
 
 Features we get from the API instead of building them:
 - **Cleanup:** `inputAudioTranscription.mode = "SMART"` removes filler words and false starts,
   handles self-corrections, and formats punctuation, numbers, dates and lists. The default is
   `VERBATIM`.
 - **Custom vocabulary:** `customVocabulary`, up to 1,000 terms (best around 100).
-- **Language:** `languageCodes` hint, or leave empty for auto-detect.
+- **Languages:** `languageCodes` accepts one or more BCP-47 codes (e.g. `["bn-BD", "en-US"]` for
+  mixed-language / code-switching speech), or empty (`[]`) for automatic detection across 85+
+  languages. Settings uses `gpui-kit`'s searchable multi-select `Combobox` with an explicit
+  **Auto-detect** option at the top (default; selecting any language deselects Auto-detect, and
+  clicking Auto-detect or clearing all languages restores Auto-detect).
 - **Push-to-talk:** turn off automatic voice detection and send `activityStart` / `activityEnd`
   on key down / key up.
+- **Continuous live captions:** leave server-side automatic voice activity detection (VAD) enabled
+  so the model filters silence and commits finalized utterances whenever a speaker pauses.
 
 Details that shape the design:
 - In SMART mode, each `inputTranscription` message is the **whole session's text so far**, which
@@ -124,10 +134,25 @@ Details that shape the design:
   always came last. We finish on `ACTIVITY_END`. Waiting for `turnComplete` hangs until the server
   closes the session about 60 s later with "The operation was aborted."
 - **SMART mode on silence** returns a chatbot-style reply ("I'm ready to help! …") as the final
-  transcript, with no interim transcript before it. Real speech always produced interim text
-  first, in both modes, so a final transcript only counts once interim text was heard.
+  transcript, with no interim transcript before it. However, short real dictations (≤ ~1.4 s) can
+  also finish before Gemini sends its first interim text, so a SMART final transcript is accepted
+  whenever **either** interim text arrived **or** the recording contains speech (`audio::has_speech`,
+  at least ~200 ms above the speech volume threshold). Live captions in SMART mode reuse the same
+  check so short meeting remarks aren't dropped.
 - **Inline payload limit:** Gemini `generateContent` accepts up to 100 MB inline payloads, so a
   10-minute 16 kHz mono WAV (~19 MB, ~26 MB base64) fits inline without a separate file upload.
+- **Sequential WebSocket rollover (>10 min live captions):** `gemini-3.5-transcribe-live` caps each
+  WebSocket at 10 minutes and sends `GoAway` ~60 s before closing. Rather than keeping two live
+  sockets open at once, `gemini.rs` uses a 9-minute rollover constant (plus `GoAway`) with a hard
+  deadline reserving ~2 s for drain (`min(now + 30 s, go_away_deadline - 2 s)`): wait for the next
+  natural boundary (`ACTIVITY_END` for transcribe, `turnComplete`/`generationComplete` or ~700 ms
+  silence for translate) or until that hard deadline hits, send `audioStreamEnd: true`, drain final
+  text for ~1 s, buffer only chunks arriving *after* `audioStreamEnd` (so nothing is captioned
+  twice), close the socket, and open a fresh socket replaying that buffer. On unexpected transient
+  drops, commit the last non-empty interim text so half-finished sentences aren't lost, then buffer
+  chunks arriving during backoff/reconnect (capped at ~10 s; show a notice if audio had to be
+  skipped so failures are never silent). Permanent `1008` policy rejections fail fast instead of
+  looping. Keeps max concurrent Live sessions at 2 even while dictating during captions.
 - Translate output includes audio we throw away but still pay for on the paid tier. Paid prices
   listed per minute: translate about $0.037, transcribe-live about $0.009. All five dictation
   models (and `gemini-4-live-translate`) are listed as free of charge on the free tier.
@@ -143,7 +168,82 @@ for apps that hand a developer's key to clients, so we don't need them.
 - **Hold to talk:** hold the hotkey, speak, release. Text is pasted.
 - **Toggle:** press once to start, press again to stop.
 - **Translate:** either of the above, using the translate model and target language.
-- **Cancel:** `Esc` during a session discards it.
+- **Live captions:** tap a dedicated toggle hotkey (default `Ctrl+Alt+K`, optional & configurable;
+  left unset on upgrade if it collides with existing dictation shortcuts) to capture system audio
+  and display rolling live subtitles on screen without pasting. Tap again to stop.
+- **Cancel:** `Esc` during a dictation session discards it.
+
+### Live captions
+- **Audio source:** system output loopback (captures what others say through speakers/headphones,
+  not the local microphone). When loopback callbacks pause during silence (observed on Windows
+  WASAPI), feed up to ~1.5 s of zero frames through the resampler (`Converter`) at 100 ms intervals
+  so buffered tail samples flush and server-side VAD commits the final utterance. When the default
+  output device changes mid-meeting (e.g. headphones plugged/unplugged), `cpal` reports
+  `StreamInvalidated` once Windows has promoted the new default, and Typeaway immediately reopens
+  loopback on the new default device.
+- **Model & translation:**
+  - **Original language (default, `Translate to = Off`):** always uses `gemini-3.5-transcribe-live`
+    in `SMART` mode with automatic VAD and the user's selected `languageCodes` + vocabulary,
+    independent of whichever batch or live model is picked for dictation.
+  - **Translate to [language]:** searchable single-select `Combobox` (`Off` plus Gemini Live
+    Translate's distinct 70+ target languages). When a target language is chosen, live captions use
+    the selected **Translation model** (`responseModalities: ["AUDIO"]`,
+    `generationConfig.translationConfig` with `echoTargetLanguage: true`, and
+    `outputAudioTranscription: {}`; returned audio is discarded) so mixed-language meetings (e.g.
+    Arabic + Bengali + English) stream cleanly in one target language.
+  - **Translation model:** selectable dropdown backed by the provider's translation model list so
+    future translation models can be added with one entry. Currently ships with **Gemini 4 Live
+    Translate** (`gemini-4-live-translate`) as the default and sole option.
+- **Caption overlay:** a dedicated, reusable floating window (kept hidden when off, like the pill,
+  so GPUI doesn't leak memory):
+  - Spacious and readable: ~`800 px` wide (capped to ~75% of display width on smaller screens),
+    tall enough for **3–4 wrapped lines minimum** (~`150–170 px` tall, `15–16 px` text, generous
+    line height and padding) so context isn't lost during fast conversation.
+  - Finalized lines appear in `#F3EEE4` above the softer in-progress live line with the orange
+    caret, anchored to the bottom so older lines scroll upward smoothly (clearing interim on each
+    finalization so finished text never renders twice).
+  - A slim status strip shows the live waveform/dot, optional translation target badge, elapsed/max
+    timer (e.g. `24m / 1h`), and a quiet stop-shortcut hint.
+  - Opens without stealing focus (`SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` / `MA_NOACTIVATE` on
+    Windows) and uses GPUI's native `WindowControlArea::Drag` (`HTCAPTION`) so Windows handles
+    multi-monitor and mixed-DPI dragging natively; `observe_window_bounds` persists the physical
+    position (clamped to the nearest connected monitor's work area on restore).
+- **Coexistence with dictation:** live captions run in their own independent state/controller
+  separate from dictation, so holding `Ctrl+Win` to dictate a chat reply still works while captions
+  are running (when the caption box overlaps bottom-center, the dictation pill repositions cleanly
+  above it). `Esc` only cancels an active dictation and never stops live captions.
+- **Transcript saving:** when stopped (including on Quit or fatal error), any non-empty session
+  transcript is saved in History with `kind = Captions` (when History is enabled) so it can be
+  searched and copied. `Captions` entries carry a quiet `Captions` label in History, are **excluded
+  from Home's Recent list, failed-dictation retry banner, and dictation scoreboard**, and never
+  save audio recordings.
+- **Setting changes while running:** changing the provider, **Translate to**, or (while
+  translating) the **Translation model** restarts live captions immediately in the new mode while
+  preserving the current session's transcript and elapsed timer. Changes to **Languages**,
+  **Vocabulary**, or the API key apply at the next session (clearing the API key stops captions
+  immediately).
+- **Ordered stop, quit, and mode-switch drain:** stopping, quitting, or restarting for a mode
+  switch drops the loopback `Recorder` first (flushing residual PCM into the channel and closing
+  it), lets the stream task consume remaining PCM, send `audioStreamEnd: true`, and drain the final
+  server response (~1 s timeout), and commits/saves (or carries forward) that final text before
+  quitting or starting the replacement session.
+- **Guardrails (Settings):**
+  - **Max session duration:** `30 min`, `1 hour` (default), `2 hours`, or `4 hours`. Shows a
+    1-minute warning before stopping cleanly and closing the WebSocket.
+  - **Auto-stop after silence:** `5 min` (default), `15 min`, or `Off`, tracked by **wall-clock
+    time** since the last audible chunk (`audio::level > 0.05`, avoiding low-level hum) because
+    WASAPI loopback pauses callbacks during silence.
+  - **Free-tier consent warning:** because live captions send *other people's* voices to Google,
+    starting live captions takes the current API key and checks free-tier consent once at start:
+    while `free_tier` is on and unacknowledged, it does not connect yet — it opens the app window
+    directly to **Settings → Captions** showing the free-tier notice and a **Start live captions**
+    confirmation button. Reset the acknowledgement whenever a new API key is committed.
+  - **Platform visibility:** until M2 adds Linux loopback, a single platform flag hides the Live
+    captions UI (Captions settings page, shortcut recorder, tray controls) on Linux and loads
+    `captions_keys` as `None` there so Linux users never hit hidden shortcut clashes or dead
+    controls.
+  - Tray icon shows an active state while live captions are running, and idle working-set memory
+    trimming is suppressed while captions are active.
 
 ### Session flow
 `Idle → Recording (mic open, streaming) → Finishing (wait for final text) → Pasting → Idle`.
@@ -160,14 +260,18 @@ Any failure goes to `Error`. The overlay shows the message, and the recording is
   click the tray icon to retry). It must never take focus, or the paste lands in the wrong place.
 - **Sounds:** short start, stop and error sounds, on by default.
 - **Tray:** the app icon. Left click opens the window; right click opens the app's own menu
-  rising from the pointer, as Windows places one, drawn in its colours: Open Typeaway, Microphone › and Model › (hovering either opens
-  its list beside the menu, always on its right (near the screen's edge the whole menu moves left to make room), the one in use ticked; a list longer than eight scrolls), a Free tier
-  key switch, and Quit. The menu and its list share one transparent window, because a second
-  window would take focus and close the first; a click on the empty part closes it. It closes when anything else is clicked
+  rising from the pointer, as Windows places one, drawn in its colours: Open Typeaway, a **Live
+  captions** switch, Microphone ›, Model ›, and Translate › (hovering opens its list beside the
+  menu, always on its right — near the screen's edge the whole menu moves left to make room — the
+  one in use ticked; a list longer than eight scrolls; Translate › offers `Off` and quick target
+  languages, with the full searchable list in Settings), a Free tier key switch, and Quit. The
+  menu and its list share one transparent window, because a second window would take focus and
+  close the first; a click on the empty part closes it. It closes when anything else is clicked
   or on Esc. The microphones are listed afresh as it opens. Windows' own menus can only be grey
   in the system font, so this replaces it there; Linux reports no tray clicks and keeps the
-  system menu with the same items as submenus. While the newest dictation failed and its recording is saved, the icon's cursor becomes an
-  orange dot and the tooltip says a dictation is waiting.
+  system menu with the same items as submenus. While live captions are active, the tray icon shows
+  an active state; while the newest dictation failed and its recording is saved, the icon's cursor
+  becomes an orange dot and the tooltip says a dictation is waiting.
 
 ### App window
 One window, created the first time it opens and then reused: closing or minimizing hides it in the
@@ -191,15 +295,16 @@ level).
   meet the shortcut (lit keycaps, Change shortcut), and try it in a box on the page (Done, or
   Skip).
 - **History:** search (Ctrl+F from anywhere in the window) and a ⋯ menu with Clear all
-  dictations, then every kept dictation by day on hairline-separated rows. Clicking one copies it ("Copied"
+  history, then every kept dictation and caption transcript by day on hairline-separated rows. Clicking one copies it ("Copied"
   shows for a moment); long ones fold to two lines with Show all. Copy and Remove show on
   hover; a failed one keeps its Retry visible. With history off it says so, with a switch to
   turn it on. Usage totals are kept even with history off, as numbers only.
 - **Settings:** a slim menu, General first (start with Windows, what shows while you talk;
   diagnostics), then Speech (provider, model, key, free tier with a one-line note on what it
-  means; smart formatting, language, vocabulary), Input (shortcuts, microphone), History (keep
-  dictations, save recordings, how long, open folder, clear). Rows sit on soft panels, without
-  outlines or a search box. Still to add: paste method.
+  means; smart formatting, searchable multi-select languages, vocabulary), Captions (translate-to
+  language, translation model, max duration, silence timeout), Input (shortcuts, microphone),
+  History (keep dictations, save recordings, how long, open folder, clear). Rows sit on soft
+  panels, without outlines or a search box. Still to add: paste method.
 - **Theme:** always dark, `assets/theme.json` on top of gpui-kit's dark defaults, in the icon's
   colours: ink background, warm off-white text, and its orange-red only for the main action,
   focus, the text caret and errors.
@@ -213,6 +318,7 @@ level).
 | Global hotkey (press + release) | `keytap`: an observe-only `WH_KEYBOARD_LL` hook on its own thread. Keys are never blocked, so none can get stuck, and modifier-only shortcuts like Ctrl+Win work. While a shortcut with Win fires, an unassigned key (0xE8, AutoHotkey's menu mask) is sent so releasing Win doesn't open the Start menu. The shortcut also reaches the focused app. | `keytap` reads `/dev/input` (evdev), so X11 and Wayland behave the same. Needs read access to keyboard devices: a udev `uaccess` rule in the package (M4), or the `input` group. Without it Settings shows keytap's error. Flatpak can't see `/dev/input`; it would need the GlobalShortcuts portal. Whether GNOME/KDE open their overview on Super release is still to check. | same as X11 |
 | Paste | Clipboard (`arboard`) + `Ctrl+V` via `enigo` | Same, with a `Shift+Insert` option for terminals | Clipboard + paste key via the first tool that works: `wtype` → `dotool` → `ydotool`; then `enigo`'s experimental libei backend; else leave the text on the clipboard and notify. |
 | Clipboard | `arboard` | `arboard` | `arboard` with `wayland-data-control`. It needs the compositor's data-control protocol, which **GNOME/Mutter doesn't provide** as far as we could find. Check in M0. |
+| System audio (loopback) | `cpal` WASAPI loopback: open an input stream on `default_output_device()` using `default_output_config()` (`AUDCLNT_STREAMFLAGS_LOOPBACK` is enabled automatically). | Deferred to M2 (PipeWire sink capture / PulseAudio `.monitor` source, filtering sinks out of `microphones()`). | Deferred to M2 |
 | Overlay | `WindowKind::PopUp`, `focus: false`, transparent | `WindowKind::PopUp` (override-redirect) | `WindowKind::LayerShell` (Overlay layer, no keyboard) on KDE/wlroots. **GNOME: overlay off**; tray icon and sounds still show state. |
 | Tray | `tray-icon`, created on GPUI's main thread | `tray-icon` with `ksni` feature (D-Bus on its own thread; no GTK needed) | same as X11 (GNOME needs the AppIndicator extension to show tray icons) |
 | Known limits | Can't paste into apps running as administrator, and hotkeys don't fire while one is focused. Detect this and say so. | — | Paste tools may need installing and setup (e.g. the `ydotool` service). Document per desktop. |
@@ -243,7 +349,10 @@ level).
 | Network | "Can't reach Gemini" | Retry |
 | Session hit 10 min | "Session limit reached" | Text so far is pasted |
 | Microphone | "Microphone unavailable: reason" | Pick another device |
-| Nothing heard | "Didn't catch anything" | — |
+| System audio (loopback) | "System audio unavailable: reason" | Check output device |
+| Live captions max duration | "Live captions stopped after N h" | Adjust max duration in Settings or start again |
+| Live captions silence timeout | "Live captions stopped after silence" | Start again when audio resumes |
+| Nothing heard | "Didn't catch anything" | Saved as a failed dictation for Retry when speech was audible; silent taps just show the message |
 | Can't paste (admin window, no tool) | "Couldn't paste here — text copied" | Paste manually |
 | Window changed | "Window changed — text copied" | Paste manually |
 
@@ -273,7 +382,7 @@ dictation is retried from there.
 | HTTP (batch transcription) | `reqwest` (`rustls-no-provider`, `json`), sharing `rustls` (`ring`) installed in `main` | `0.13` / `0.23` |
 | Payload encoding | `base64` | `0.22` |
 | Channels between threads | `tokio::sync::mpsc` (works from any thread, awaited by GPUI) | — |
-| Microphone | `cpal` | `0.18` |
+| Microphone & system loopback | `cpal` (Windows WASAPI loopback built in; Linux loopback deferred to M2) | `0.18` |
 | Resample to 16 kHz | `rubato` | `5` |
 | Sounds | `rodio` | planned (not yet in `Cargo.toml`) |
 | Settings file | `serde` + `toml` + `directories` | `1` / `1` / `6` |
@@ -298,7 +407,7 @@ Notes:
 main thread    GPUI (settings window, pill) + tray-icon + session controller
 tokio thread   Gemini WebSocket, HTTP (one worker)
 keytap thread  keyboard hook; a small thread turns its events into hold/toggle/cancel inputs
-cpal thread    mic callback → downmix → rubato → 100 ms PCM chunks over an unbounded mpsc channel
+cpal thread    mic/loopback callback → raw samples → `audio-convert`/`audio-loopback` thread (downmix → rubato → 100 ms PCM chunks) over an unbounded mpsc channel
 short threads  paste (waits for modifier release, then restores the clipboard)
 ```
 The session controller owns all state and lives on the GPUI thread; hotkey, tray and network events
@@ -319,8 +428,10 @@ src/
   paste.rs       clipboard + paste
   keys.rs        keyring-core store and ApiKey
   config.rs      serde + toml settings file
-  pill.rs        overlay window
-  history.rs     history folder: dictations, WAV recordings, usage totals
+  languages.rs   built-in BCP-47 language list for searchable pickers
+  pill.rs        dictation overlay window
+  captions.rs    live captions floating window (3-4 lines, draggable)
+  history.rs     history folder: dictations, caption transcripts, WAV recordings, usage totals
   autostart.rs   start with the OS session (auto-launch)
   instance.rs    one running copy; a second launch opens the first copy's window
   os_window.rs   hide/show native windows (per-platform modules)
@@ -330,11 +441,11 @@ src/
     history.rs   history screen and entry rows
     settings.rs  settings pages and the shortcut recorder
 ```
-Each provider implements one trait: id, name, key hint, model list, and `transcribe`, which takes
-an audio stream and returns the final text. `provider::ALL` lists them, and Settings, keys (one
-keychain entry per provider id) and the controller all work from that list. So the M3
-OpenAI-compatible provider is a new module plus one line in `ALL`, and a new model is one line in
-its provider's list.
+Each provider implements one trait: id, name, key hint, dictation model list, translation model
+list (currently `gemini-4-live-translate` on Gemini), and `transcribe` / live caption streaming.
+`provider::ALL` lists them, and Settings, keys (one keychain entry per provider id) and the
+controller all work from that list. So the M3 OpenAI-compatible provider is a new module plus one
+line in `ALL`, and a new dictation or translation model is one line in its provider's list.
 
 ---
 
@@ -420,16 +531,43 @@ Window lifecycle, measured on Windows 11 (debug build):
 ### Still to run
 Linux X11.
 
+## 11b. M1b Live Captions Spike Results (Windows 11, 2026-12-05) — passed
+- **WASAPI loopback (`cpal 0.18.2`):** Opening an input stream on `default_output_device()` using
+  `default_output_config()` captured `48 kHz` stereo `F32` (even through virtual audio devices like
+  FxSound) and resampled cleanly to `16 kHz` mono PCM. **Zero chunks arrive during complete
+  silence** (`before=0`, `playing=7`, `after=1`), so:
+  - silence auto-stop must track wall-clock time since the last audible chunk;
+  - after audio goes silent, emit ~1.5 s of zero-PCM trailing silence so Gemini's server-side VAD
+    sees the pause and commits the final utterance.
+- **`gemini-3.5-transcribe-live` auto-VAD + multi-language `["bn-BD", "en-US"]`:** Accepted
+  natively, zero chatbot replies on initial silence, and `ACTIVITY_START`/`ACTIVITY_END` fired
+  cleanly ~0.55 s after pauses. `interimInputTranscription` resets per utterance, whereas
+  `inputTranscription` (in `SMART` mode) is **cumulative for the whole WebSocket session**
+  (10 words after utterance 1, 21 words after utterance 2) — so each `inputTranscription` replaces
+  the current socket's finalized text rather than appending, and rolling handoff commits it before
+  starting the next socket.
+- **`gemini-4-live-translate`:**
+  - `translationConfig` must be nested inside `setup.generationConfig` (top-level `setup` is
+    rejected with `Unknown name "translationConfig"`).
+  - `outputTranscription` emits **incremental word-chunk deltas** every ~1 s (unlike
+    `transcribe-live`'s cumulative `inputTranscription`), so translated captions append deltas.
+  - **`echoTargetLanguage: true` is required** for mixed-language meetings: with `true`, English
+    speech into `targetLanguageCode: "en"` emits all words in `outputTranscription`; with `false`,
+    `outputTranscription` emits no text (only `{"languageCode":"en"}`).
+
 ## 12. Open Risks
 
 | Risk | Plan |
 |---|---|
-| Clicking the pill on Windows might activate it (we found `SW_SHOWNOACTIVATE`, not `WS_EX_NOACTIVATE`) | Make the pill click-free (no buttons); errors go to tray + notification |
+| Clicking/dragging floating overlays on Windows would steal focus (GPUI's `WndProc` returns `MA_ACTIVATE` for `WM_MOUSEACTIVATE`) | Set `WS_EX_NOACTIVATE` and subclass `WM_MOUSEACTIVATE` → `MA_NOACTIVATE` in `os_window::no_activate` for both pill and caption overlay |
 | GNOME Wayland: no layer-shell, no data-control clipboard | Overlay off; check clipboard; XWayland fallback |
 | GPU requirement (D3D11 / Vulkan, no software fallback) | Document; check on a VM |
 | gpui-kit releases weekly and GPUI's API is still changing | Pin exact version; upgrade on purpose |
 | Unsigned Windows builds that register hotkeys and send keystrokes get flagged by antivirus | Code signing in M4 |
-| Free-tier rate limits for the Live models aren't published per model | Handle 429 cleanly; show the message |
+| Free-tier rate limits for the Live models aren't published per model | Handle 429 cleanly; show the message; sequential rollover keeps max concurrent sessions at 2 |
+| WASAPI loopback pauses callbacks on silence, and output devices can switch mid-meeting | Track silence by wall-clock time; flush ~1.5 s zero frames through `Converter`; reopen loopback immediately on `StreamInvalidated` |
+| Live-translate `targetLanguageCode` regional variants vs 2-letter ISO codes & `GoAway` rollover under real 10-min runtime | Map each language to an explicit `translate_code: Option<&'static str>`; cover `GoAway` rollover in fake-WS tests and verify on a real 10+ min session |
+| `history.json` is rewritten in full on every save, and an in-progress caption transcript is saved only on stop/quit (lost on a hard crash or OS shutdown/sign-out) | Acceptable for M1b; revisit separate transcript files or periodic checkpointing only if real-world usage makes either a problem |
 
 ---
 

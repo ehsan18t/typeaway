@@ -1,5 +1,7 @@
 use gpui_kit::{Pixels, Size, Window};
 
+use super::PhysicalRect;
+
 // TODO(M1 Linux): unmap and map the X11 window, so it leaves the taskbar and stops drawing while
 // hidden. Until then the window is only minimized.
 pub fn hide(window: &Window) {
@@ -11,6 +13,16 @@ pub fn show(_: &Window) {}
 pub fn show_inactive(_: &Window) {}
 
 pub fn frameless(_: &Window) {}
+
+// TODO(M2): non-activating overlay and physical positioning on X11/Wayland.
+pub fn no_activate(_: &Window) {}
+
+#[must_use]
+pub fn rect(_: &Window) -> Option<PhysicalRect> {
+    None
+}
+
+pub fn move_to(_: &Window, _: i32, _: i32) {}
 
 pub fn release_idle_memory() {}
 

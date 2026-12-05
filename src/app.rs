@@ -14,15 +14,17 @@ use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::audio::{self, BYTES_PER_SECOND, CHUNK_BYTES, Chunk, Recorder};
-use crate::config::{self, Config, Overlay};
+use crate::captions::{self, Captions};
+use crate::config::{self, Config, LIVE_CAPTIONS_SUPPORTED, Overlay};
 use crate::history::{self, History, Transcript};
-use crate::hotkeys::Hotkeys;
+use crate::hotkeys::{HotkeyEvent, Hotkeys, Shortcut};
+use crate::os_window::{self, PhysicalRect};
 use crate::pill::{self, Pill, State};
-use crate::provider::{self, Outcome, Provider};
+use crate::provider::{self, CaptionMode, CaptionRequest, CaptionUpdate, Outcome, Provider};
 use crate::session::{Command, Input, Session};
 use crate::tray::{Action, Tray};
 use crate::tray_menu::{self, TrayMenu};
-use crate::{instance, keys, os_window, paste, ui};
+use crate::{instance, keys, languages, paste, ui};
 
 /// How long a message such as an error stays on screen.
 const MESSAGE_DURATION: Duration = Duration::from_secs(4);
@@ -30,11 +32,19 @@ const MESSAGE_DURATION: Duration = Duration::from_secs(4);
 const IDLE_AFTER: Duration = Duration::from_secs(30);
 /// Maximum length of a single recording session, matching the Gemini Live API cap.
 const SESSION_LIMIT: Duration = Duration::from_mins(10);
+const CAPTIONS_TICK: Duration = Duration::from_secs(1);
+const CAPTIONS_WARNING_BEFORE: Duration = Duration::from_secs(60);
+const CAPTIONS_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const CAPTIONS_AUDIBLE_LEVEL: f32 = 0.05;
+const MAX_LOOPBACK_RETRIES: u8 = 3;
 
 pub enum Event {
-    Hotkey(Input),
+    Hotkey(HotkeyEvent),
     Menu(MenuId),
     OpenWindow,
+    Quit,
+    ToggleCaptions,
+    StartCaptionsConfirmed,
     /// Transcribe a saved recording from History again.
     RetryEntry(u64),
     /// A shortcut field started (true) or stopped recording. It needs the hotkeys' keys.
@@ -53,6 +63,13 @@ pub enum Event {
     ConfigChanged,
     /// The tray icon was right-clicked.
     TrayMenu,
+    CaptionsUpdate(u64, CaptionUpdate),
+    CaptionsLevel(u64, f32),
+    CaptionsEnded(u64, Result<(), provider::Error>),
+    LoopbackFailed(u64, audio::Error),
+    CaptionsTick(u64),
+    CaptionsDrainTimeout(u64),
+    CaptionsMoved,
 }
 
 /// Lets any thread, or UI code, send events to the controller.
@@ -82,6 +99,12 @@ pub enum Activity {
 }
 
 impl Global for Activity {}
+
+/// Whether live captions are currently active (observed by the tray menu and main window).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptionsActive(pub bool);
+
+impl Global for CaptionsActive {}
 
 /// The controller's async runtime, for window work that needs one, like checking a key.
 pub struct Tokio(pub tokio::runtime::Handle);
@@ -131,6 +154,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     cx.set_global(config);
     cx.set_global(history);
     cx.set_global(Activity::Idle);
+    cx.set_global(CaptionsActive(false));
 
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let events = Events(sender);
@@ -147,12 +171,16 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         tray: Tray::new()?,
         microphones: Vec::new(),
         hotkeys: None,
+        applied_hotkeys: None,
         session: Session::default(),
         level: 0.,
         next_job_id: 0,
         active: None,
         pill: None,
         menu: None,
+        captions_window: None,
+        captions: None,
+        next_captions_id: 0,
         message_id: 0,
         window: None,
     };
@@ -211,6 +239,7 @@ struct Controller {
     microphones: Vec<(String, String)>,
     /// `None` while a shortcut is being recorded, or when the keyboard can't be watched.
     hotkeys: Option<Hotkeys>,
+    applied_hotkeys: Option<(Shortcut, Shortcut, Option<Shortcut>)>,
     session: Session,
     /// The microphone level of the dictation being recorded.
     level: f32,
@@ -218,9 +247,99 @@ struct Controller {
     active: Option<ActiveJob>,
     pill: Option<WindowHandle<Pill>>,
     menu: Option<WindowHandle<TrayMenu>>,
+    captions_window: Option<WindowHandle<Captions>>,
+    captions: Option<CaptionsSession>,
+    next_captions_id: u64,
     /// Bumped on every pill change, so a stale timer doesn't hide a newer state.
     message_id: u64,
     window: Option<AnyWindowHandle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveCaptionConfig {
+    provider: String,
+    translate_to: Option<String>,
+    /// Populated only when translating so editing `translate_model` while transcribing doesn't
+    /// restart the live stream.
+    translate_model: Option<String>,
+}
+
+impl ActiveCaptionConfig {
+    fn from_config(config: &Config) -> Self {
+        let translate_model = config.captions_translate_to.as_ref().map(|_| {
+            config
+                .provider()
+                .translate_model(&config.translate_model)
+                .map(|m| m.id.to_owned())
+                .unwrap_or_default()
+        });
+        Self {
+            provider: config.provider.clone(),
+            translate_to: config.captions_translate_to.clone(),
+            translate_model,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptionsStopReason {
+    User,
+    LimitReached,
+    SilenceTimeout,
+    KeyCleared,
+    Quit,
+    Restart,
+}
+
+struct CaptionsCarryOver {
+    started_at: Instant,
+    last_audible_at: Instant,
+    text: String,
+}
+
+struct CaptionsSession {
+    id: u64,
+    started_at: Instant,
+    last_audible_at: Instant,
+    carry_over: String,
+    stream_committed: String,
+    interim: String,
+    notice: Option<String>,
+    warning_soon: bool,
+    active_config: ActiveCaptionConfig,
+    /// Kept open across WASAPI default-device swaps so the WebSocket continues uninterrupted.
+    audio_tx: Option<UnboundedSender<Chunk>>,
+    recorder: Option<Recorder>,
+    task: Option<JoinHandle<()>>,
+    tick_task: JoinHandle<()>,
+    stopping: Option<CaptionsStopReason>,
+    loopback_retries: u8,
+}
+
+impl CaptionsSession {
+    fn combined_committed(&self) -> String {
+        join_transcript(&self.carry_over, &self.stream_committed)
+    }
+
+    fn final_transcript(&self, include_interim: bool) -> String {
+        let committed = self.combined_committed();
+        if include_interim {
+            join_transcript(&committed, &self.interim)
+        } else {
+            committed
+        }
+    }
+}
+
+impl Drop for CaptionsSession {
+    fn drop(&mut self) {
+        self.recorder = None;
+        self.audio_tx = None;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.tick_task.abort();
+    }
 }
 
 struct ActiveJob {
@@ -260,12 +379,21 @@ impl Controller {
         if *cx.global::<Activity>() != activity {
             cx.set_global(activity);
         }
+        let captions_active = self.captions.is_some();
+        if cx.global::<CaptionsActive>().0 != captions_active {
+            cx.set_global(CaptionsActive(captions_active));
+        }
     }
 
     fn react(&mut self, event: Event, cx: &mut App) {
         match event {
-            Event::Hotkey(input) => self.input(input, cx),
+            Event::Hotkey(HotkeyEvent::Dictation(input)) => self.input(input, cx),
+            Event::Hotkey(HotkeyEvent::CaptionsToggle) | Event::ToggleCaptions => {
+                self.toggle_captions(cx);
+            }
+            Event::StartCaptionsConfirmed => self.start_captions(None, cx),
             Event::OpenWindow => self.open_window(cx),
+            Event::Quit => self.request_quit(cx),
             Event::RetryEntry(id) => self.retry_entry(id, cx),
             Event::Menu(id) => self.menu_action(&id, cx),
             Event::RecordingShortcut(true) => {
@@ -305,42 +433,7 @@ impl Controller {
                     self.hide(cx);
                 }
             }
-            Event::Pasted(job_id, Ok(())) => {
-                tracing::info!(job_id, outcome = "shortcut_sent", "paste finished");
-            }
-            Event::Pasted(job_id, Err(err)) => {
-                let category = match &err {
-                    paste::Error::Clipboard(_) => "clipboard",
-                    paste::Error::Connect(_) => "input_connect",
-                    paste::Error::Input(_) => "input_send",
-                    paste::Error::WindowChanged => {
-                        tracing::info!(
-                            job_id,
-                            outcome = "clipboard_only",
-                            reason = "window_changed",
-                            "paste skipped; copied to clipboard"
-                        );
-                        return self.message(paste_error_message(&err), cx);
-                    }
-                    paste::Error::Elevated => {
-                        tracing::info!(
-                            job_id,
-                            outcome = "clipboard_only",
-                            reason = "elevated",
-                            "paste skipped; copied to clipboard"
-                        );
-                        return self.message(paste_error_message(&err), cx);
-                    }
-                };
-                tracing::warn!(
-                    job_id,
-                    outcome = "failed",
-                    category,
-                    error = %err,
-                    "paste failed"
-                );
-                self.message(paste_error_message(&err), cx);
-            }
+            Event::Pasted(job_id, result) => self.on_pasted(job_id, result, cx),
             Event::HideMessage(id) => {
                 if id == self.message_id {
                     self.hide(cx);
@@ -348,13 +441,58 @@ impl Controller {
             }
             Event::HistoryChanged => self.mark_waiting(cx),
             Event::Idle(id) => {
-                if id == self.message_id && self.session.is_idle() {
+                if id == self.message_id && self.session.is_idle() && self.captions.is_none() {
                     os_window::release_idle_memory();
                 }
             }
-            Event::ConfigChanged => self.show_choices(false, cx),
+            Event::ConfigChanged => self.on_config_changed(cx),
             Event::TrayMenu => self.show_menu(cx),
+            Event::CaptionsUpdate(id, update) => self.on_captions_update(id, update, cx),
+            Event::CaptionsLevel(id, level) => self.on_captions_level(id, level, cx),
+            Event::CaptionsEnded(id, result) => self.on_captions_ended(id, Some(result), cx),
+            Event::CaptionsDrainTimeout(id) => self.on_captions_ended(id, None, cx),
+            Event::LoopbackFailed(id, err) => self.on_loopback_failed(id, &err, cx),
+            Event::CaptionsTick(id) => self.on_captions_tick(id, cx),
+            Event::CaptionsMoved => self.reposition_pill(cx),
         }
+    }
+
+    fn on_pasted(&mut self, job_id: u64, result: Result<(), paste::Error>, cx: &mut App) {
+        let Err(err) = result else {
+            tracing::info!(job_id, outcome = "shortcut_sent", "paste finished");
+            return;
+        };
+        let category = match &err {
+            paste::Error::Clipboard(_) => "clipboard",
+            paste::Error::Connect(_) => "input_connect",
+            paste::Error::Input(_) => "input_send",
+            paste::Error::WindowChanged => {
+                tracing::info!(
+                    job_id,
+                    outcome = "clipboard_only",
+                    reason = "window_changed",
+                    "paste skipped; copied to clipboard"
+                );
+                return self.message(paste_error_message(&err), cx);
+            }
+            paste::Error::Elevated => {
+                tracing::info!(
+                    job_id,
+                    outcome = "clipboard_only",
+                    reason = "elevated",
+                    "paste skipped; copied to clipboard"
+                );
+                return self.message(paste_error_message(&err), cx);
+            }
+        };
+        tracing::warn!(
+            job_id,
+            outcome = "failed",
+            category,
+            error = %err,
+            "paste failed"
+        );
+        self.message(paste_error_message(&err), cx);
     }
 
     fn input(&mut self, input: Input, cx: &mut App) {
@@ -669,15 +807,514 @@ impl Controller {
 
     fn show(&mut self, state: State, cx: &mut App) {
         self.message_id += 1;
+        let captions_rect = self.visible_captions_rect(cx);
         if let Some(handle) = self.pill {
-            if pill::set(handle, state.clone(), cx) {
+            if pill::set(handle, state.clone(), captions_rect, cx) {
                 return;
             }
             self.pill = None;
         }
-        match pill::open(state, cx) {
+        match pill::open(state, captions_rect, cx) {
             Ok(handle) => self.pill = Some(handle),
             Err(err) => tracing::error!("can't show the overlay: {err:#}"),
+        }
+    }
+
+    fn visible_captions_rect(&self, cx: &mut App) -> Option<PhysicalRect> {
+        self.captions.as_ref()?;
+        self.captions_window.and_then(|h| captions::rect(h, cx))
+    }
+
+    fn reposition_pill(&self, cx: &mut App) {
+        if let Some(pill) = self.pill {
+            pill::reposition(pill, self.visible_captions_rect(cx), cx);
+        }
+    }
+
+    /// Shows a captions notification in the pill only when dictation isn't using it.
+    fn captions_message(&mut self, text: String, cx: &mut App) {
+        if self.session.is_idle() {
+            self.message(text, cx);
+        }
+    }
+
+    fn toggle_captions(&mut self, cx: &mut App) {
+        if !LIVE_CAPTIONS_SUPPORTED {
+            return;
+        }
+        if self.captions.is_some() {
+            self.begin_captions_stop(CaptionsStopReason::User, cx);
+        } else {
+            self.start_captions(None, cx);
+        }
+    }
+
+    fn request_quit(&mut self, cx: &mut App) {
+        tracing::info!("quit requested");
+        if self.captions.is_some() {
+            self.begin_captions_stop(CaptionsStopReason::Quit, cx);
+        } else {
+            cx.quit();
+        }
+    }
+
+    fn allocate_captions_id(&mut self) -> u64 {
+        self.next_captions_id += 1;
+        self.next_captions_id
+    }
+
+    fn start_captions(&mut self, carry: Option<CaptionsCarryOver>, cx: &mut App) {
+        if !LIVE_CAPTIONS_SUPPORTED || self.captions.is_some() {
+            return;
+        }
+        let Some((provider, request, active_config)) =
+            self.prepare_captions_request(carry.is_some(), cx)
+        else {
+            if let Some(carry) = carry {
+                self.finish_captions_session(&carry.text, carry.started_at, cx);
+            }
+            return;
+        };
+        let id = self.allocate_captions_id();
+        let (stream_tx, stream_rx) = mpsc::unbounded_channel();
+        let recorder = match self.start_loopback_relay(id, stream_tx.clone()) {
+            Ok(recorder) => recorder,
+            Err(err) => {
+                tracing::warn!(captions_id = id, error = %err, "system audio capture failed");
+                if let Some(carry) = carry {
+                    self.finish_captions_session(&carry.text, carry.started_at, cx);
+                }
+                self.captions_message(err.to_string(), cx);
+                return;
+            }
+        };
+        let (task, tick_task) = self.spawn_captions_tasks(
+            id,
+            provider,
+            request,
+            active_config.translate_to.is_some(),
+            stream_rx,
+        );
+        let now = Instant::now();
+        let (started_at, last_audible_at, carry_over) = match carry {
+            Some(c) => (c.started_at, c.last_audible_at, c.text),
+            None => (now, now, String::new()),
+        };
+        tracing::info!(
+            captions_id = id,
+            provider = provider.id(),
+            translating = active_config.translate_to.is_some(),
+            "live captions started"
+        );
+        let session = CaptionsSession {
+            id,
+            started_at,
+            last_audible_at,
+            carry_over,
+            stream_committed: String::new(),
+            interim: String::new(),
+            notice: None,
+            warning_soon: false,
+            active_config,
+            audio_tx: Some(stream_tx),
+            recorder: Some(recorder),
+            task: Some(task),
+            tick_task,
+            stopping: None,
+            loopback_retries: 0,
+        };
+        let view = captions_view(&session, cx.global::<Config>());
+        self.captions = Some(session);
+        self.show_captions_window(view, cx);
+        if let Err(err) = self.tray.set_captions_active(true) {
+            tracing::warn!(error = %err, "can't update the tray icon");
+        }
+        self.reposition_pill(cx);
+    }
+
+    fn prepare_captions_request(
+        &mut self,
+        is_restart: bool,
+        cx: &mut App,
+    ) -> Option<(&'static dyn Provider, CaptionRequest, ActiveCaptionConfig)> {
+        let config = cx.global::<Config>();
+        let provider = config.provider();
+        let Some(key) = config.key.clone() else {
+            tracing::warn!(
+                provider = provider.id(),
+                "captions blocked: no API key configured"
+            );
+            self.captions_message(
+                format!("Add your {} API key in Settings", provider.name()),
+                cx,
+            );
+            return None;
+        };
+        if !is_restart && config.free_tier && !config.captions_free_tier_acknowledged {
+            tracing::info!("captions paused for first-time free-tier confirmation");
+            self.open_settings_captions(cx);
+            return None;
+        }
+        let mode = match &config.captions_translate_to {
+            Some(target) => {
+                let Some(model) = provider.translate_model(&config.translate_model) else {
+                    self.captions_message(
+                        format!("{} doesn't support live translation", provider.name()),
+                        cx,
+                    );
+                    return None;
+                };
+                CaptionMode::Translate {
+                    model: model.id,
+                    target_language: target.clone(),
+                }
+            }
+            None => CaptionMode::Transcribe {
+                languages: config.languages.clone(),
+                vocabulary: config.vocabulary(),
+            },
+        };
+        Some((
+            provider,
+            CaptionRequest { key, mode },
+            ActiveCaptionConfig::from_config(config),
+        ))
+    }
+
+    fn spawn_captions_tasks(
+        &self,
+        id: u64,
+        provider: &'static dyn Provider,
+        request: CaptionRequest,
+        translating: bool,
+        stream_rx: UnboundedReceiver<Chunk>,
+    ) -> (JoinHandle<()>, JoinHandle<()>) {
+        let events = self.events.clone();
+        let span = tracing::info_span!(
+            "captions",
+            captions_id = id,
+            provider = provider.id(),
+            translating,
+        );
+        let task = self.runtime.spawn(
+            async move {
+                let updates = events.clone();
+                let on_update =
+                    Box::new(move |update| updates.send(Event::CaptionsUpdate(id, update)));
+                let result = provider
+                    .stream_captions(request, stream_rx, on_update)
+                    .await;
+                events.send(Event::CaptionsEnded(id, result));
+            }
+            .instrument(span),
+        );
+        let tick_events = self.events.clone();
+        let tick_task = self.runtime.spawn(async move {
+            let mut interval = tokio::time::interval(CAPTIONS_TICK);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                tick_events.send(Event::CaptionsTick(id));
+            }
+        });
+        (task, tick_task)
+    }
+
+    fn start_loopback_relay(
+        &self,
+        id: u64,
+        stream_tx: UnboundedSender<Chunk>,
+    ) -> Result<Recorder, audio::Error> {
+        let (captured, mut relay) = mpsc::unbounded_channel::<Chunk>();
+        let level_events = self.events.clone();
+        self.runtime.spawn(async move {
+            while let Some(chunk) = relay.recv().await {
+                level_events.send(Event::CaptionsLevel(id, audio::level(&chunk)));
+                if stream_tx.send(chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let err_events = self.events.clone();
+        Recorder::start_loopback_with_error(id, captured, move |err| {
+            err_events.send(Event::LoopbackFailed(id, err));
+        })
+    }
+
+    fn show_captions_window(&mut self, view: captions::ViewState, cx: &mut App) {
+        if let Some(handle) = self.captions_window {
+            if captions::show(handle, view.clone(), cx) {
+                return;
+            }
+            self.captions_window = None;
+        }
+        let events = self.events.clone();
+        match captions::open(view, move || events.send(Event::CaptionsMoved), cx) {
+            Ok(handle) => self.captions_window = Some(handle),
+            Err(err) => tracing::error!("can't open live captions window: {err:#}"),
+        }
+    }
+
+    fn refresh_captions_window(&mut self, cx: &mut App) {
+        let Some(session) = self.captions.as_ref() else {
+            return;
+        };
+        let view = captions_view(session, cx.global::<Config>());
+        if let Some(handle) = self.captions_window
+            && !captions::update(handle, view, cx)
+        {
+            self.captions_window = None;
+        }
+    }
+
+    fn begin_captions_stop(&mut self, reason: CaptionsStopReason, cx: &mut App) {
+        let Some(session) = self.captions.as_mut() else {
+            if reason == CaptionsStopReason::Quit {
+                cx.quit();
+            }
+            return;
+        };
+        if session.stopping.is_some() {
+            if reason == CaptionsStopReason::Quit {
+                session.stopping = Some(CaptionsStopReason::Quit);
+            }
+            return;
+        }
+        let id = session.id;
+        tracing::info!(captions_id = id, reason = ?reason, "draining live captions");
+        session.stopping = Some(reason);
+        // Drop loopback first so its tail flushes through the relay, then drop our audio_tx clone
+        // so the stream sees channel closure, sends audioStreamEnd, and drains the final words.
+        session.recorder = None;
+        session.audio_tx = None;
+        let events = self.events.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(CAPTIONS_DRAIN_TIMEOUT).await;
+            events.send(Event::CaptionsDrainTimeout(id));
+        })
+        .detach();
+    }
+
+    fn on_captions_update(&mut self, id: u64, update: CaptionUpdate, cx: &mut App) {
+        let Some(session) = self.captions.as_mut().filter(|s| s.id == id) else {
+            return;
+        };
+        match update {
+            CaptionUpdate::Text { committed, interim } => {
+                session.stream_committed = committed;
+                session.interim = interim;
+            }
+            CaptionUpdate::Notice(notice) => {
+                session.notice =
+                    notice.or_else(|| session.warning_soon.then(|| "Stopping in 1 min".to_owned()));
+            }
+        }
+        self.refresh_captions_window(cx);
+    }
+
+    fn on_captions_level(&mut self, id: u64, level: f32, cx: &mut App) {
+        let Some(session) = self.captions.as_mut().filter(|s| s.id == id) else {
+            return;
+        };
+        if level > CAPTIONS_AUDIBLE_LEVEL {
+            session.last_audible_at = Instant::now();
+            session.loopback_retries = 0;
+        }
+        if let Some(handle) = self.captions_window {
+            captions::push_level(handle, level, cx);
+        }
+    }
+
+    fn on_loopback_failed(&mut self, id: u64, err: &audio::Error, cx: &mut App) {
+        let Some(session) = self
+            .captions
+            .as_mut()
+            .filter(|s| s.id == id && s.stopping.is_none())
+        else {
+            return;
+        };
+        if err.is_stream_invalidated() && session.loopback_retries < MAX_LOOPBACK_RETRIES {
+            session.loopback_retries += 1;
+            let retry = session.loopback_retries;
+            session.recorder = None;
+            if let Some(stream_tx) = session.audio_tx.clone() {
+                tracing::info!(
+                    captions_id = id,
+                    retry,
+                    "output device changed; reopening loopback"
+                );
+                match self.start_loopback_relay(id, stream_tx) {
+                    Ok(recorder) => {
+                        if let Some(session) = self.captions.as_mut().filter(|s| s.id == id) {
+                            session.recorder = Some(recorder);
+                        }
+                        return;
+                    }
+                    Err(reopen_err) => {
+                        tracing::warn!(
+                            captions_id = id,
+                            error = %reopen_err,
+                            "reopening loopback after device change failed"
+                        );
+                        self.stop_captions_after_error(id, reopen_err.to_string(), cx);
+                        return;
+                    }
+                }
+            }
+        }
+        tracing::error!(captions_id = id, error = %err, "loopback capture failed");
+        self.stop_captions_after_error(id, err.to_string(), cx);
+    }
+
+    fn stop_captions_after_error(&mut self, id: u64, message: String, cx: &mut App) {
+        let Some(session) = self.captions.take_if(|s| s.id == id) else {
+            return;
+        };
+        let transcript = session.final_transcript(true);
+        let started_at = session.started_at;
+        drop(session);
+        self.finish_captions_session(&transcript, started_at, cx);
+        self.captions_message(message, cx);
+    }
+
+    fn on_captions_tick(&mut self, id: u64, cx: &mut App) {
+        let Some(session) = self
+            .captions
+            .as_mut()
+            .filter(|s| s.id == id && s.stopping.is_none())
+        else {
+            return;
+        };
+        let config = cx.global::<Config>();
+        let max_duration = config.captions_max_duration.duration();
+        let elapsed = session.started_at.elapsed();
+        if elapsed >= max_duration {
+            tracing::info!(captions_id = id, "live captions reached max duration");
+            self.begin_captions_stop(CaptionsStopReason::LimitReached, cx);
+            return;
+        }
+        if max_duration.saturating_sub(elapsed) <= CAPTIONS_WARNING_BEFORE && !session.warning_soon
+        {
+            session.warning_soon = true;
+            if session.notice.is_none() {
+                session.notice = Some("Stopping in 1 min".into());
+            }
+        }
+        if let Some(limit) = config.captions_silence_timeout.duration()
+            && session.last_audible_at.elapsed() >= limit
+        {
+            tracing::info!(captions_id = id, "live captions reached silence timeout");
+            self.begin_captions_stop(CaptionsStopReason::SilenceTimeout, cx);
+            return;
+        }
+        self.refresh_captions_window(cx);
+    }
+
+    fn on_captions_ended(
+        &mut self,
+        id: u64,
+        result: Option<Result<(), provider::Error>>,
+        cx: &mut App,
+    ) {
+        let Some(session) = self.captions.take_if(|s| s.id == id) else {
+            return;
+        };
+        let reason = session.stopping;
+        let include_interim = result.is_none() || matches!(result, Some(Err(_)));
+        let transcript = session.final_transcript(include_interim);
+        let started_at = session.started_at;
+        let last_audible_at = session.last_audible_at;
+        drop(session);
+
+        if reason == Some(CaptionsStopReason::Restart) {
+            self.start_captions(
+                Some(CaptionsCarryOver {
+                    started_at,
+                    last_audible_at,
+                    text: transcript,
+                }),
+                cx,
+            );
+            return;
+        }
+
+        self.finish_captions_session(&transcript, started_at, cx);
+        match (reason, result) {
+            (Some(CaptionsStopReason::Quit), _) => cx.quit(),
+            (Some(CaptionsStopReason::LimitReached), _) => {
+                self.captions_message("Live captions reached the time limit".into(), cx);
+            }
+            (Some(CaptionsStopReason::SilenceTimeout), _) => {
+                self.captions_message("Live captions stopped after silence".into(), cx);
+            }
+            (Some(CaptionsStopReason::KeyCleared), _) => {
+                self.captions_message("Live captions stopped — API key removed".into(), cx);
+            }
+            (Some(CaptionsStopReason::User), _) | (_, Some(Ok(())) | None) => {}
+            (None, Some(Err(err))) => {
+                tracing::warn!(
+                    captions_id = id,
+                    category = err.category(),
+                    "live captions stream failed"
+                );
+                self.captions_message(format!("Live captions stopped: {err}"), cx);
+            }
+            (Some(CaptionsStopReason::Restart), _) => unreachable!(),
+        }
+    }
+
+    fn finish_captions_session(&mut self, transcript: &str, started_at: Instant, cx: &mut App) {
+        let seconds = started_at.elapsed().as_secs_f64();
+        let trimmed = transcript.trim();
+        if !trimmed.is_empty() {
+            history::record_captions(cx, trimmed, seconds);
+        }
+        tracing::info!(
+            elapsed_secs = seconds,
+            word_count = trimmed.split_whitespace().count(),
+            "live captions ended"
+        );
+        if let Some(handle) = self.captions_window
+            && !captions::hide(handle, cx)
+        {
+            self.captions_window = None;
+        }
+        if let Err(err) = self.tray.set_captions_active(false) {
+            tracing::warn!(error = %err, "can't update the tray icon");
+        }
+        self.reposition_pill(cx);
+        self.release_when_idle(cx);
+    }
+
+    fn on_config_changed(&mut self, cx: &mut App) {
+        self.show_choices(false, cx);
+        // Re-apply global hotkeys if they changed outside shortcut recording (e.g. "Clear").
+        if self.hotkeys.is_some() {
+            let config = cx.global::<Config>();
+            let configured = (
+                config.hold_keys.clone(),
+                config.toggle_keys.clone(),
+                config.captions_keys.clone(),
+            );
+            if self.applied_hotkeys.as_ref() != Some(&configured) {
+                self.apply_hotkeys(cx);
+            }
+        }
+        if let Some(session) = self.captions.as_ref()
+            && session.stopping.is_none()
+        {
+            let config = cx.global::<Config>();
+            if config.key.is_none() {
+                self.begin_captions_stop(CaptionsStopReason::KeyCleared, cx);
+            } else if ActiveCaptionConfig::from_config(config) != session.active_config {
+                tracing::info!(
+                    captions_id = session.id,
+                    "caption mode changed; restarting stream"
+                );
+                self.begin_captions_stop(CaptionsStopReason::Restart, cx);
+            } else {
+                self.refresh_captions_window(cx);
+            }
         }
     }
 
@@ -722,10 +1359,11 @@ impl Controller {
                 Err(err) => tracing::warn!(error = %err, "listing microphones failed"),
             }
         }
-        if let Err(err) = self
-            .tray
-            .show_choices(cx.global::<Config>(), &self.microphones)
-        {
+        if let Err(err) = self.tray.show_choices(
+            cx.global::<Config>(),
+            &self.microphones,
+            self.captions.is_some(),
+        ) {
             tracing::warn!(error = %err, "can't update the tray menu");
         }
     }
@@ -733,12 +1371,13 @@ impl Controller {
     fn menu_action(&mut self, id: &MenuId, cx: &mut App) {
         match self.tray.action(id) {
             Some(Action::Open) => self.open_window(cx),
-            Some(Action::Quit) => {
-                tracing::info!("quit requested");
-                cx.quit();
-            }
+            Some(Action::Quit) => self.request_quit(cx),
+            Some(Action::ToggleCaptions) => self.toggle_captions(cx),
             Some(Action::Microphone(id)) => config::update(cx, |c| c.microphone = id),
             Some(Action::Model(id)) => config::update(cx, |c| c.model = id.into()),
+            Some(Action::CaptionsTranslate(target)) => {
+                config::update(cx, |c| c.captions_translate_to = target);
+            }
             Some(Action::FreeTier) => config::update(cx, |c| c.free_tier = !c.free_tier),
             None => {}
         }
@@ -766,14 +1405,21 @@ impl Controller {
         // Stop the old tap before starting the new one.
         self.hotkeys = None;
         let config = cx.global::<Config>();
+        let hold = config.hold_keys.clone();
+        let toggle = config.toggle_keys.clone();
+        let captions = config.captions_keys.clone();
         let events = self.events.clone();
         let started = Hotkeys::start(
-            config.hold_keys.clone(),
-            config.toggle_keys.clone(),
-            move |input| events.send(Event::Hotkey(input)),
+            hold.clone(),
+            toggle.clone(),
+            captions.clone(),
+            move |event| events.send(Event::Hotkey(event)),
         );
         match started {
-            Ok(hotkeys) => self.hotkeys = Some(hotkeys),
+            Ok(hotkeys) => {
+                self.hotkeys = Some(hotkeys);
+                self.applied_hotkeys = Some((hold, toggle, captions));
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "failed to start global hotkeys");
                 self.message(err.to_string(), cx);
@@ -786,6 +1432,56 @@ impl Controller {
             Ok(window) => self.window = Some(window),
             Err(err) => tracing::error!("can't open the window: {err:#}"),
         }
+    }
+
+    fn open_settings_captions(&mut self, cx: &mut App) {
+        match ui::show_settings_captions(self.window, cx) {
+            Ok(window) => self.window = Some(window),
+            Err(err) => tracing::error!("can't open settings captions: {err:#}"),
+        }
+    }
+}
+
+fn captions_view(session: &CaptionsSession, config: &Config) -> captions::ViewState {
+    let combined = session.combined_committed();
+    let target_language = session.active_config.translate_to.as_deref().map(|code| {
+        languages::translate_name(code)
+            .unwrap_or(code)
+            .to_owned()
+            .into()
+    });
+    captions::ViewState {
+        committed: captions::tail_slice(&combined).to_owned().into(),
+        interim: session.interim.clone().into(),
+        target_language,
+        elapsed: format_elapsed(session.started_at.elapsed()),
+        max_label: config.captions_max_duration.short_label().into(),
+        warning_soon: session.warning_soon,
+        notice: session.notice.clone().map(Into::into),
+        stop_hint: config
+            .captions_keys
+            .as_ref()
+            .map(|s| format!("{s} to stop").into()),
+    }
+}
+
+fn join_transcript(prefix: &str, suffix: &str) -> String {
+    match (prefix.trim(), suffix.trim()) {
+        ("", s) => s.to_owned(),
+        (p, "") => p.to_owned(),
+        (p, s) => format!("{p} {s}"),
+    }
+}
+
+fn format_elapsed(elapsed: Duration) -> SharedString {
+    let total = elapsed.as_secs();
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}").into()
+    } else {
+        format!("{minutes:02}:{seconds:02}").into()
     }
 }
 
@@ -857,15 +1553,17 @@ fn paste_error_message(err: &paste::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use tokio::sync::oneshot;
 
     use super::{
-        ActiveJob, ClassifiedOutcome, Job, apply_session_limit, classify_outcome,
-        paste_error_message, should_show_interim, take_if_ended,
+        ActiveCaptionConfig, ActiveJob, ClassifiedOutcome, Job, apply_session_limit,
+        classify_outcome, format_elapsed, join_transcript, paste_error_message,
+        should_show_interim, take_if_ended,
     };
     use crate::audio::{BYTES_PER_SECOND, CHUNK_BYTES};
+    use crate::config::Config;
     use crate::paste;
     use crate::session::{Command, Input, Session};
 
@@ -957,5 +1655,38 @@ mod tests {
                 message: "Didn't catch anything".into(),
             }
         );
+    }
+
+    #[test]
+    fn active_caption_config_ignores_unrelated_edits_and_catches_mode_switches() {
+        let mut config = Config::default();
+        let base = ActiveCaptionConfig::from_config(&config);
+
+        // Typing vocabulary, changing languages, toggling free tier, dragging overlay, or editing
+        // translate_model while transcribing must NOT trigger a captions restart.
+        config.vocabulary = "Typeaway, GPUI".into();
+        config.languages = vec!["bn-BD".into()];
+        config.free_tier = false;
+        config.captions_position = Some((100, 200));
+        config.translate_model = "other-model".into();
+        assert_eq!(ActiveCaptionConfig::from_config(&config), base);
+
+        // Switching to translation DOES change ActiveCaptionConfig.
+        config.captions_translate_to = Some("en".into());
+        let translating = ActiveCaptionConfig::from_config(&config);
+        assert_ne!(translating, base);
+
+        // Changing target language DOES change ActiveCaptionConfig.
+        config.captions_translate_to = Some("es".into());
+        assert_ne!(ActiveCaptionConfig::from_config(&config), translating);
+    }
+
+    #[test]
+    fn transcript_join_and_elapsed_formatting() {
+        assert_eq!(join_transcript("", "hello"), "hello");
+        assert_eq!(join_transcript("hello", ""), "hello");
+        assert_eq!(join_transcript("hello", "world"), "hello world");
+        assert_eq!(format_elapsed(Duration::from_secs(65)), "01:05");
+        assert_eq!(format_elapsed(Duration::from_secs(3665)), "1:01:05");
     }
 }

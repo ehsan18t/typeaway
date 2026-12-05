@@ -1,4 +1,4 @@
-//! Built-in BCP-47 language list for transcription language pickers.
+//! Built-in BCP-47 language lists for transcription and live translation pickers.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Language {
@@ -113,6 +113,94 @@ pub const ALL: &[Language] = &[
     lang("zu-ZA", "Zulu"),
 ];
 
+/// Supported target languages for Gemini Live Translate (`targetLanguageCode`), sorted by `name`.
+///
+/// Mirrors the official Gemini 4 Live Translate supported-languages table with distinct BCP-47
+/// target codes.
+pub const TRANSLATE_TARGETS: &[Language] = &[
+    lang("af", "Afrikaans"),
+    lang("ak", "Akan"),
+    lang("sq", "Albanian"),
+    lang("am", "Amharic"),
+    lang("ar", "Arabic"),
+    lang("hy", "Armenian"),
+    lang("az", "Azerbaijani"),
+    lang("eu", "Basque"),
+    lang("be", "Belarusian"),
+    lang("bn", "Bengali"),
+    lang("bg", "Bulgarian"),
+    lang("my", "Burmese (Myanmar)"),
+    lang("ca", "Catalan"),
+    lang("zh-Hans", "Chinese (Simplified)"),
+    lang("zh-Hant", "Chinese (Traditional)"),
+    lang("hr", "Croatian"),
+    lang("cs", "Czech"),
+    lang("da", "Danish"),
+    lang("nl", "Dutch"),
+    lang("en", "English"),
+    lang("et", "Estonian"),
+    lang("fil", "Filipino"),
+    lang("fi", "Finnish"),
+    lang("fr", "French"),
+    lang("gl", "Galician"),
+    lang("ka", "Georgian"),
+    lang("de", "German"),
+    lang("el", "Greek"),
+    lang("gu", "Gujarati"),
+    lang("ha", "Hausa"),
+    lang("he", "Hebrew"),
+    lang("hi", "Hindi"),
+    lang("hu", "Hungarian"),
+    lang("is", "Icelandic"),
+    lang("id", "Indonesian"),
+    lang("it", "Italian"),
+    lang("ja", "Japanese"),
+    lang("jv", "Javanese"),
+    lang("kn", "Kannada"),
+    lang("kk", "Kazakh"),
+    lang("km", "Khmer"),
+    lang("rw", "Kinyarwanda"),
+    lang("ko", "Korean"),
+    lang("lo", "Lao"),
+    lang("lv", "Latvian"),
+    lang("lt", "Lithuanian"),
+    lang("mk", "Macedonian"),
+    lang("ms", "Malay"),
+    lang("ml", "Malayalam"),
+    lang("mr", "Marathi"),
+    lang("mn", "Mongolian"),
+    lang("ne", "Nepali"),
+    lang("no", "Norwegian"),
+    lang("fa", "Persian"),
+    lang("pl", "Polish"),
+    lang("pt-BR", "Portuguese (Brazil)"),
+    lang("pt-PT", "Portuguese (Portugal)"),
+    lang("pa", "Punjabi"),
+    lang("ro", "Romanian"),
+    lang("ru", "Russian"),
+    lang("sr", "Serbian"),
+    lang("sd", "Sindhi"),
+    lang("si", "Sinhala"),
+    lang("sk", "Slovak"),
+    lang("sl", "Slovenian"),
+    lang("es", "Spanish"),
+    lang("su", "Sundanese"),
+    lang("sw", "Swahili"),
+    lang("sv", "Swedish"),
+    lang("ta", "Tamil"),
+    lang("te", "Telugu"),
+    lang("th", "Thai"),
+    lang("tr", "Turkish"),
+    lang("uk", "Ukrainian"),
+    lang("ur", "Urdu"),
+    lang("uz", "Uzbek"),
+    lang("vi", "Vietnamese"),
+    lang("zu", "Zulu"),
+];
+
+/// Curated target language codes shown in the tray `Translate ›` submenu.
+pub const QUICK_TRANSLATE: &[&str] = &["en", "bn", "ar", "es", "fr", "de", "hi", "ja"];
+
 /// Returns the display name for a BCP-47 language code, matched case-insensitively.
 #[must_use]
 pub fn name(code: &str) -> Option<&'static str> {
@@ -121,17 +209,25 @@ pub fn name(code: &str) -> Option<&'static str> {
         .map(|language| language.name)
 }
 
+/// Returns the display name for a Live Translate target code, matched case-insensitively.
+#[must_use]
+pub fn translate_name(code: &str) -> Option<&'static str> {
+    TRANSLATE_TARGETS
+        .iter()
+        .find(|language| language.code.eq_ignore_ascii_case(code))
+        .map(|language| language.name)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
-    use super::{ALL, name};
+    use super::{ALL, Language, QUICK_TRANSLATE, TRANSLATE_TARGETS, name, translate_name};
 
-    #[test]
-    fn codes_and_names_are_non_empty_and_unique() {
+    fn assert_valid_sorted_list(list: &[Language]) {
         let mut codes = HashSet::new();
         let mut names = HashSet::new();
-        for language in ALL {
+        for language in list {
             assert!(!language.code.trim().is_empty(), "empty language code");
             assert!(!language.name.trim().is_empty(), "empty language name");
             assert!(
@@ -145,11 +241,7 @@ mod tests {
                 language.name
             );
         }
-    }
-
-    #[test]
-    fn sorted_alphabetically_by_name() {
-        for pair in ALL.windows(2) {
+        for pair in list.windows(2) {
             assert!(
                 pair[0].name < pair[1].name,
                 "languages out of order: {:?} before {:?}",
@@ -160,10 +252,42 @@ mod tests {
     }
 
     #[test]
+    fn lists_are_unique_non_empty_and_sorted() {
+        assert_valid_sorted_list(ALL);
+        assert_valid_sorted_list(TRANSLATE_TARGETS);
+        assert!(
+            TRANSLATE_TARGETS.len() >= 70,
+            "expected 70+ translate targets, found {}",
+            TRANSLATE_TARGETS.len()
+        );
+    }
+
+    #[test]
+    fn quick_translate_codes_exist_in_translate_targets() {
+        let mut seen = HashSet::new();
+        for code in QUICK_TRANSLATE {
+            assert!(
+                seen.insert(code.to_ascii_lowercase()),
+                "duplicate quick-translate code: {code}"
+            );
+            assert!(
+                translate_name(code).is_some(),
+                "quick-translate code missing from TRANSLATE_TARGETS: {code}"
+            );
+        }
+    }
+
+    #[test]
     fn lookup_is_case_insensitive() {
         assert_eq!(name("bn-BD"), Some("Bengali (Bangladesh)"));
         assert_eq!(name("en-us"), Some("English (US)"));
         assert_eq!(name("CMN-HANS-CN"), Some("Mandarin Chinese (Simplified)"));
         assert_eq!(name("xx-YY"), None);
+
+        assert_eq!(translate_name("en"), Some("English"));
+        assert_eq!(translate_name("BN"), Some("Bengali"));
+        assert_eq!(translate_name("zh-hans"), Some("Chinese (Simplified)"));
+        assert_eq!(translate_name("PT-br"), Some("Portuguese (Brazil)"));
+        assert_eq!(translate_name("xx"), None);
     }
 }

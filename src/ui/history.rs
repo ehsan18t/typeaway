@@ -10,13 +10,13 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, ClipboardItem, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, WeakEntity, Window,
-    div,
+    div, px,
 };
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -25,10 +25,12 @@ use jiff::{Timestamp, ZonedDateTime};
 use super::MainView;
 use crate::app::{Event, Events};
 use crate::config::{self, Config};
-use crate::history::{self, Entry, History, Transcript};
+use crate::history::{self, Entry, EntryKind, History, Transcript};
 
 /// Text longer than this folds to two lines, with a way to show all of it.
 const FOLD_AFTER_CHARS: usize = 180;
+/// Cap how much of a long transcript we scan per frame when rendering a folded preview.
+const FOLD_PREVIEW_CHARS: usize = 300;
 
 pub(super) fn render(
     view: &WeakEntity<MainView>,
@@ -90,7 +92,7 @@ fn search_row(search: &Entity<InputState>, cx: &App) -> impl IntoElement {
                 .tooltip("More")
                 .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, _| {
                     menu.item(
-                        PopupMenuItem::new("Clear all dictations…")
+                        PopupMenuItem::new("Clear all history…")
                             .icon(Icon::new(Lucide::Trash))
                             .on_click(|_, window, cx| confirm_clear(window, cx)),
                     )
@@ -338,7 +340,8 @@ pub(super) fn row(
             .when(!failed || !entry.has_audio, |this| {
                 this.child(
                     div()
-                        .w_10()
+                        .min_w_10()
+                        .whitespace_nowrap()
                         .text_right()
                         .text_xs()
                         .text_color(theme.muted_foreground)
@@ -391,20 +394,34 @@ fn body(entry: &Entry, view: &WeakEntity<MainView>, state: &MainView, cx: &App) 
     let id = entry.id;
     match &entry.transcript {
         Transcript::Text(text) => {
-            let long = text.chars().count() > FOLD_AFTER_CHARS;
+            let long = text.chars().nth(FOLD_AFTER_CHARS).is_some();
             let open = state.expanded.contains(&id);
-            // Folded, paragraphs run together so the two lines show the start of the text.
+            // Folded, collapse only a bounded prefix so multi-hour transcripts don't stutter hover.
             let shown = if long && !open {
-                text.split_whitespace().collect::<Vec<_>>().join(" ")
+                let prefix: String = text.chars().take(FOLD_PREVIEW_CHARS).collect();
+                prefix.split_whitespace().collect::<Vec<_>>().join(" ")
             } else {
                 text.clone()
             };
             v_flex()
                 .gap_1()
+                .when(entry.kind == EntryKind::Captions, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.muted_foreground)
+                            .child("Captions"),
+                    )
+                })
                 .child(
                     div()
+                        .id(SharedString::from(format!("text-{id}")))
                         .text_sm()
                         .when(long && !open, |this| this.line_clamp(2).text_ellipsis())
+                        .when(long && open, |this| {
+                            this.max_h(px(280.)).overflow_y_scroll()
+                        })
                         .child(shown),
                 )
                 .when(long, |this| {
@@ -474,7 +491,11 @@ fn actions(entry: &Entry) -> gpui_kit::Div {
                 .icon(Icon::new(Lucide::Trash))
                 .ghost()
                 .xsmall()
-                .tooltip("Remove, with its recording")
+                .tooltip(if entry.has_audio {
+                    "Remove, with its recording"
+                } else {
+                    "Remove"
+                })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     history::delete(cx, id);
@@ -496,15 +517,15 @@ fn retry(id: u64, cx: &App) -> impl IntoElement {
         })
 }
 
-/// Asks before deleting every saved dictation and recording.
+/// Asks before deleting every saved dictation, caption transcript and recording.
 pub(super) fn confirm_clear(window: &mut Window, cx: &mut App) {
     window.open_alert_dialog(cx, |alert, _, _| {
         alert
             .icon(Icon::new(IconName::TriangleAlert))
-            .title("Clear all dictations?")
+            .title("Clear all history?")
             .description(
-                "This deletes every saved dictation and recording from this computer. It can't \
-                 be undone.",
+                "This deletes every saved dictation, caption transcript and recording from this \
+                 computer. It can't be undone.",
             )
             .ok_text("Clear all")
             .ok_variant(ButtonVariant::Danger)
@@ -529,18 +550,26 @@ fn local(at: Timestamp) -> ZonedDateTime {
     at.to_zoned_datetime(TimeZone::system())
 }
 
-/// `8s` for short recordings, `1:05` from a minute up.
+/// `8s` for short recordings, `1:05` for minutes, `1h 15m` from an hour up.
 fn length(seconds: f64) -> String {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "a recording lasts seconds to minutes"
+        reason = "a recording lasts seconds to hours"
     )]
     let seconds = seconds.round() as u64;
     if seconds < 60 {
         format!("{seconds}s")
-    } else {
+    } else if seconds < 3600 {
         format!("{}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        let hours = seconds / 3600;
+        let mins = (seconds % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
     }
 }
 

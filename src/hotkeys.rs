@@ -21,13 +21,19 @@ pub use platform::mask_start_menu;
 /// How long the listener waits for a key before checking whether it should stop.
 const STOP_POLL: Duration = Duration::from_millis(100);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyEvent {
+    Dictation(Input),
+    CaptionsToggle,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("can't watch the keyboard: {0}")]
     Tap(#[from] keytap::Error),
     #[error("{0} would fire while you type; add Ctrl, Alt or Win")]
     NeedsModifier(Shortcut),
-    #[error("hold and toggle can't both be {0}; pick another in Settings")]
+    #[error("{0} is already used by another shortcut; pick another in Settings")]
     Duplicate(Shortcut),
 }
 
@@ -170,7 +176,8 @@ impl Hotkeys {
     pub fn start(
         hold: Shortcut,
         toggle: Shortcut,
-        on_input: impl Fn(Input) + Send + 'static,
+        captions_toggle: Option<Shortcut>,
+        on_event: impl Fn(HotkeyEvent) + Send + 'static,
     ) -> Result<Self, Error> {
         if !hold.is_valid() {
             return Err(Error::NeedsModifier(hold));
@@ -178,13 +185,28 @@ impl Hotkeys {
         if !toggle.is_valid() {
             return Err(Error::NeedsModifier(toggle));
         }
+        if let Some(captions) = &captions_toggle
+            && !captions.is_valid()
+        {
+            return Err(Error::NeedsModifier(captions.clone()));
+        }
         if hold == toggle {
             return Err(Error::Duplicate(hold));
         }
+        if let Some(captions) = &captions_toggle
+            && (*captions == hold || *captions == toggle)
+        {
+            return Err(Error::Duplicate(captions.clone()));
+        }
         let tap = Tap::new()?;
-        tracing::debug!(hold = %hold, toggle = %toggle, "hotkeys started");
+        tracing::debug!(
+            hold = %hold,
+            toggle = %toggle,
+            captions = ?captions_toggle.as_ref().map(ToString::to_string),
+            "hotkeys started"
+        );
         let (stop, stopped) = mpsc::channel();
-        let mut matcher = Matcher::new(hold, toggle);
+        let mut matcher = Matcher::new(hold, toggle, captions_toggle);
         thread::Builder::new()
             .name("hotkeys".into())
             .spawn(move || {
@@ -196,15 +218,14 @@ impl Hotkeys {
                     }
                     match event {
                         Ok(event) => {
-                            if let Some(input) = matcher.process(event.kind) {
-                                if matches!(input, Input::HoldDown | Input::HoldUp | Input::Toggle)
-                                {
-                                    tracing::debug!(?input, "hotkey matched");
+                            if let Some(matched) = matcher.process(event.kind) {
+                                if !matches!(matched, HotkeyEvent::Dictation(Input::Cancel)) {
+                                    tracing::debug!(?matched, "hotkey matched");
                                 }
-                                if matcher.fired_with_win(input) {
+                                if matcher.fired_with_win(matched) {
                                     mask_start_menu();
                                 }
-                                on_input(input);
+                                on_event(matched);
                             }
                         }
                         Err(RecvTimeoutError::Timeout) => {}
@@ -220,27 +241,29 @@ impl Hotkeys {
     }
 }
 
-/// Turns key events into session inputs. keytap's chord matcher isn't used: it prefers the longest
+/// Turns key events into hotkey events. keytap's chord matcher isn't used: it prefers the longest
 /// match and ignores other chords while a toggle is active, which would swallow Esc mid-dictation.
 struct Matcher {
     hold: Shortcut,
     toggle: Shortcut,
+    captions_toggle: Option<Shortcut>,
     held: HashSet<Key>,
     holding: bool,
 }
 
 impl Matcher {
-    fn new(hold: Shortcut, toggle: Shortcut) -> Self {
+    fn new(hold: Shortcut, toggle: Shortcut, captions_toggle: Option<Shortcut>) -> Self {
         Self {
             hold,
             toggle,
+            captions_toggle,
             held: HashSet::new(),
             holding: false,
         }
     }
 
     /// A shortcut fires when its last key goes down, not when an unrelated key joins it.
-    fn process(&mut self, event: EventKind) -> Option<Input> {
+    fn process(&mut self, event: EventKind) -> Option<HotkeyEvent> {
         match event {
             // Unnamed keys include the Start menu mask this app sends while Win is held.
             EventKind::KeyDown(Key::Unknown(_))
@@ -249,12 +272,18 @@ impl Matcher {
             EventKind::KeyDown(key) => {
                 self.held.insert(key);
                 if key == Key::Escape {
-                    Some(Input::Cancel)
+                    Some(HotkeyEvent::Dictation(Input::Cancel))
                 } else if self.hold.contains(key) && self.hold.is_held(&self.held) {
                     self.holding = true;
-                    Some(Input::HoldDown)
+                    Some(HotkeyEvent::Dictation(Input::HoldDown))
                 } else if self.toggle.contains(key) && self.toggle.is_held(&self.held) {
-                    Some(Input::Toggle)
+                    Some(HotkeyEvent::Dictation(Input::Toggle))
+                } else if self
+                    .captions_toggle
+                    .as_ref()
+                    .is_some_and(|c| c.contains(key) && c.is_held(&self.held))
+                {
+                    Some(HotkeyEvent::CaptionsToggle)
                 } else {
                     None
                 }
@@ -263,7 +292,7 @@ impl Matcher {
                 self.held.remove(&key);
                 if self.holding && self.hold.contains(key) {
                     self.holding = false;
-                    Some(Input::HoldUp)
+                    Some(HotkeyEvent::Dictation(Input::HoldUp))
                 } else {
                     None
                 }
@@ -271,11 +300,15 @@ impl Matcher {
         }
     }
 
-    fn fired_with_win(&self, input: Input) -> bool {
-        match input {
-            Input::HoldDown => self.hold.uses_win(),
-            Input::Toggle => self.toggle.uses_win(),
-            _ => false,
+    fn fired_with_win(&self, event: HotkeyEvent) -> bool {
+        match event {
+            HotkeyEvent::Dictation(Input::HoldDown) => self.hold.uses_win(),
+            HotkeyEvent::Dictation(Input::Toggle) => self.toggle.uses_win(),
+            HotkeyEvent::CaptionsToggle => self
+                .captions_toggle
+                .as_ref()
+                .is_some_and(Shortcut::uses_win),
+            HotkeyEvent::Dictation(_) => false,
         }
     }
 }
@@ -323,13 +356,13 @@ mod tests {
     use keytap::EventKind::{KeyDown, KeyRepeat, KeyUp};
     use keytap::{EventKind, Key, RawCode};
 
-    use super::{Error, Input, Matcher, Recording, Shortcut};
+    use super::{Error, HotkeyEvent, Input, Matcher, Recording, Shortcut};
 
     fn shortcut(keys: impl IntoIterator<Item = Key>) -> Shortcut {
         Shortcut::new(keys).expect("valid shortcut")
     }
 
-    fn run(matcher: &mut Matcher, events: &[EventKind]) -> Vec<Input> {
+    fn run(matcher: &mut Matcher, events: &[EventKind]) -> Vec<HotkeyEvent> {
         events.iter().filter_map(|&e| matcher.process(e)).collect()
     }
 
@@ -337,6 +370,7 @@ mod tests {
         Matcher::new(
             shortcut([Key::ControlLeft, Key::MetaLeft]),
             shortcut([Key::ControlLeft, Key::AltLeft, Key::J]),
+            Some(shortcut([Key::ControlLeft, Key::AltLeft, Key::K])),
         )
     }
 
@@ -380,7 +414,13 @@ mod tests {
             KeyUp(Key::ControlLeft),
             KeyUp(Key::MetaLeft),
         ];
-        assert_eq!(run(&mut m, &events), [Input::HoldDown, Input::HoldUp]);
+        assert_eq!(
+            run(&mut m, &events),
+            [
+                HotkeyEvent::Dictation(Input::HoldDown),
+                HotkeyEvent::Dictation(Input::HoldUp)
+            ]
+        );
     }
 
     #[test]
@@ -393,7 +433,13 @@ mod tests {
             KeyUp(Key::Unknown(RawCode(0xE8))),
             KeyUp(Key::MetaLeft),
         ];
-        assert_eq!(run(&mut m, &events), [Input::HoldDown, Input::HoldUp]);
+        assert_eq!(
+            run(&mut m, &events),
+            [
+                HotkeyEvent::Dictation(Input::HoldDown),
+                HotkeyEvent::Dictation(Input::HoldUp)
+            ]
+        );
     }
 
     #[test]
@@ -404,7 +450,13 @@ mod tests {
             KeyDown(Key::MetaLeft),
             KeyDown(Key::Escape),
         ];
-        assert_eq!(run(&mut m, &events), [Input::HoldDown, Input::Cancel]);
+        assert_eq!(
+            run(&mut m, &events),
+            [
+                HotkeyEvent::Dictation(Input::HoldDown),
+                HotkeyEvent::Dictation(Input::Cancel)
+            ]
+        );
     }
 
     #[test]
@@ -419,8 +471,31 @@ mod tests {
             KeyUp(Key::AltLeft),
             KeyUp(Key::ControlLeft),
         ];
-        assert_eq!(run(&mut m, &press), [Input::Toggle]);
-        assert_eq!(run(&mut m, &press), [Input::Toggle]);
+        assert_eq!(run(&mut m, &press), [HotkeyEvent::Dictation(Input::Toggle)]);
+        assert_eq!(run(&mut m, &press), [HotkeyEvent::Dictation(Input::Toggle)]);
+    }
+
+    #[test]
+    fn captions_toggle_fires_and_respects_win_mask() {
+        let mut m = matcher();
+        let press = [
+            KeyDown(Key::ControlLeft),
+            KeyDown(Key::AltLeft),
+            KeyDown(Key::K),
+            KeyRepeat(Key::K),
+            KeyUp(Key::K),
+            KeyUp(Key::AltLeft),
+            KeyUp(Key::ControlLeft),
+        ];
+        assert_eq!(run(&mut m, &press), [HotkeyEvent::CaptionsToggle]);
+        assert!(!m.fired_with_win(HotkeyEvent::CaptionsToggle));
+
+        let with_win = Matcher::new(
+            shortcut([Key::ControlLeft, Key::AltLeft, Key::J]),
+            shortcut([Key::ControlLeft, Key::AltLeft, Key::H]),
+            Some(shortcut([Key::MetaLeft, Key::AltLeft, Key::K])),
+        );
+        assert!(with_win.fired_with_win(HotkeyEvent::CaptionsToggle));
     }
 
     fn record(events: &[EventKind]) -> Option<Result<Option<Shortcut>, Error>> {
@@ -505,13 +580,31 @@ mod tests {
         let parsed: Doc = toml::from_str("keys = [\"K\"]").expect("deserializes without crashing");
         assert!(!parsed.keys.is_valid());
         let valid = shortcut([Key::ControlLeft, Key::MetaLeft]);
+        let other = shortcut([Key::ControlLeft, Key::AltLeft, Key::J]);
         assert!(matches!(
-            super::Hotkeys::start(parsed.keys.clone(), valid.clone(), |_| {}),
+            super::Hotkeys::start(parsed.keys.clone(), valid.clone(), None, |_| {}),
             Err(Error::NeedsModifier(_))
         ));
         assert!(matches!(
-            super::Hotkeys::start(valid, parsed.keys, |_| {}),
+            super::Hotkeys::start(valid.clone(), parsed.keys.clone(), None, |_| {}),
             Err(Error::NeedsModifier(_))
+        ));
+        assert!(matches!(
+            super::Hotkeys::start(valid.clone(), other.clone(), Some(parsed.keys), |_| {}),
+            Err(Error::NeedsModifier(_))
+        ));
+        assert!(matches!(
+            super::Hotkeys::start(valid.clone(), other.clone(), Some(valid), |_| {}),
+            Err(Error::Duplicate(_))
+        ));
+        assert!(matches!(
+            super::Hotkeys::start(
+                shortcut([Key::ControlLeft, Key::MetaLeft]),
+                other.clone(),
+                Some(other),
+                |_| {}
+            ),
+            Err(Error::Duplicate(_))
         ));
     }
 
@@ -550,7 +643,10 @@ mod tests {
         ];
         assert_eq!(
             run(&mut m, &while_holding_w),
-            [Input::HoldDown, Input::HoldUp]
+            [
+                HotkeyEvent::Dictation(Input::HoldDown),
+                HotkeyEvent::Dictation(Input::HoldUp)
+            ]
         );
     }
 }

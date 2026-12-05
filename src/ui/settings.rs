@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -30,7 +30,9 @@ use keytap::{EventKind, Key, Tap, TryRecvError};
 use super::MainView;
 use crate::app::{Event, Events};
 use crate::autostart;
-use crate::config::{self, Config, Overlay};
+use crate::config::{
+    self, CaptionsMaxDuration, Config, LIVE_CAPTIONS_SUPPORTED, Overlay, SilenceTimeout,
+};
 use crate::history::{self, History, Retention, SaveAudio};
 use crate::hotkeys::{self, Recording, Shortcut};
 use crate::keys::{self, ApiKey};
@@ -41,6 +43,9 @@ use crate::provider;
 /// Google's terms (effective 2026-03-23) let it use unpaid-tier content to improve its products.
 const FREE_TIER_NOTICE: &str = "Google may use what you dictate to improve its products. Turn \
                                 this off if billing is enabled on the key's Google Cloud project.";
+const CAPTIONS_FREE_TIER_WARNING: &str = "Live captions stream all system audio — including other people's voices — to Google. On a \
+     free-tier key, Google may use that audio to improve its products. Turn off Free tier key \
+     under Speech if billing is enabled on this key.";
 const KEY_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub(super) struct Props {
@@ -67,7 +72,11 @@ pub(super) fn render(state: &Entity<SettingsState>, props: Props, cx: &App) -> S
         // The search box would be the screen's loudest element for about fifteen settings.
         .header_style(&StyleRefinement::default().hidden())
         .with_group_variant(GroupBoxVariant::Fill)
-        .pages(pages(props, cx).map(|page| page.header_style(&page_header())))
+        .pages(
+            pages(props, cx)
+                .into_iter()
+                .map(|page| page.header_style(&page_header())),
+        )
 }
 
 /// A page's title and description, without the rule under them.
@@ -80,14 +89,141 @@ fn page_header() -> StyleRefinement {
 }
 
 /// The Settings sidebar's pages, in `SettingsPage` order.
-fn pages(props: Props, cx: &App) -> [SettingPage; 4] {
+fn pages(props: Props, cx: &App) -> Vec<SettingPage> {
     let config = cx.global::<Config>();
-    [
+    let mut pages = vec![
         general_page(config, props.autostart, props.view),
         speech_page(config, props.key_saver),
-        input_page(props.recorder, props.microphones),
-        history_page(config.keep_history),
-    ]
+    ];
+    if LIVE_CAPTIONS_SUPPORTED {
+        pages.push(captions_page(config));
+    }
+    pages.push(input_page(props.recorder, props.microphones));
+    pages.push(history_page(config.keep_history));
+    pages
+}
+
+fn captions_page(config: &Config) -> SettingPage {
+    let translating = config.captions_translate_to.is_some();
+    let translate_models: Vec<(SharedString, SharedString)> = config
+        .provider()
+        .translate_models()
+        .iter()
+        .map(|m| (m.id.into(), m.name.into()))
+        .collect();
+    let mut main_items = Vec::new();
+    if config.free_tier {
+        main_items.push(captions_free_tier_item(
+            !config.captions_free_tier_acknowledged,
+        ));
+    }
+    main_items.extend([
+        SettingItem::new(
+            "Translate to",
+            SettingField::render(|options, window, cx| {
+                translate_picker(options.size(), options.is_disabled(), window, cx)
+            }),
+        )
+        .description(
+            "Leave off to caption in the spoken language, or pick a language to translate into.",
+        ),
+        SettingItem::new(
+            "Translation model",
+            SettingField::dropdown(
+                translate_models,
+                |cx| {
+                    let config = cx.global::<Config>();
+                    config
+                        .provider()
+                        .translate_model(&config.translate_model)
+                        .map_or_else(SharedString::default, |m| m.id.into())
+                },
+                |value, cx| config::update(cx, |c| c.translate_model = value.into()),
+            ),
+        )
+        .disabled(!translating)
+        .description("Used when Translate to is set."),
+    ]);
+    SettingPage::new("Captions")
+        .icon(Icon::new(Lucide::Captions))
+        .description("Live subtitles and translation for system audio.")
+        .group(SettingGroup::new().items(main_items))
+        .group(heading("Session limits", None))
+        .group(captions_limits_group())
+}
+
+fn captions_free_tier_item(needs_confirm: bool) -> SettingItem {
+    SettingItem::render(move |_, _, _| {
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                Alert::warning("captions-free-tier-warning", CAPTIONS_FREE_TIER_WARNING)
+                    .title("Free-tier key"),
+            )
+            .when(needs_confirm, |this| {
+                this.child(
+                    h_flex().child(
+                        Button::new("confirm-start-captions")
+                            .primary()
+                            .label("Start live captions")
+                            .on_click(|_, _, cx| {
+                                config::update(cx, |c| {
+                                    c.captions_free_tier_acknowledged = true;
+                                });
+                                cx.global::<Events>().send(Event::StartCaptionsConfirmed);
+                            }),
+                    ),
+                )
+            })
+    })
+}
+
+fn captions_limits_group() -> SettingGroup {
+    let durations: Vec<(SharedString, SharedString)> = CaptionsMaxDuration::ALL
+        .iter()
+        .map(|d| (d.label().into(), d.label().into()))
+        .collect();
+    let silences: Vec<(SharedString, SharedString)> = SilenceTimeout::ALL
+        .iter()
+        .map(|s| (s.label().into(), s.label().into()))
+        .collect();
+    SettingGroup::new().items([
+        SettingItem::new(
+            "Max session duration",
+            SettingField::dropdown(
+                durations,
+                |cx| cx.global::<Config>().captions_max_duration.label().into(),
+                |value, cx| {
+                    if let Some(&limit) =
+                        CaptionsMaxDuration::ALL.iter().find(|d| value == d.label())
+                    {
+                        config::update(cx, |c| c.captions_max_duration = limit);
+                    }
+                },
+            ),
+        )
+        .description("Stops captions automatically to keep sessions bounded."),
+        SettingItem::new(
+            "Auto-stop after silence",
+            SettingField::dropdown(
+                silences,
+                |cx| {
+                    cx.global::<Config>()
+                        .captions_silence_timeout
+                        .label()
+                        .into()
+                },
+                |value, cx| {
+                    if let Some(&timeout) = SilenceTimeout::ALL.iter().find(|s| value == s.label())
+                    {
+                        config::update(cx, |c| c.captions_silence_timeout = timeout);
+                    }
+                },
+            ),
+        )
+        .description("Stops captions if no system audio plays for this long."),
+    ])
 }
 
 fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
@@ -192,6 +328,27 @@ fn input_page(
     recorder: Entity<ShortcutRecorder>,
     microphones: Vec<(SharedString, SharedString)>,
 ) -> SettingPage {
+    let mut shortcuts = vec![
+        SettingItem::new(
+            "Hold to talk",
+            hotkey_field("hold-hotkey", HotkeyTarget::Hold, recorder.clone()),
+        )
+        .description("Hold, speak, let go. The text is typed where your cursor is."),
+        SettingItem::new(
+            "Start and stop",
+            hotkey_field("toggle-hotkey", HotkeyTarget::Toggle, recorder.clone()),
+        )
+        .description("Press once to start, again to stop. Esc cancels."),
+    ];
+    if LIVE_CAPTIONS_SUPPORTED {
+        shortcuts.push(
+            SettingItem::new(
+                "Live captions",
+                hotkey_field("captions-hotkey", HotkeyTarget::Captions, recorder),
+            )
+            .description("Starts or stops live captions for system audio."),
+        );
+    }
     SettingPage::new("Input")
         .icon(Icon::new(Lucide::Keyboard))
         .description("The keys that start a dictation and the microphone that hears it.")
@@ -202,20 +359,7 @@ fn input_page(
                  Ctrl+Win work.",
             ),
         ))
-        .group(
-            SettingGroup::new().items([
-                SettingItem::new(
-                    "Hold to talk",
-                    hotkey_field("hold-hotkey", HotkeyTarget::Hold, recorder.clone()),
-                )
-                .description("Hold, speak, let go. The text is typed where your cursor is."),
-                SettingItem::new(
-                    "Start and stop",
-                    hotkey_field("toggle-hotkey", HotkeyTarget::Toggle, recorder),
-                )
-                .description("Press once to start, again to stop. Esc cancels."),
-            ]),
-        )
+        .group(SettingGroup::new().items(shortcuts))
         .group(heading("Microphone", None))
         .group(SettingGroup::new().item(SettingItem::new(
             "Input device",
@@ -531,18 +675,32 @@ impl KeySaver {
             );
             return;
         }
+        let is_current_provider = cx.global::<Config>().provider == pending.provider_id;
         let reset_free_tier =
             should_reset_free_tier(previous, &pending.value, cx.global::<Config>().free_tier)
-                && cx.global::<Config>().provider == pending.provider_id;
+                && is_current_provider;
+        let reset_captions_ack =
+            should_reset_captions_ack(previous, &pending.value) && is_current_provider;
         self.committed.insert(pending.provider_id, pending.value);
-        if reset_free_tier {
-            config::update(cx, |c| c.free_tier = true);
+        if reset_free_tier || reset_captions_ack {
+            config::update(cx, |c| {
+                if reset_free_tier {
+                    c.free_tier = true;
+                }
+                if reset_captions_ack {
+                    c.captions_free_tier_acknowledged = false;
+                }
+            });
         }
     }
 }
 
 fn should_reset_free_tier(previous: &str, new_trimmed: &str, free_tier: bool) -> bool {
     !free_tier && !new_trimmed.is_empty() && new_trimmed != previous
+}
+
+fn should_reset_captions_ack(previous: &str, new_trimmed: &str) -> bool {
+    !new_trimmed.is_empty() && new_trimmed != previous
 }
 
 fn notify_error(
@@ -654,6 +812,7 @@ const RECORD_POLL: Duration = Duration::from_millis(10);
 enum HotkeyTarget {
     Hold,
     Toggle,
+    Captions,
 }
 
 struct ActiveRecording {
@@ -774,6 +933,8 @@ fn hotkey_field(
     SettingField::render(move |_, _, cx| {
         let state = recorder.read(cx);
         let recording = state.is_recording(target);
+        let has_captions_shortcut =
+            target == HotkeyTarget::Captions && cx.global::<Config>().captions_keys.is_some();
         let content = match state.error_for(target) {
             Some(error) => Label::new(error.clone())
                 .text_color(cx.theme().danger)
@@ -784,25 +945,49 @@ fn hotkey_field(
             None => {
                 let config = cx.global::<Config>();
                 let shortcut = match target {
-                    HotkeyTarget::Hold => &config.hold_keys,
-                    HotkeyTarget::Toggle => &config.toggle_keys,
+                    HotkeyTarget::Hold => Some(&config.hold_keys),
+                    HotkeyTarget::Toggle => Some(&config.toggle_keys),
+                    HotkeyTarget::Captions => config.captions_keys.as_ref(),
                 };
-                h_flex()
-                    .gap_1()
-                    .children(shortcut.names().map(Kbd::label))
-                    .into_any_element()
+                match shortcut {
+                    Some(shortcut) => h_flex()
+                        .gap_1()
+                        .children(shortcut.names().map(Kbd::label))
+                        .into_any_element(),
+                    None => Label::new("Off")
+                        .text_color(cx.theme().muted_foreground)
+                        .into_any_element(),
+                }
             }
         };
-        let recorder = recorder.clone();
-        Button::new(id)
+        let recorder_for_record = recorder.clone();
+        let button = Button::new(id)
             .child(content)
             .outline()
             .selected(recording)
             .tab_stop(false)
             .w_48()
             .on_click(move |_, window, cx| {
-                recorder.update(cx, |recorder, cx| recorder.toggle(target, window, cx));
-            })
+                recorder_for_record.update(cx, |recorder, cx| {
+                    recorder.toggle(target, window, cx);
+                });
+            });
+        h_flex().items_center().gap_2().child(button).when(
+            has_captions_shortcut && !recording,
+            |this| {
+                let recorder = recorder.clone();
+                this.child(
+                    Button::new("clear-captions-hotkey")
+                        .label("Clear")
+                        .outline()
+                        .tab_stop(false)
+                        .on_click(move |_, _, cx| {
+                            recorder.update(cx, ShortcutRecorder::cancel);
+                            config::update(cx, |c| c.captions_keys = None);
+                        }),
+                )
+            },
+        )
     })
 }
 
@@ -811,11 +996,12 @@ fn validate_shortcut(
     shortcut: Shortcut,
     config: &Config,
 ) -> Result<Shortcut, hotkeys::Error> {
-    let other = match target {
-        HotkeyTarget::Hold => &config.toggle_keys,
-        HotkeyTarget::Toggle => &config.hold_keys,
+    let others: [Option<&Shortcut>; 2] = match target {
+        HotkeyTarget::Hold => [Some(&config.toggle_keys), config.captions_keys.as_ref()],
+        HotkeyTarget::Toggle => [Some(&config.hold_keys), config.captions_keys.as_ref()],
+        HotkeyTarget::Captions => [Some(&config.hold_keys), Some(&config.toggle_keys)],
     };
-    if shortcut == *other {
+    if others.into_iter().flatten().any(|other| *other == shortcut) {
         Err(hotkeys::Error::Duplicate(shortcut))
     } else {
         Ok(shortcut)
@@ -836,6 +1022,7 @@ fn finish(
                 config::update(cx, |c| match target {
                     HotkeyTarget::Hold => c.hold_keys = shortcut,
                     HotkeyTarget::Toggle => c.toggle_keys = shortcut,
+                    HotkeyTarget::Captions => c.captions_keys = Some(shortcut),
                 });
                 None
             }
@@ -996,14 +1183,104 @@ fn languages_picker(
     )
 }
 
+struct TranslatePickerState {
+    combobox: Entity<ComboboxState<SearchableVec<LanguageOption>>>,
+    last_synced: Option<String>,
+    _subscription: Subscription,
+}
+
+fn translate_options(saved: Option<&str>) -> Vec<LanguageOption> {
+    let mut items = Vec::with_capacity(1 + languages::TRANSLATE_TARGETS.len() + 1);
+    items.push(LanguageOption {
+        code: SharedString::new_static(""),
+        name: SharedString::new_static("Off (original language)"),
+    });
+    for lang in languages::TRANSLATE_TARGETS {
+        items.push(LanguageOption {
+            code: SharedString::new_static(lang.code),
+            name: SharedString::new_static(lang.name),
+        });
+    }
+    if let Some(code) = saved
+        && !code.is_empty()
+        && languages::translate_name(code).is_none()
+    {
+        items.push(LanguageOption {
+            code: SharedString::from(code.to_owned()),
+            name: SharedString::from(code.to_owned()),
+        });
+    }
+    items
+}
+
+fn translate_picker(
+    size: gpui_kit::component::Size,
+    disabled: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Div {
+    let saved = cx.global::<Config>().captions_translate_to.clone();
+    let state = window.use_keyed_state("captions-translate-to", cx, |window, cx| {
+        let items = translate_options(saved.as_deref());
+        let initial_code = saved.as_deref().unwrap_or("");
+        let selected = items
+            .iter()
+            .position(|item| item.code.as_ref() == initial_code)
+            .map(|idx| vec![IndexPath::new(idx)])
+            .unwrap_or_default();
+        let combobox = cx.new(|cx| {
+            ComboboxState::new(SearchableVec::new(items), selected, window, cx).searchable(true)
+        });
+        let subscription = cx.subscribe_in(
+            &combobox,
+            window,
+            |picker: &mut TranslatePickerState, _, event, _, cx| {
+                let ComboboxEvent::Change(next) = event else {
+                    return;
+                };
+                let resolved = next
+                    .first()
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string);
+                picker.last_synced.clone_from(&resolved);
+                config::update(cx, |c| c.captions_translate_to = resolved);
+            },
+        );
+        TranslatePickerState {
+            combobox,
+            last_synced: saved.clone(),
+            _subscription: subscription,
+        }
+    });
+
+    if state.read(cx).last_synced != saved {
+        let value = SharedString::from(saved.clone().unwrap_or_default());
+        let combobox = state.read(cx).combobox.clone();
+        combobox.update(cx, |cb, cx| cb.set_selected_values(&[value], window, cx));
+        state.update(cx, |s, _| s.last_synced = saved);
+    }
+
+    let combobox = state.read(cx).combobox.clone();
+    div().w_64().child(
+        Combobox::new(&combobox)
+            .with_size(size)
+            .disabled(disabled)
+            .cleanable(false)
+            .menu_width(px(260.))
+            .menu_max_h(px(260.))
+            .search_placeholder("Search languages…")
+            .highlight_matches(true),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::SharedString;
     use keytap::Key;
 
     use super::{
-        HotkeyTarget, language_options, resolve_language_selection, should_reset_free_tier,
-        validate_shortcut,
+        HotkeyTarget, language_options, resolve_language_selection, should_reset_captions_ack,
+        should_reset_free_tier, validate_shortcut,
     };
     use crate::config::Config;
     use crate::hotkeys::{self, Shortcut};
@@ -1048,26 +1325,46 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_shortcut_is_rejected_for_both_fields() {
-        let config = Config::default();
+    fn duplicate_shortcut_is_rejected_across_all_three_fields() {
+        let mut config = Config::default();
+        let captions = Shortcut::new([Key::ControlLeft, Key::AltLeft, Key::K]).expect("valid");
+        config.captions_keys = Some(captions.clone());
+
         let hold_err = validate_shortcut(HotkeyTarget::Hold, config.toggle_keys.clone(), &config)
             .expect_err("hold matching toggle should fail");
         assert!(matches!(hold_err, hotkeys::Error::Duplicate(_)));
 
+        let hold_cap_err = validate_shortcut(HotkeyTarget::Hold, captions.clone(), &config)
+            .expect_err("hold matching captions should fail");
+        assert!(matches!(hold_cap_err, hotkeys::Error::Duplicate(_)));
+
         let toggle_err = validate_shortcut(HotkeyTarget::Toggle, config.hold_keys.clone(), &config)
             .expect_err("toggle matching hold should fail");
         assert!(matches!(toggle_err, hotkeys::Error::Duplicate(_)));
+
+        let cap_err = validate_shortcut(HotkeyTarget::Captions, config.hold_keys.clone(), &config)
+            .expect_err("captions matching hold should fail");
+        assert!(matches!(cap_err, hotkeys::Error::Duplicate(_)));
+
+        // Clearing captions lets hold/toggle reuse that chord.
+        config.captions_keys = None;
+        assert!(validate_shortcut(HotkeyTarget::Hold, captions, &config).is_ok());
 
         let distinct = Shortcut::new([Key::F9]).expect("F9 is valid");
         assert!(validate_shortcut(HotkeyTarget::Hold, distinct, &config).is_ok());
     }
 
     #[test]
-    fn free_tier_resets_only_when_committing_new_non_empty_key() {
+    fn free_tier_and_captions_ack_reset_when_committing_new_non_empty_key() {
         assert!(should_reset_free_tier("", "AIzaNew", false));
         assert!(should_reset_free_tier("AIzaOld", "AIzaNew", false));
         assert!(!should_reset_free_tier("AIzaOld", "AIzaOld", false));
         assert!(!should_reset_free_tier("AIzaOld", "", false));
         assert!(!should_reset_free_tier("", "AIzaNew", true));
+
+        assert!(should_reset_captions_ack("", "AIzaNew"));
+        assert!(should_reset_captions_ack("AIzaOld", "AIzaNew"));
+        assert!(!should_reset_captions_ack("AIzaOld", "AIzaOld"));
+        assert!(!should_reset_captions_ack("AIzaOld", ""));
     }
 }

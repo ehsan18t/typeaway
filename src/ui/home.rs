@@ -21,7 +21,7 @@ use super::{MainView, Screen};
 use crate::WAVE_LARGE;
 use crate::app::Activity;
 use crate::config::{self, Config};
-use crate::history::History;
+use crate::history::{EntryKind, History};
 
 /// How many dictations Home lists.
 const RECENT: usize = 3;
@@ -197,6 +197,7 @@ fn recent(view: &WeakEntity<MainView>, state: &MainView, cx: &App) -> impl IntoE
     let rows: Vec<_> = cx
         .global::<History>()
         .entries()
+        .filter(|entry| entry.kind == EntryKind::Dictation)
         .take(RECENT)
         .map(|entry| row(entry, Dated::InRow, view, state, cx).into_any_element())
         .collect();

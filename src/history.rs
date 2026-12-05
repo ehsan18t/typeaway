@@ -99,6 +99,14 @@ pub enum Transcript {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    #[default]
+    Dictation,
+    Captions,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     /// Unique, and the name of the recording file.
@@ -106,6 +114,8 @@ pub struct Entry {
     pub at: Timestamp,
     /// Length of the recording.
     pub seconds: f64,
+    #[serde(default)]
+    pub kind: EntryKind,
     pub transcript: Transcript,
     /// Whether `audio/<id>.wav` exists.
     pub has_audio: bool,
@@ -231,7 +241,7 @@ impl History {
     /// The newest dictation, when it failed: it's waiting for a retry.
     pub fn waiting(&self) -> Option<&Entry> {
         self.entries()
-            .next()
+            .find(|entry| entry.kind == EntryKind::Dictation)
             .filter(|entry| matches!(entry.transcript, Transcript::Failed(_)))
     }
 
@@ -262,6 +272,9 @@ impl History {
     }
 
     fn count(&mut self, entry: &Entry) {
+        if entry.kind != EntryKind::Dictation {
+            return;
+        }
         let today = ZonedDateTime::now().date();
         if self.day != Some(today) {
             self.day = Some(today);
@@ -410,6 +423,7 @@ pub fn record(cx: &mut App, transcript: Transcript, pcm: &[u8], seconds: f64) ->
         id: u64::try_from(now.as_millisecond()).unwrap_or_default(),
         at: now,
         seconds,
+        kind: EntryKind::Dictation,
         transcript,
         has_audio: false,
     };
@@ -425,6 +439,31 @@ pub fn record(cx: &mut App, transcript: Transcript, pcm: &[u8], seconds: f64) ->
         Ok(())
     });
     kept
+}
+
+/// Saves a live captions transcript when history is enabled, without saving audio or updating
+/// dictation totals.
+pub fn record_captions(cx: &mut App, text: &str, seconds: f64) {
+    let text = text.trim();
+    let config = cx.global::<Config>();
+    if !config.keep_history || text.is_empty() {
+        return;
+    }
+    let retention = config.history_retention;
+    let now = Timestamp::now();
+    let entry = Entry {
+        id: u64::try_from(now.as_millisecond()).unwrap_or_default(),
+        at: now,
+        seconds,
+        kind: EntryKind::Captions,
+        transcript: Transcript::Text(text.to_owned()),
+        has_audio: false,
+    };
+    update(cx, |history| {
+        history.add(entry, &[], SaveAudio::Never)?;
+        history.prune(retention)?;
+        Ok(())
+    });
 }
 
 pub fn retried(cx: &mut App, id: u64, transcript: Transcript) {
@@ -465,7 +504,7 @@ mod tests {
 
     use jiff::{SignedDuration, Timestamp};
 
-    use super::{Entry, History, Retention, SaveAudio, Transcript};
+    use super::{Entry, EntryKind, History, Retention, SaveAudio, Transcript};
     use crate::audio::wav;
 
     /// A fresh history in its own temporary folder.
@@ -480,6 +519,7 @@ mod tests {
             id,
             at: Timestamp::now() - SignedDuration::from_hours(days_ago * 24),
             seconds: 2.,
+            kind: EntryKind::Dictation,
             transcript,
             has_audio: false,
         }
@@ -669,5 +709,43 @@ mod tests {
             .expect("second retry succeeds");
         assert_eq!(history.total.dictations, 1);
         assert_eq!(history.today().dictations, 1);
+    }
+
+    #[test]
+    fn loads_legacy_m1_history_without_kind_and_isolates_captions() {
+        let history = history("m1-legacy-and-captions");
+        let legacy_json = r#"{
+            "entries": [{
+                "id": 100,
+                "at": "2026-12-05T10:00:00Z",
+                "seconds": 3.0,
+                "transcript": {"failed": "network"},
+                "has_audio": true
+            }],
+            "total": {"dictations": 0, "words": 0, "seconds": 0.0}
+        }"#;
+        history.ensure_dir().expect("dir");
+        fs::write(history.dir().join("history.json"), legacy_json).expect("wrote legacy");
+        let (mut loaded, warning) = History::load_or_recover_from(history.dir()).expect("loads");
+        assert!(warning.is_none());
+        assert_eq!(loaded.waiting().map(|e| e.id), Some(100));
+
+        // Adding a Captions entry must not hide the failed dictation or inflate dictation totals.
+        let caption = Entry {
+            id: 200,
+            at: Timestamp::now(),
+            seconds: 3600.,
+            kind: super::EntryKind::Captions,
+            transcript: text("a very long meeting transcript"),
+            has_audio: false,
+        };
+        loaded.count(&caption);
+        loaded
+            .add(caption, &[1, 2, 3], SaveAudio::Never)
+            .expect("added caption");
+        assert_eq!(loaded.waiting().map(|e| e.id), Some(100));
+        assert_eq!(loaded.total.dictations, 0);
+        assert_eq!(loaded.today().words, 0);
+        assert!(!loaded.entries().next().expect("newest").has_audio);
     }
 }

@@ -1,7 +1,8 @@
 //! Microphone capture as 16 kHz mono 16-bit PCM, the format the Gemini Live API expects.
 
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
@@ -19,22 +20,65 @@ pub const CHUNK_BYTES: usize = BYTES_PER_SECOND / 10;
 /// Little-endian PCM bytes, about 100 ms of audio.
 pub type Chunk = Vec<u8>;
 
+/// Trailing zero-PCM ticks (~1.5 s at 100 ms each) fed through the resampler when system audio
+/// loopback pauses on silence so server-side VAD commits the final utterance.
+const LOOPBACK_PAD_CHUNKS: usize = 15;
+const LOOPBACK_PAD_TICK: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Microphone,
+    SystemAudio,
+}
+
+impl Source {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Microphone => "microphone",
+            Self::SystemAudio => "system audio",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("microphone not found; pick one in Settings")]
     NoDevice,
-    #[error("microphone unavailable: {0}")]
-    Device(#[from] cpal::Error),
-    #[error("microphone sample format {0} isn't supported")]
-    Format(SampleFormat),
-    #[error("can't convert the microphone's sample rate: {0}")]
-    Resampler(#[from] rubato::ResamplerConstructionError),
+    #[error("system audio unavailable; check your output device")]
+    NoOutputDevice,
+    #[error("{} unavailable: {source}", kind.label())]
+    Device {
+        kind: Source,
+        #[source]
+        source: cpal::Error,
+    },
+    #[error("{} sample format {format} isn't supported", kind.label())]
+    Format { kind: Source, format: SampleFormat },
+    #[error("can't convert the {}'s sample rate: {source}", kind.label())]
+    Resampler {
+        kind: Source,
+        #[source]
+        source: rubato::ResamplerConstructionError,
+    },
+}
+
+impl Error {
+    pub fn is_stream_invalidated(&self) -> bool {
+        matches!(
+            self,
+            Self::Device { source, .. } if source.kind() == cpal::ErrorKind::StreamInvalidated
+        )
+    }
 }
 
 /// Input devices as `(id, name)` pairs, for the settings picker.
 pub fn microphones() -> Result<Vec<(String, String)>, Error> {
     Ok(cpal::default_host()
-        .input_devices()?
+        .input_devices()
+        .map_err(|source| Error::Device {
+            kind: Source::Microphone,
+            source,
+        })?
         .filter_map(|device| {
             let id = device.id().ok()?.to_string();
             Some((id, device.description().ok()?.name().to_owned()))
@@ -138,31 +182,97 @@ impl Recorder {
                 .and_then(|id| host.device_by_id(&id))
         }
         .ok_or(Error::NoDevice)?;
-        let supported = device.default_input_config()?;
+        let supported = device
+            .default_input_config()
+            .map_err(|source| Error::Device {
+                kind: Source::Microphone,
+                source,
+            })?;
+        Self::start_device(
+            job_id,
+            Source::Microphone,
+            &device,
+            &supported,
+            "audio-convert",
+            None,
+            chunks,
+            on_error,
+        )
+    }
+
+    /// Captures the system's default output device via loopback (e.g. WASAPI loopback on Windows).
+    pub fn start_loopback_with_error(
+        job_id: u64,
+        chunks: UnboundedSender<Chunk>,
+        on_error: impl FnOnce(Error) + Send + 'static,
+    ) -> Result<Self, Error> {
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or(Error::NoOutputDevice)?;
+        let supported = device
+            .default_output_config()
+            .map_err(|source| Error::Device {
+                kind: Source::SystemAudio,
+                source,
+            })?;
+        let pad_samples =
+            (supported.sample_rate() as usize / 10) * usize::from(supported.channels());
+        Self::start_device(
+            job_id,
+            Source::SystemAudio,
+            &device,
+            &supported,
+            "audio-loopback",
+            Some(LoopbackPad {
+                chunk_samples: pad_samples,
+                max_chunks: LOOPBACK_PAD_CHUNKS,
+                tick: LOOPBACK_PAD_TICK,
+            }),
+            chunks,
+            on_error,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal shared constructor for mic and loopback"
+    )]
+    fn start_device(
+        job_id: u64,
+        kind: Source,
+        device: &cpal::Device,
+        supported: &cpal::SupportedStreamConfig,
+        thread_name: &str,
+        pad: Option<LoopbackPad>,
+        chunks: UnboundedSender<Chunk>,
+        on_error: impl FnOnce(Error) + Send + 'static,
+    ) -> Result<Self, Error> {
         let rate = supported.sample_rate() as usize;
-        let converter = Converter::new(job_id, rate, supported.channels(), chunks)?;
+        let converter = Converter::new(job_id, rate, supported.channels(), chunks)
+            .map_err(|source| Error::Resampler { kind, source })?;
 
         let (raw_tx, raw_rx) = mpsc::channel();
         let config = supported.config();
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => build::<f32>(&device, config, raw_tx)?,
-            SampleFormat::I16 => build::<i16>(&device, config, raw_tx)?,
-            SampleFormat::I32 => build::<i32>(&device, config, raw_tx)?,
-            SampleFormat::U16 => build::<u16>(&device, config, raw_tx)?,
-            other => return Err(Error::Format(other)),
-        };
+            SampleFormat::F32 => build::<f32>(device, config, raw_tx),
+            SampleFormat::I16 => build::<i16>(device, config, raw_tx),
+            SampleFormat::I32 => build::<i32>(device, config, raw_tx),
+            SampleFormat::U16 => build::<u16>(device, config, raw_tx),
+            format => return Err(Error::Format { kind, format }),
+        }
+        .map_err(|source| Error::Device { kind, source })?;
 
         let worker = thread::Builder::new()
-            .name("audio-convert".into())
-            .spawn(move || run_converter(&raw_rx, converter, on_error))
-            .expect("spawn audio-convert thread");
-        if let Err(err) = stream.play() {
+            .name(thread_name.into())
+            .spawn(move || run_converter(&raw_rx, converter, kind, pad, on_error))
+            .expect("spawn audio converter thread");
+        if let Err(source) = stream.play() {
             drop(stream);
             let _ = worker.join();
-            return Err(err.into());
+            return Err(Error::Device { kind, source });
         }
         tracing::debug!(
             job_id,
+            source = kind.label(),
             sample_rate = rate,
             channels = supported.channels(),
             format = ?supported.sample_format(),
@@ -174,6 +284,13 @@ impl Recorder {
             worker: Some(worker),
         })
     }
+}
+
+#[derive(Clone, Copy)]
+struct LoopbackPad {
+    chunk_samples: usize,
+    max_chunks: usize,
+    tick: Duration,
 }
 
 enum RawEvent {
@@ -209,23 +326,53 @@ where
 fn run_converter(
     raw_rx: &mpsc::Receiver<RawEvent>,
     mut converter: Converter,
+    kind: Source,
+    pad: Option<LoopbackPad>,
     on_error: impl FnOnce(Error) + Send + 'static,
 ) {
     let mut on_error = Some(on_error);
-    while let Ok(event) = raw_rx.recv() {
+    let mut pad_remaining = 0usize;
+    let zeros = pad.map(|p| vec![0.0_f32; p.chunk_samples]);
+
+    loop {
+        let next = match (pad, pad_remaining) {
+            (Some(cfg), n) if n > 0 => match raw_rx.recv_timeout(cfg.tick) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(zeros) = zeros.as_deref() {
+                        converter.push(zeros);
+                    }
+                    pad_remaining -= 1;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
+            _ => raw_rx.recv().ok(),
+        };
+        let Some(event) = next else {
+            break;
+        };
         match event {
-            RawEvent::Samples(samples) => converter.push(&samples),
+            RawEvent::Samples(samples) => {
+                if let Some(cfg) = pad
+                    && samples.iter().any(|s| s.abs() > 1e-5)
+                {
+                    pad_remaining = cfg.max_chunks;
+                }
+                converter.push(&samples);
+            }
             RawEvent::Error(err) if is_non_fatal(&err) => {
                 tracing::debug!(
                     job_id = converter.job_id,
+                    source = kind.label(),
                     kind = ?err.kind(),
                     error = %err,
-                    "ignoring non-fatal microphone stream notice"
+                    "ignoring non-fatal audio stream notice"
                 );
             }
-            RawEvent::Error(err) => {
+            RawEvent::Error(source) => {
                 if let Some(cb) = on_error.take() {
-                    cb(Error::Device(err));
+                    cb(Error::Device { kind, source });
                 }
             }
         }
@@ -306,7 +453,7 @@ impl Converter {
         rate: usize,
         channels: u16,
         chunks: UnboundedSender<Chunk>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, rubato::ResamplerConstructionError> {
         let mode = if rate == SAMPLE_RATE {
             Mode::Passthrough
         } else {
@@ -498,8 +645,8 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::{
-        CHUNK_BYTES, Chunk, Converter, Error, Mode, RawEvent, SpeechDetector, WAV_HEADER,
-        has_speech, level, run_converter, to_pcm, wav,
+        CHUNK_BYTES, Chunk, Converter, Error, LoopbackPad, Mode, RawEvent, Source, SpeechDetector,
+        WAV_HEADER, has_speech, level, run_converter, to_pcm, wav,
     };
 
     #[test]
@@ -651,7 +798,7 @@ mod tests {
         let converter = Converter::new(1, 16_000, 1, chunks_tx).expect("valid converter");
 
         let worker = std::thread::spawn(move || {
-            run_converter(&raw_rx, converter, move |err| {
+            run_converter(&raw_rx, converter, Source::Microphone, None, move |err| {
                 let _ = err_tx.send(err);
             });
         });
@@ -666,7 +813,7 @@ mod tests {
             .expect("send error");
 
         let err = err_rx.recv().expect("receive stream error");
-        assert!(matches!(err, Error::Device(_)));
+        assert!(matches!(err, Error::Device { .. }));
         assert!(!chunks_rx.is_closed());
 
         drop(raw_tx);
@@ -683,7 +830,7 @@ mod tests {
         let converter = Converter::new(1, 16_000, 1, chunks_tx).expect("valid converter");
 
         let worker = std::thread::spawn(move || {
-            run_converter(&raw_rx, converter, move |err| {
+            run_converter(&raw_rx, converter, Source::Microphone, None, move |err| {
                 let _ = err_tx.send(err);
             });
         });
@@ -699,5 +846,44 @@ mod tests {
         worker.join().expect("join worker");
         assert!(err_rx.try_recv().is_err());
         assert_eq!(chunks_rx.try_recv().expect("flushed audio").len(), 200);
+    }
+
+    #[test]
+    fn loopback_trailing_silence_flushes_resampler_tail_and_stops() {
+        use std::time::Duration;
+
+        let (chunks_tx, chunks_rx) = unbounded_channel();
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let converter = Converter::new(1, 48_000, 1, chunks_tx).expect("48 kHz converter");
+        let pad = LoopbackPad {
+            chunk_samples: 4_800,
+            max_chunks: 3,
+            tick: Duration::from_millis(10),
+        };
+        let worker = std::thread::spawn(move || {
+            run_converter(&raw_rx, converter, Source::SystemAudio, Some(pad), |_| {});
+        });
+
+        // Pure-zero samples do not arm trailing silence padding.
+        raw_tx
+            .send(RawEvent::Samples(vec![0.0; 4_800]))
+            .expect("send silent");
+        std::thread::sleep(Duration::from_millis(45));
+        // Real audible samples arm padding; waiting > 3 ticks flushes the tail + 3 silent ticks.
+        raw_tx
+            .send(RawEvent::Samples(sine_wave(48_000, 4_800, 440., 0.25)))
+            .expect("send audible");
+        std::thread::sleep(Duration::from_millis(80));
+        drop(raw_tx);
+        worker.join().expect("join worker");
+
+        let chunks = collect_chunks(chunks_rx);
+        // 1 initial silent + 1 audible + 3 padded = 5 × 100 ms chunks (approx, accounting for FFT delay).
+        assert!(
+            chunks.len() >= 4 && chunks.len() <= 6,
+            "expected bounded trailing silence flush, got {} chunks",
+            chunks.len()
+        );
+        assert!(chunks.iter().any(|c| level(c) > 0.2));
     }
 }

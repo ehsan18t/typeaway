@@ -6,8 +6,9 @@ use gpui_kit::{
     WindowHandle, WindowKind, WindowOptions, div, point, pulsating_between, px, rgb, size, svg,
 };
 
+use crate::WAVE;
 use crate::app::Activity;
-use crate::{WAVE, os_window};
+use crate::os_window::{self, PhysicalRect};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
@@ -23,6 +24,9 @@ pub struct Pill {
     state: State,
     /// The microphone level of the latest chunks, oldest first, drawn as a moving waveform.
     levels: [f32; BARS],
+    visible: bool,
+    /// Default physical origin on the primary display, captured once on open.
+    default_origin: Option<(i32, i32)>,
 }
 
 const BARS: usize = 7;
@@ -170,7 +174,11 @@ fn sentence(text: &str) -> String {
 }
 
 /// Opens the overlay at the bottom centre of the primary display without taking focus.
-pub fn open(state: State, cx: &mut App) -> anyhow::Result<WindowHandle<Pill>> {
+pub fn open(
+    state: State,
+    captions_rect: Option<PhysicalRect>,
+    cx: &mut App,
+) -> anyhow::Result<WindowHandle<Pill>> {
     let area = size(px(560.), px(46.));
     let display = cx
         .primary_display()
@@ -193,6 +201,8 @@ pub fn open(state: State, cx: &mut App) -> anyhow::Result<WindowHandle<Pill>> {
     };
     cx.open_window(options, |window, cx| {
         os_window::frameless(window);
+        os_window::no_activate(window);
+        let default_origin = os_window::rect(window).map(|r| (r.left, r.top));
         cx.new(|cx| {
             cx.observe_global::<Activity>(|pill: &mut Pill, cx| {
                 if let Activity::Holding(level) | Activity::Toggled(level) = *cx.global() {
@@ -202,23 +212,38 @@ pub fn open(state: State, cx: &mut App) -> anyhow::Result<WindowHandle<Pill>> {
                 }
             })
             .detach();
-            Pill {
+            let mut pill = Pill {
                 state,
                 levels: [0.; BARS],
-            }
+                visible: true,
+                default_origin,
+            };
+            place(&mut pill, window, captions_rect);
+            pill
         })
     })
 }
 
-/// Shows `state`, bringing the pill back if it was hidden.
-pub fn set(handle: WindowHandle<Pill>, state: State, cx: &mut App) -> bool {
+/// Shows `state`, bringing the pill back if it was hidden. Repositions only when transitioning
+/// from hidden to shown so interim text updates never spam `SetWindowPos`.
+pub fn set(
+    handle: WindowHandle<Pill>,
+    state: State,
+    captions_rect: Option<PhysicalRect>,
+    cx: &mut App,
+) -> bool {
     match handle.update(cx, |pill, window, cx| {
         // A new dictation shouldn't start with the last one's waveform.
         if state == State::Listening(SharedString::default()) {
             pill.levels = [0.; BARS];
         }
+        let was_visible = pill.visible;
         pill.state = state;
-        os_window::show_inactive(window);
+        pill.visible = true;
+        if !was_visible {
+            place(pill, window, captions_rect);
+            os_window::show_inactive(window);
+        }
         cx.notify();
     }) {
         Ok(()) => true,
@@ -229,9 +254,50 @@ pub fn set(handle: WindowHandle<Pill>, state: State, cx: &mut App) -> bool {
     }
 }
 
+/// Repositions the pill if it is currently visible (called when captions open, hide or move).
+pub fn reposition(handle: WindowHandle<Pill>, captions_rect: Option<PhysicalRect>, cx: &mut App) {
+    let _ = handle.update(cx, |pill, window, _| {
+        if pill.visible {
+            place(pill, window, captions_rect);
+        }
+    });
+}
+
+fn place(pill: &mut Pill, window: &Window, captions_rect: Option<PhysicalRect>) {
+    let Some(current) = os_window::rect(window) else {
+        return;
+    };
+    let (default_x, default_y) = *pill
+        .default_origin
+        .get_or_insert((current.left, current.top));
+    let default_rect = PhysicalRect {
+        left: default_x,
+        top: default_y,
+        right: default_x + current.width(),
+        bottom: default_y + current.height(),
+    };
+    let (target_x, target_y) = match captions_rect {
+        Some(cap) if default_rect.intersects(cap) => {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "a 12 logical-pixel gap fits well within i32"
+            )]
+            let gap = (12. * window.scale_factor()).round() as i32;
+            (default_x, cap.top - current.height() - gap)
+        }
+        _ => (default_x, default_y),
+    };
+    if current.left != target_x || current.top != target_y {
+        os_window::move_to(window, target_x, target_y);
+    }
+}
+
 /// Hides the pill; it is reused for the next dictation rather than recreated.
 pub fn hide(handle: WindowHandle<Pill>, cx: &mut App) -> bool {
-    match handle.update(cx, |_, window, _| os_window::hide(window)) {
+    match handle.update(cx, |pill, window, _| {
+        pill.visible = false;
+        os_window::hide(window);
+    }) {
         Ok(()) => true,
         Err(err) => {
             tracing::warn!(error = %err, "overlay pill handle is stale");

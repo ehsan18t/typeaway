@@ -16,9 +16,9 @@ use gpui_kit::{
     point, px, size,
 };
 
-use crate::app::{Event, Events};
-use crate::config::{self, Config};
-use crate::os_window;
+use crate::app::{CaptionsActive, Event, Events};
+use crate::config::{self, Config, LIVE_CAPTIONS_SUPPORTED};
+use crate::{os_window, tray};
 
 const MENU_WIDTH: Pixels = px(220.);
 /// A list is as wide as its longest option, within these; a longer one is cut short.
@@ -36,15 +36,19 @@ const MOST_ROWS: usize = 8;
 enum List {
     Microphones,
     Models,
+    Translate,
 }
 
 impl List {
     /// How far down the menu its row is.
     fn row_top(self) -> Pixels {
-        let microphone = PADDING + ROW + DIVIDER;
+        let after_first_divider = PADDING + ROW + DIVIDER;
+        let offset = if LIVE_CAPTIONS_SUPPORTED { ROW } else { px(0.) };
+        let microphone = after_first_divider + offset;
         match self {
             Self::Microphones => microphone,
             Self::Models => microphone + ROW,
+            Self::Translate => microphone + ROW * 2.,
         }
     }
 }
@@ -128,7 +132,10 @@ impl TrayMenu {
 
     /// Room for the menu at the bottom left and the taller list on its right.
     fn area(&self, cx: &App) -> Size<Pixels> {
-        let tallest = list_height(self.microphones.len()).max(list_height(models(cx)));
+        let mut tallest = list_height(self.microphones.len()).max(list_height(models(cx)));
+        if LIVE_CAPTIONS_SUPPORTED {
+            tallest = tallest.max(list_height(translate_count(cx)));
+        }
         size(
             LIST_MAX_WIDTH + GAP + MENU_WIDTH,
             menu_height().max(tallest),
@@ -143,9 +150,10 @@ impl TrayMenu {
     }
 }
 
-/// Open, Microphone, Model, Free tier and Quit, with two dividers.
+/// Open, (Live captions), Microphone, Model, (Translate), Free tier and Quit, with two dividers.
 fn menu_height() -> Pixels {
-    PADDING * 2. + ROW * 5. + DIVIDER * 2.
+    let rows = if LIVE_CAPTIONS_SUPPORTED { 7. } else { 5. };
+    PADDING * 2. + ROW * rows + DIVIDER * 2.
 }
 
 fn list_height(options: usize) -> Pixels {
@@ -156,6 +164,10 @@ fn list_height(options: usize) -> Pixels {
 
 fn models(cx: &App) -> usize {
     cx.global::<Config>().provider().models().len()
+}
+
+fn translate_count(cx: &App) -> usize {
+    tray::translate_choices(cx.global::<Config>().captions_translate_to.as_deref()).len()
 }
 
 impl Render for TrayMenu {
@@ -173,12 +185,18 @@ impl Render for TrayMenu {
             let options = match open {
                 List::Microphones => self.microphones.len(),
                 List::Models => models(cx),
+                List::Translate => translate_count(cx),
             };
             let list_height = list_height(options);
             // Level with its row, like a system submenu, unless that runs off the bottom.
             let top = (height - menu_height() + open.row_top() - PADDING)
                 .min(height - list_height)
                 .max(px(0.));
+            let scroll_id = match open {
+                List::Microphones => "options-microphones",
+                List::Models => "options-models",
+                List::Translate => "options-translate",
+            };
             panel(cx)
                 .absolute()
                 .left(MENU_WIDTH + GAP)
@@ -188,7 +206,7 @@ impl Render for TrayMenu {
                 .h(list_height)
                 .child(
                     div()
-                        .id("options")
+                        .id(scroll_id)
                         .h_full()
                         .overflow_y_scroll()
                         .children(self.options(open, cx)),
@@ -239,24 +257,47 @@ impl TrayMenu {
                     let _ = click.update(cx, |menu, cx| menu.set_open(list, cx));
                 })
         };
-        vec![
+        let captions_active = cx.global::<CaptionsActive>().0;
+        let mut rows = vec![
             opener("open", "Open Typeaway", None)
                 .on_click(closing(|cx| cx.global::<Events>().send(Event::OpenWindow)))
                 .into_any_element(),
             divider(cx).into_any_element(),
-            opener("microphones", "Microphone", Some(List::Microphones)).into_any_element(),
-            opener("models", "Model", Some(List::Models)).into_any_element(),
+        ];
+        if LIVE_CAPTIONS_SUPPORTED {
+            rows.push(
+                opener("captions", "Live captions", None)
+                    .child(
+                        Switch::new("captions-switch")
+                            .xsmall()
+                            .checked(captions_active),
+                    )
+                    .on_click(closing(|cx| {
+                        cx.global::<Events>().send(Event::ToggleCaptions);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        rows.push(opener("microphones", "Microphone", Some(List::Microphones)).into_any_element());
+        rows.push(opener("models", "Model", Some(List::Models)).into_any_element());
+        if LIVE_CAPTIONS_SUPPORTED {
+            rows.push(opener("translate", "Translate", Some(List::Translate)).into_any_element());
+        }
+        rows.push(
             opener("free-tier", "Free tier key", None)
                 .child(Switch::new("free-tier-switch").xsmall().checked(free_tier))
                 .on_click(closing(move |cx| {
                     config::update(cx, |c| c.free_tier = !free_tier);
                 }))
                 .into_any_element(),
-            divider(cx).into_any_element(),
+        );
+        rows.push(divider(cx).into_any_element());
+        rows.push(
             opener("quit", "Quit Typeaway", None)
-                .on_click(closing(|cx| cx.quit()))
+                .on_click(closing(|cx| cx.global::<Events>().send(Event::Quit)))
                 .into_any_element(),
-        ]
+        );
+        rows
     }
 
     /// The list's options, the one in use ticked.
@@ -301,6 +342,21 @@ impl TrayMenu {
                             config::update(cx, |c| c.model = id.into());
                         }))
                         .into_any_element()
+                    })
+                    .collect()
+            }
+            List::Translate => {
+                let current = config.captions_translate_to.as_deref();
+                tray::translate_choices(current)
+                    .into_iter()
+                    .map(|(code, label)| {
+                        let checked = current == code.as_deref();
+                        let id = format!("translate-{}", code.as_deref().unwrap_or("off"));
+                        choice(id, label, checked, cx)
+                            .on_click(closing(move |cx| {
+                                config::update(cx, |c| c.captions_translate_to.clone_from(&code));
+                            }))
+                            .into_any_element()
                     })
                     .collect()
             }

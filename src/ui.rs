@@ -25,8 +25,8 @@ use gpui_kit::{
     WindowBounds, WindowOptions, actions, div, img, px, size, transparent_black,
 };
 
-use crate::app::{Activity, Tokio};
-use crate::config::Config;
+use crate::app::{Activity, CaptionsActive, Tokio};
+use crate::config::{Config, LIVE_CAPTIONS_SUPPORTED};
 use crate::history::History;
 use crate::{APP_ICON, audio, os_window};
 use settings::{KeySaver, Props as SettingsProps, ShortcutRecorder};
@@ -63,6 +63,24 @@ pub fn show(window: Option<AnyWindowHandle>, cx: &mut App) -> anyhow::Result<Any
     open(cx)
 }
 
+/// Shows the window and opens Settings → Captions (for first-time free-tier confirmation).
+pub fn show_settings_captions(
+    window: Option<AnyWindowHandle>,
+    cx: &mut App,
+) -> anyhow::Result<AnyWindowHandle> {
+    let handle = show(window, cx)?;
+    let _ = handle.update(cx, |root, window, cx| {
+        if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+            && let Ok(view) = root.read(cx).view().clone().downcast::<MainView>()
+        {
+            view.update(cx, |main, cx| {
+                main.open_settings(SettingsPage::Captions, window, cx);
+            });
+        }
+    });
+    Ok(handle)
+}
+
 fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -79,7 +97,9 @@ fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak.update(cx, |view, cx| view.prepare_hide(Some(window), cx));
             os_window::hide(window);
-            os_window::release_idle_memory();
+            if !cx.global::<CaptionsActive>().0 {
+                os_window::release_idle_memory();
+            }
             false
         });
         view
@@ -110,7 +130,23 @@ impl Screen {
 /// Settings pages other screens link to, by their place in the Settings sidebar.
 #[derive(Debug, Clone, Copy)]
 enum SettingsPage {
-    Input = 2,
+    Captions,
+    Input,
+}
+
+impl SettingsPage {
+    fn index(self) -> usize {
+        match self {
+            Self::Captions => 2,
+            Self::Input => {
+                if LIVE_CAPTIONS_SUPPORTED {
+                    3
+                } else {
+                    2
+                }
+            }
+        }
+    }
 }
 
 /// How long a copied dictation says so.
@@ -157,7 +193,9 @@ impl MainView {
                 if os_window::is_minimized(window) {
                     this.prepare_hide(Some(window), cx);
                     os_window::hide(window);
-                    os_window::release_idle_memory();
+                    if !cx.global::<CaptionsActive>().0 {
+                        os_window::release_idle_memory();
+                    }
                 }
             }),
             cx.observe_global::<Config>(|this, cx| {
@@ -239,7 +277,7 @@ impl MainView {
     fn open_settings(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
         self.go(Screen::Settings, cx);
         let index = SelectIndex {
-            page_ix: page as usize,
+            page_ix: page.index(),
             group_ix: None,
         };
         self.settings.update(cx, |state, cx| {

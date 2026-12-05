@@ -2,7 +2,7 @@
 
 use gpui_kit::{Pixels, Size, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute,
 };
@@ -11,11 +11,17 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, IsIconic, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync,
-    WM_MOUSEMOVE,
+    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsIconic, MA_NOACTIVATE,
+    PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WS_EX_NOACTIVATE,
 };
+
+use super::PhysicalRect;
+
+const NO_ACTIVATE_SUBCLASS_ID: usize = 1;
 
 /// Hides the window and its taskbar button.
 pub fn hide(window: &Window) {
@@ -69,6 +75,67 @@ pub fn frameless(window: &Window) {
     };
 }
 
+/// Keeps clicks on the window from stealing focus from the app the user is typing in.
+pub fn no_activate(window: &Window) {
+    let handle = hwnd(window);
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "WS_EX_NOACTIVATE is 0x0800_0000, well within signed 32-bit range"
+    )]
+    let no_activate_bit = WS_EX_NOACTIVATE.0 as isize;
+    // SAFETY: `handle` belongs to a live GPUI window. Setting `WS_EX_NOACTIVATE` and installing a
+    // subclass callback that removes itself on `WM_NCDESTROY` are valid operations on our window.
+    unsafe {
+        let ex_style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, ex_style | no_activate_bit);
+        let _ = SetWindowSubclass(handle, Some(no_activate_proc), NO_ACTIVATE_SUBCLASS_ID, 0);
+    }
+}
+
+/// Returns the window's screen rectangle in physical pixels.
+#[must_use]
+pub fn rect(window: &Window) -> Option<PhysicalRect> {
+    let mut bounds = RECT::default();
+    // SAFETY: the handle belongs to a live GPUI window and `bounds` is a valid out pointer.
+    unsafe { GetWindowRect(hwnd(window), &raw mut bounds) }.ok()?;
+    Some(PhysicalRect {
+        left: bounds.left,
+        top: bounds.top,
+        right: bounds.right,
+        bottom: bounds.bottom,
+    })
+}
+
+/// Moves the window to `(x, y)` in physical pixels, clamped to the nearest monitor's work area.
+pub fn move_to(window: &Window, x: i32, y: i32) {
+    let Some(current) = rect(window) else {
+        return;
+    };
+    let (width, height) = (current.width(), current.height());
+    let center = POINT {
+        x: x.saturating_add(width / 2),
+        y: y.saturating_add(height / 2),
+    };
+    let Some(area) = work_area(center) else {
+        return;
+    };
+    let clamped_x = x.clamp(area.left, (area.right - width).max(area.left));
+    let clamped_y = y.clamp(area.top, (area.bottom - height).max(area.top));
+    // Async for the same reason as `set`. SAFETY: the handle belongs to a live GPUI window; a
+    // failed move only leaves the window where it was.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd(window),
+            None,
+            clamped_x,
+            clamped_y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+    };
+}
+
 /// Places a menu window, `size` big, at the mouse pointer: it starts at the pointer and rises from
 /// it, moved left or up only as far as it takes to stay in the screen's work area.
 pub fn place_menu(window: &Window, size: Size<Pixels>) {
@@ -77,17 +144,9 @@ pub fn place_menu(window: &Window, size: Size<Pixels>) {
     if unsafe { GetCursorPos(&raw mut cursor) }.is_err() {
         return;
     }
-    // SAFETY: MonitorFromPoint takes a point by value and always returns a monitor with this flag.
-    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
-    let mut info = MONITORINFO {
-        cbSize: u32::try_from(size_of::<MONITORINFO>()).expect("a struct is a few bytes"),
-        ..MONITORINFO::default()
-    };
-    // SAFETY: `info` is a valid MONITORINFO with its size set, as the call requires.
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+    let Some(area) = work_area(cursor) else {
         return;
-    }
-    let area = info.rcWork;
+    };
     let scale = window.scale_factor();
     #[allow(
         clippy::cast_possible_truncation,
@@ -134,6 +193,43 @@ fn set(window: &Window, command: SHOW_WINDOW_CMD) {
     // SAFETY: the handle belongs to a live GPUI window. The return value is the previous
     // visibility, not an error.
     let _ = unsafe { ShowWindowAsync(hwnd(window), command) };
+}
+
+fn work_area(point: POINT) -> Option<RECT> {
+    // SAFETY: MonitorFromPoint takes a point by value and always returns a monitor with this flag.
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).expect("a struct is a few bytes"),
+        ..MONITORINFO::default()
+    };
+    // SAFETY: `info` is a valid MONITORINFO with its size set, as the call requires.
+    unsafe { GetMonitorInfoW(monitor, &raw mut info) }
+        .as_bool()
+        .then_some(info.rcWork)
+}
+
+unsafe extern "system" fn no_activate_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _subclass_id: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        #[allow(clippy::cast_possible_wrap, reason = "MA_NOACTIVATE is 3")]
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCDESTROY => {
+            // SAFETY: `hwnd` is the subclassed window being destroyed; removing this subclass on
+            // `WM_NCDESTROY` is required by `SetWindowSubclass`.
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(no_activate_proc), NO_ACTIVATE_SUBCLASS_ID);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+        }
+        // SAFETY: forwards unhandled messages to the next handler in `hwnd`'s subclass chain.
+        _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+    }
 }
 
 fn hwnd(window: &Window) -> HWND {

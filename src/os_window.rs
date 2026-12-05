@@ -7,5 +7,73 @@
 mod platform;
 
 pub use platform::{
-    frameless, hide, is_minimized, place_menu, release_idle_memory, show, show_inactive,
+    frameless, hide, is_minimized, move_to, no_activate, place_menu, rect, release_idle_memory,
+    show, show_inactive,
 };
+
+/// A screen rectangle in physical pixels, matching Win32's half-open `[left, right) x [top, bottom)`
+/// convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl PhysicalRect {
+    #[must_use]
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    #[must_use]
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+
+    #[must_use]
+    pub fn intersects(&self, other: Self) -> bool {
+        self.left.max(other.left) < self.right.min(other.right)
+            && self.top.max(other.top) < self.bottom.min(other.bottom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PhysicalRect;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> PhysicalRect {
+        PhysicalRect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn intersects_handles_overlap_touching_disjoint_negative_and_empty() {
+        let base = rect(0, 0, 100, 50);
+        assert_eq!(base.width(), 100);
+        assert_eq!(base.height(), 50);
+
+        // Partial overlap and containment.
+        assert!(base.intersects(rect(50, 25, 150, 75)));
+        assert!(base.intersects(rect(10, 10, 20, 20)));
+
+        // Touching edges do not overlap in half-open coordinates.
+        assert!(!base.intersects(rect(100, 0, 200, 50)));
+        assert!(!base.intersects(rect(0, 50, 100, 100)));
+
+        // Completely separate.
+        assert!(!base.intersects(rect(200, 200, 300, 250)));
+
+        // Negative coordinates (monitors left of or above the primary display).
+        assert!(rect(-200, -100, -50, 10).intersects(rect(-100, -20, 20, 40)));
+
+        // Empty rectangle inside `base` has zero area and does not intersect.
+        assert!(!base.intersects(rect(10, 10, 10, 20)));
+        assert!(!base.intersects(rect(10, 10, 20, 10)));
+    }
+}

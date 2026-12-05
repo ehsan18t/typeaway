@@ -22,6 +22,10 @@ pub trait Provider: Sync {
     fn key_source(&self) -> KeySource;
     /// The models Settings offers. The first is the default.
     fn models(&self) -> &'static [Model];
+    /// Translation models Settings offers for live captions. Empty if unsupported.
+    fn translate_models(&self) -> &'static [Model] {
+        &[]
+    }
     /// Asks the provider whether it accepts `key`, without sending any audio.
     fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Error>>;
     /// Streams `audio` until its sender is dropped and returns the final transcript.
@@ -32,6 +36,18 @@ pub trait Provider: Sync {
         audio: UnboundedReceiver<Chunk>,
         on_interim: OnInterim,
     ) -> BoxFuture<'static, Result<String, Error>>;
+    /// Streams `audio` continuously for live captions or live translation until `audio` closes.
+    fn stream_captions(
+        &self,
+        _request: CaptionRequest,
+        _audio: UnboundedReceiver<Chunk>,
+        _on_update: OnCaptionUpdate,
+    ) -> BoxFuture<'static, Result<(), Error>> {
+        let name = self.name();
+        Box::pin(std::future::ready(Err(Error::Refused(format!(
+            "{name} doesn't support live captions"
+        )))))
+    }
 }
 
 impl dyn Provider {
@@ -39,6 +55,15 @@ impl dyn Provider {
     pub fn model(&self, id: &str) -> &'static Model {
         let models = self.models();
         models.iter().find(|m| m.id == id).unwrap_or(&models[0])
+    }
+
+    /// The translation model with this id, or the default for an empty or unknown id.
+    pub fn translate_model(&self, id: &str) -> Option<&'static Model> {
+        let models = self.translate_models();
+        models
+            .iter()
+            .find(|m| m.id == id)
+            .or_else(|| models.first())
     }
 }
 
@@ -66,6 +91,7 @@ impl Model {
 }
 
 pub type OnInterim = Box<dyn Fn(String) + Send + Sync>;
+pub type OnCaptionUpdate = Box<dyn Fn(CaptionUpdate) + Send + Sync>;
 
 pub struct Request {
     pub key: ApiKey,
@@ -74,6 +100,31 @@ pub struct Request {
     pub smart: bool,
     pub languages: Vec<String>,
     pub vocabulary: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CaptionMode {
+    Transcribe {
+        languages: Vec<String>,
+        vocabulary: Vec<String>,
+    },
+    Translate {
+        model: &'static str,
+        target_language: String,
+    },
+}
+
+pub struct CaptionRequest {
+    pub key: ApiKey,
+    pub mode: CaptionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptionUpdate {
+    /// The full committed text and current in-progress interim text for this stream.
+    Text { committed: String, interim: String },
+    /// Transient status notice (e.g. reconnecting or skipped audio), or `None` once cleared.
+    Notice(Option<String>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -310,5 +361,24 @@ mod tests {
             assert_eq!(category, expected);
             assert!(!category.contains(sentinel));
         }
+    }
+
+    #[tokio::test]
+    async fn default_caption_methods_handle_unsupported_providers() {
+        let provider: &dyn Provider = &Fake { fail: false };
+        assert!(provider.translate_model("").is_none());
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let req = super::CaptionRequest {
+            key: ApiKey::new(String::new()),
+            mode: super::CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        let err = provider
+            .stream_captions(req, rx, Box::new(|_| {}))
+            .await
+            .expect_err("default stream_captions refuses");
+        assert!(matches!(err, Error::Refused(_)));
     }
 }

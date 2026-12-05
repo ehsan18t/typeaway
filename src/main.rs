@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod autostart;
+mod captions;
 mod config;
 mod history;
 mod hotkeys;
@@ -25,7 +26,15 @@ use gpui_kit::{AssetSource, QuitMode, SharedString};
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [AudioLines, Clock, Keyboard, List, SlidersHorizontal, Trash]
+    [
+        AudioLines,
+        Captions,
+        Clock,
+        Keyboard,
+        List,
+        SlidersHorizontal,
+        Trash
+    ]
 );
 
 /// The app icon, for `img`.
