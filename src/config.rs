@@ -393,6 +393,22 @@ impl Config {
             .map(String::from)
             .collect()
     }
+
+    /// Replaces the in-memory API key and resets free-tier captions consent whenever a different
+    /// non-empty key becomes active. Returns `true` when persisted consent fields changed.
+    pub fn replace_key(&mut self, key: Option<ApiKey>) -> bool {
+        let changed = self.key.as_ref().map(ApiKey::expose) != key.as_ref().map(ApiKey::expose);
+        let reset_consent = changed && key.is_some();
+        self.key = key;
+        if reset_consent {
+            let persist = !self.free_tier || self.captions_free_tier_acknowledged;
+            self.free_tier = true;
+            self.captions_free_tier_acknowledged = false;
+            persist
+        } else {
+            false
+        }
+    }
 }
 
 /// How many recent picks the language lists show above the rest.
@@ -414,10 +430,15 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Config)) {
     });
 }
 
-/// Updates the in-memory API key without writing `config.toml`.
+/// Updates the in-memory API key, resetting and persisting free-tier consent whenever a different
+/// non-empty key becomes active.
 pub fn set_key(cx: &mut App, key: Option<ApiKey>) {
     cx.update_global::<Config, _>(|config, _| {
-        config.key = key;
+        if config.replace_key(key)
+            && let Err(err) = config.save()
+        {
+            tracing::error!("saving settings failed: {err}");
+        }
     });
 }
 
@@ -572,5 +593,30 @@ captions_translate_to = \"ar\"
         let clashing = Config::parse("toggle_keys = [\"ControlLeft\", \"AltLeft\", \"K\"]\n")
             .expect("loads clashing upgrade");
         assert_eq!(clashing.captions_keys, None);
+    }
+
+    #[test]
+    fn replace_key_invalidates_consent_immediately_only_when_a_new_key_becomes_active() {
+        let mut config = Config {
+            key: Some(crate::keys::ApiKey::new("key-a".into())),
+            free_tier: false,
+            captions_free_tier_acknowledged: true,
+            ..Config::default()
+        };
+
+        // Re-setting the exact same key preserves consent and avoids rewriting settings.
+        assert!(!config.replace_key(Some(crate::keys::ApiKey::new("key-a".into()))));
+        assert!(!config.free_tier);
+        assert!(config.captions_free_tier_acknowledged);
+
+        // Switching to a different key immediately resets consent and requests persistence.
+        assert!(config.replace_key(Some(crate::keys::ApiKey::new("key-b".into()))));
+        assert!(config.free_tier);
+        assert!(!config.captions_free_tier_acknowledged);
+
+        // Subsequent edits while already unacknowledged don't rewrite settings repeatedly.
+        assert!(!config.replace_key(Some(crate::keys::ApiKey::new("key-bc".into()))));
+        assert!(config.free_tier);
+        assert!(!config.captions_free_tier_acknowledged);
     }
 }

@@ -52,10 +52,12 @@ impl KeySaver {
         cx: &mut Context<Self>,
     ) {
         let trimmed = value.trim();
-        config::set_key(
-            cx,
-            (!trimmed.is_empty()).then(|| ApiKey::new(trimmed.into())),
-        );
+        if cx.global::<Config>().provider == provider_id {
+            config::set_key(
+                cx,
+                (!trimmed.is_empty()).then(|| ApiKey::new(trimmed.into())),
+            );
+        }
         self.pending = Some(PendingKey {
             provider_id: provider_id.to_owned(),
             value: trimmed.to_owned(),
@@ -95,15 +97,7 @@ impl KeySaver {
         if cx.global::<KeyStoreError>().0.is_some() {
             cx.set_global(KeyStoreError(None));
         }
-        let is_current_provider = cx.global::<Config>().provider == pending.provider_id;
-        let committed_non_empty = !pending.value.is_empty();
         self.committed.insert(pending.provider_id, pending.value);
-        if is_current_provider && committed_non_empty {
-            config::update(cx, |c| {
-                c.free_tier = true;
-                c.captions_free_tier_acknowledged = false;
-            });
-        }
     }
 }
 
@@ -197,6 +191,6 @@ pub(super) fn set_provider(id: &str, key_saver: &Entity<KeySaver>, cx: &mut App)
     config::update(cx, |c| {
         c.provider = id.into();
         c.model.clear();
-        c.key = key;
+        c.replace_key(key);
     });
 }
