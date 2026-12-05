@@ -38,6 +38,12 @@ thread_local! {
     static VISIBILITY_SEQ: RefCell<Vec<(isize, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether [`hide`] can actually withdraw this window on the active display backend.
+#[must_use]
+pub fn can_hide(_: &Window) -> bool {
+    true
+}
+
 /// Hides the window and its taskbar button.
 pub fn hide(window: &Window) {
     set(window, SW_HIDE);

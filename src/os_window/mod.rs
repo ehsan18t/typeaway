@@ -7,7 +7,7 @@
 mod platform;
 
 pub use platform::{
-    frameless, hide, is_minimized, move_resize, move_resize_and_show_inactive, move_to,
+    can_hide, frameless, hide, is_minimized, move_resize, move_resize_and_show_inactive, move_to,
     move_to_and_show_inactive, no_activate, place_menu_and_show, rect, release_idle_memory,
     resizable, set_click_through, show, show_inactive,
 };

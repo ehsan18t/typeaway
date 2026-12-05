@@ -15,6 +15,12 @@ thread_local! {
     static X11: RefCell<Option<(RustConnection, u32)>> = const { RefCell::new(None) };
 }
 
+/// Whether [`hide`] can actually withdraw this window (true on X11, false on native Wayland).
+#[must_use]
+pub fn can_hide(window: &Window) -> bool {
+    xid(window).is_some()
+}
+
 /// Hides the window and, for WM-managed windows, withdraws it from the taskbar.
 pub fn hide(window: &Window) {
     let Some(xid) = xid(window) else {
