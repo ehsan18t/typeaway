@@ -160,28 +160,26 @@ fn forward_events(events: &Events, instance: Listener, cx: &mut App) {
         .detach();
 }
 
-/// `instance` is this copy's claim from [`instance::claim`]; a later launch opens the window.
-pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
-    let mut key_store_error = None;
-    let store_ready = match keys::init() {
-        Ok(()) => true,
+fn load_startup_key(provider_id: &str) -> (Option<keys::ApiKey>, Option<String>) {
+    if let Err(err) = keys::init() {
+        tracing::warn!(error = %err, "credential store unavailable at startup");
+        return (None, Some(key_store_setup_message(&err)));
+    }
+    match keys::load(provider_id) {
+        Ok(key) => (key, None),
         Err(err) => {
-            tracing::warn!(error = %err, "credential store unavailable at startup");
-            key_store_error = Some(key_store_setup_message(&err));
-            false
-        }
-    };
-    let (mut config, config_warning) = Config::load_or_recover()?;
-    crate::logging::set_debug(config.debug_logging);
-    if store_ready {
-        match keys::load(config.provider().id()) {
-            Ok(key) => config.key = key,
-            Err(err) => {
-                tracing::warn!(error = %err, "loading saved API key failed at startup");
-                key_store_error = Some(key_store_setup_message(&err));
-            }
+            tracing::warn!(error = %err, "loading saved API key failed at startup");
+            (None, Some(key_store_setup_message(&err)))
         }
     }
+}
+
+/// `instance` is this copy's claim from [`instance::claim`]; a later launch opens the window.
+pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
+    let (mut config, config_warning) = Config::load_or_recover()?;
+    crate::logging::set_debug(config.debug_logging);
+    let (key, key_store_error) = load_startup_key(config.provider().id());
+    config.key = key;
     let needs_key = config.key.is_none();
     let (mut history, history_warning) = History::load_or_recover()?;
     history.prune_and_save(config.history_retention)?;
