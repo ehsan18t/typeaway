@@ -26,8 +26,15 @@ const TRANSLATE_STALL_GAP_RESET: Duration = Duration::from_secs(2);
 /// Recent untranslated audio (~3 s at 100 ms/chunk) replayed on a stall rollover so lyrics that
 /// started just before the refresh aren't clipped.
 const TRANSLATE_STALL_PREROLL_CHUNKS: usize = 30;
+/// Maximum silent WebSocket refreshes per uninterrupted non-speech stretch (`10 s`, `20 s`,
+/// `40 s` backed-off thresholds). Covers instrumental intros up to ~70 s while stopping unbounded
+/// reconnect churn during long pure-instrumental audio; re-armed on translation output or pause.
+const TRANSLATE_STALL_MAX_REFRESHES: u32 = 3;
 /// At least 200 ms (two 100 ms chunks) of real audible input authorizes a final-only SMART reply.
 const MIN_AUDIBLE_CHUNKS_FOR_FINAL: u32 = 2;
+/// How long local audio-only evidence (without server VAD or interim) remains fresh before
+/// sustained silence expires it. Exceeds loopback pause padding (1.5 s) and delayed-final latency.
+const AUDIBLE_EVIDENCE_WINDOW: Duration = Duration::from_secs(5);
 /// How long an ending utterance's evidence stays valid after `ACTIVITY_END` for a delayed final.
 const ENDING_UTTERANCE_EVIDENCE_WINDOW: Duration = Duration::from_secs(2);
 const RECONNECT_BUFFER_MAX_CHUNKS: usize = 100;
@@ -117,19 +124,32 @@ struct TranscribeEvidence {
     heard_interim: bool,
     activity_started: bool,
     audible_chunks: u32,
+    last_audible_at: Option<tokio::time::Instant>,
     received_final: bool,
     ending_evidence_until: Option<tokio::time::Instant>,
 }
 
 impl TranscribeEvidence {
-    fn has_current_evidence(&self) -> bool {
-        self.heard_interim
-            || self.activity_started
-            || self.audible_chunks >= MIN_AUDIBLE_CHUNKS_FOR_FINAL
+    fn has_fresh_audible_chunks(&self, now: tokio::time::Instant) -> bool {
+        self.audible_chunks >= MIN_AUDIBLE_CHUNKS_FOR_FINAL
+            && self
+                .last_audible_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= AUDIBLE_EVIDENCE_WINDOW)
     }
 
-    fn has_any_current_activity(&self) -> bool {
-        self.heard_interim || self.activity_started || self.audible_chunks > 0
+    fn has_any_fresh_audible(&self, now: tokio::time::Instant) -> bool {
+        self.audible_chunks > 0
+            && self
+                .last_audible_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= AUDIBLE_EVIDENCE_WINDOW)
+    }
+
+    fn has_current_evidence(&self, now: tokio::time::Instant) -> bool {
+        self.heard_interim || self.activity_started || self.has_fresh_audible_chunks(now)
+    }
+
+    fn has_any_current_activity(&self, now: tokio::time::Instant) -> bool {
+        self.heard_interim || self.activity_started || self.has_any_fresh_audible(now)
     }
 
     fn has_ending_evidence(&self, now: tokio::time::Instant) -> bool {
@@ -137,15 +157,28 @@ impl TranscribeEvidence {
     }
 
     fn has_pending_final(&self, now: tokio::time::Instant) -> bool {
-        (self.has_current_evidence() && !self.received_final) || self.has_ending_evidence(now)
+        (self.has_current_evidence(now) && !self.received_final) || self.has_ending_evidence(now)
     }
 
-    fn on_audio(&mut self, audible: bool) {
+    fn on_audio(&mut self, audible: bool, now: tokio::time::Instant) {
         if audible {
+            if self
+                .last_audible_at
+                .is_some_and(|at| now.saturating_duration_since(at) > AUDIBLE_EVIDENCE_WINDOW)
+            {
+                self.audible_chunks = 0;
+            }
+            self.last_audible_at = Some(now);
             self.audible_chunks = self.audible_chunks.saturating_add(1);
             if self.audible_chunks >= MIN_AUDIBLE_CHUNKS_FOR_FINAL {
                 self.received_final = false;
             }
+        } else if self
+            .last_audible_at
+            .is_some_and(|at| now.saturating_duration_since(at) > AUDIBLE_EVIDENCE_WINDOW)
+        {
+            self.audible_chunks = 0;
+            self.last_audible_at = None;
         }
     }
 
@@ -160,16 +193,17 @@ impl TranscribeEvidence {
     }
 
     fn on_final(&mut self, now: tokio::time::Instant) -> Option<FinalAcceptance> {
-        if self.has_ending_evidence(now) && self.has_any_current_activity() {
+        if self.has_ending_evidence(now) && self.has_any_current_activity(now) {
             // A delayed final for the just-ended utterance arrived after the next utterance
             // already started: accept it without wiping the new utterance's evidence or interim.
             self.ending_evidence_until = None;
             return Some(FinalAcceptance::LateEndingUtterance);
         }
-        if self.has_current_evidence() {
+        if self.has_current_evidence(now) {
             self.heard_interim = false;
             self.activity_started = false;
             self.audible_chunks = 0;
+            self.last_audible_at = None;
             self.ending_evidence_until = None;
             self.received_final = true;
             return Some(FinalAcceptance::CurrentUtterance);
@@ -181,14 +215,18 @@ impl TranscribeEvidence {
         None
     }
 
-    fn on_activity_end(&mut self, now: tokio::time::Instant) {
-        if !self.received_final && self.has_current_evidence() {
+    /// Ends the current utterance and returns `true` when a delayed final is still expected.
+    fn on_activity_end(&mut self, now: tokio::time::Instant) -> bool {
+        let pending_final = !self.received_final && self.has_current_evidence(now);
+        if pending_final {
             self.ending_evidence_until = Some(now + ENDING_UTTERANCE_EVIDENCE_WINDOW);
         }
         self.heard_interim = false;
         self.activity_started = false;
         self.audible_chunks = 0;
+        self.last_audible_at = None;
         self.received_final = false;
+        pending_final
     }
 }
 
@@ -198,6 +236,8 @@ struct TranslateStallWatch {
     silent_chunks: u32,
     last_audible_at: Option<tokio::time::Instant>,
     pre_roll: VecDeque<CaptionAudio>,
+    /// Consecutive stall refreshes without any intervening translation output or audio break.
+    consecutive_refreshes: u32,
 }
 
 impl TranslateStallWatch {
@@ -214,7 +254,7 @@ impl TranslateStallWatch {
                 self.audible_chunks = self.audible_chunks.saturating_add(1);
             }
             self.push_pre_roll(chunk);
-        } else if self.audible_chunks > 0 {
+        } else if self.audible_chunks > 0 || self.consecutive_refreshes > 0 {
             self.silent_chunks = self.silent_chunks.saturating_add(1);
             if self.silent_chunks >= TRANSLATE_STALL_SILENT_RESET_CHUNKS
                 || self.last_audible_at.is_some_and(|last| {
@@ -222,7 +262,7 @@ impl TranslateStallWatch {
                 })
             {
                 self.reset();
-            } else {
+            } else if self.audible_chunks > 0 {
                 self.push_pre_roll(chunk);
             }
         }
@@ -240,6 +280,11 @@ impl TranslateStallWatch {
     }
 
     fn reset(&mut self) {
+        self.reset_socket_window();
+        self.consecutive_refreshes = 0;
+    }
+
+    fn reset_socket_window(&mut self) {
         self.audible_chunks = 0;
         self.silent_chunks = 0;
         self.last_audible_at = None;
@@ -247,7 +292,11 @@ impl TranslateStallWatch {
     }
 
     fn is_stalled(&self, threshold_chunks: u32) -> bool {
-        threshold_chunks > 0 && self.audible_chunks >= threshold_chunks
+        if threshold_chunks == 0 || self.consecutive_refreshes >= TRANSLATE_STALL_MAX_REFRESHES {
+            return false;
+        }
+        let needed = threshold_chunks.saturating_mul(1u32 << self.consecutive_refreshes);
+        self.audible_chunks >= needed
     }
 
     fn take_pre_roll(&mut self) -> VecDeque<CaptionAudio> {
@@ -255,6 +304,11 @@ impl TranslateStallWatch {
         self.silent_chunks = 0;
         self.last_audible_at = None;
         std::mem::take(&mut self.pre_roll)
+    }
+
+    fn on_stall_refresh(&mut self) -> VecDeque<CaptionAudio> {
+        self.consecutive_refreshes = self.consecutive_refreshes.saturating_add(1);
+        self.take_pre_roll()
     }
 }
 
@@ -281,6 +335,9 @@ struct CaptionState {
     mode: StreamMode,
     socket_final: String,
     interim: String,
+    /// Last interim from an utterance that saw `ACTIVITY_END` before its delayed final arrived,
+    /// kept as a fallback if the socket drops before that final is delivered.
+    ending_interim: String,
     last_audible: tokio::time::Instant,
     last_emitted: (String, String),
 }
@@ -298,6 +355,7 @@ impl CaptionState {
             mode,
             socket_final: String::new(),
             interim: String::new(),
+            ending_interim: String::new(),
             last_audible: tokio::time::Instant::now(),
             last_emitted: (String::new(), String::new()),
         }
@@ -328,26 +386,46 @@ impl CaptionState {
 
     fn take_translate_pre_roll(&mut self) -> VecDeque<CaptionAudio> {
         match &mut self.mode {
-            StreamMode::Translate { stall, .. } => stall.take_pre_roll(),
+            StreamMode::Translate { stall, .. } => stall.on_stall_refresh(),
             StreamMode::Transcribe(_) => VecDeque::new(),
         }
     }
 
+    fn expire_ending_interim(&mut self, now: tokio::time::Instant) {
+        if !self.ending_interim.is_empty() && !self.is_transcribe_ending_pending(now) {
+            self.ending_interim.clear();
+        }
+    }
+
     fn observe_audio(&mut self, chunk: &CaptionAudio) {
-        self.record_audio(chunk, true);
+        self.record_audio_at(chunk, tokio::time::Instant::now(), true);
+    }
+
+    #[cfg(test)]
+    fn observe_audio_at(&mut self, chunk: &CaptionAudio, now: tokio::time::Instant) {
+        self.record_audio_at(chunk, now, true);
     }
 
     fn observe_replayed_audio(&mut self, chunk: &CaptionAudio) {
-        self.record_audio(chunk, false);
+        self.record_audio_at(chunk, tokio::time::Instant::now(), false);
     }
 
-    fn record_audio(&mut self, chunk: &CaptionAudio, count_for_stall: bool) {
-        let now = tokio::time::Instant::now();
+    fn record_audio_at(
+        &mut self,
+        chunk: &CaptionAudio,
+        now: tokio::time::Instant,
+        count_for_stall: bool,
+    ) {
         if chunk.audible {
             self.last_audible = now;
         }
         match &mut self.mode {
-            StreamMode::Transcribe(ev) => ev.on_audio(chunk.audible),
+            StreamMode::Transcribe(ev) => {
+                ev.on_audio(chunk.audible, now);
+                if !self.ending_interim.is_empty() && !ev.has_ending_evidence(now) {
+                    self.ending_interim.clear();
+                }
+            }
             StreamMode::Translate { stall, .. } => stall.on_audio(chunk, now, count_for_stall),
         }
     }
@@ -399,10 +477,12 @@ impl CaptionState {
                                 metrics.final_events += 1;
                                 self.socket_final = segment.text;
                                 self.interim.clear();
+                                self.ending_interim.clear();
                             }
                             Some(FinalAcceptance::LateEndingUtterance) => {
                                 metrics.final_events += 1;
                                 self.socket_final = segment.text;
+                                self.ending_interim.clear();
                             }
                             None => {
                                 metrics.discarded_finals += 1;
@@ -419,8 +499,11 @@ impl CaptionState {
                     .as_ref()
                     .is_some_and(|activity| activity.kind == ActivityKind::ActivityEnd)
                 {
-                    ev.on_activity_end(now);
-                    self.interim.clear();
+                    if ev.on_activity_end(now) && !self.interim.is_empty() {
+                        self.ending_interim = std::mem::take(&mut self.interim);
+                    } else {
+                        self.interim.clear();
+                    }
                     boundary = MessageBoundary::TurnEnd;
                 }
             }
@@ -465,14 +548,45 @@ impl CaptionState {
     }
 
     fn commit_interim(&mut self, on_update: &impl Fn(CaptionUpdate)) {
+        let mut changed = false;
+        if !self.ending_interim.is_empty() {
+            append_boundary(&mut self.socket_final, &self.ending_interim);
+            self.ending_interim.clear();
+            changed = true;
+        }
         if !self.interim.is_empty() {
             append_boundary(&mut self.socket_final, &self.interim);
             self.interim.clear();
+            changed = true;
+        }
+        if changed {
             self.emit_text(on_update);
         }
     }
 
     fn archive_socket(&mut self, on_update: &impl Fn(CaptionUpdate)) {
+        self.archive_socket_inner(tokio::time::Instant::now(), false, on_update);
+    }
+
+    fn archive_socket_for_stall(&mut self, on_update: &impl Fn(CaptionUpdate)) {
+        self.archive_socket_inner(tokio::time::Instant::now(), true, on_update);
+    }
+
+    #[cfg(test)]
+    fn archive_socket_at(&mut self, now: tokio::time::Instant, on_update: &impl Fn(CaptionUpdate)) {
+        self.archive_socket_inner(now, false, on_update);
+    }
+
+    fn archive_socket_inner(
+        &mut self,
+        now: tokio::time::Instant,
+        preserve_stall_backoff: bool,
+        on_update: &impl Fn(CaptionUpdate),
+    ) {
+        if self.is_transcribe_ending_pending(now) && !self.ending_interim.is_empty() {
+            append_boundary(&mut self.socket_final, &self.ending_interim);
+        }
+        self.ending_interim.clear();
         if !self.interim.is_empty() {
             append_boundary(&mut self.socket_final, &self.interim);
             self.interim.clear();
@@ -490,7 +604,11 @@ impl CaptionState {
                 stall,
             } => {
                 *turn_boundary = false;
-                stall.reset();
+                if preserve_stall_backoff {
+                    stall.reset_socket_window();
+                } else {
+                    stall.reset();
+                }
             }
         }
         if !finished.is_empty() {
@@ -537,18 +655,31 @@ impl PendingAudio {
         }
     }
 
-    fn push(&mut self, chunk: CaptionAudio, on_update: &impl Fn(CaptionUpdate)) {
-        if self.chunks.len() >= RECONNECT_BUFFER_MAX_CHUNKS {
+    fn push_with_notice(
+        &mut self,
+        chunk: CaptionAudio,
+        overflow_notice: &str,
+        on_update: &impl Fn(CaptionUpdate),
+    ) -> bool {
+        let dropped = self.chunks.len() >= RECONNECT_BUFFER_MAX_CHUNKS;
+        if dropped {
             self.chunks.pop_front();
             if !self.overflowed {
                 self.overflowed = true;
                 self.notice_active = true;
-                on_update(CaptionUpdate::Notice(Some(
-                    "Reconnecting — some audio skipped".into(),
-                )));
+                on_update(CaptionUpdate::Notice(Some(overflow_notice.into())));
             }
         }
         self.chunks.push_back(chunk);
+        dropped
+    }
+
+    fn push(&mut self, chunk: CaptionAudio, on_update: &impl Fn(CaptionUpdate)) {
+        self.push_with_notice(chunk, "Reconnecting — some audio skipped", on_update);
+    }
+
+    fn push_live(&mut self, chunk: CaptionAudio, on_update: &impl Fn(CaptionUpdate)) -> bool {
+        self.push_with_notice(chunk, "Slow connection — some audio skipped", on_update)
     }
 
     fn show_reconnecting(&mut self, on_update: &impl Fn(CaptionUpdate)) {
@@ -678,16 +809,27 @@ async fn stream_captions_loop(
 
         match outcome {
             Ok(SocketExit::AudioClosed) => return Ok(()),
-            Ok(SocketExit::Rollover | SocketExit::StallRollover) => {
+            Ok(SocketExit::Rollover) => {
                 connect_failures = 0;
                 state.archive_socket(on_update);
+            }
+            Ok(SocketExit::StallRollover) => {
+                connect_failures = 0;
+                state.archive_socket_for_stall(on_update);
             }
             Err((err, made_progress)) => {
                 state.archive_socket(on_update);
                 if matches!(err, Error::Idle) {
                     // Gemini ends a session that hears nothing for two minutes, and silence is
-                    // normal in a meeting: wait for sound, then reconnect without a notice.
-                    if audio_closed || !wait_for_sound(&mut audio, &mut pending, on_update).await {
+                    // normal in a meeting: discard queued silence and wait for sound before
+                    // reconnecting quietly.
+                    while pending.chunks.front().is_some_and(|c| !has_wakeup_sound(c)) {
+                        pending.chunks.pop_front();
+                    }
+                    if pending.chunks.is_empty()
+                        && (audio_closed
+                            || !wait_for_sound(&mut audio, &mut pending, on_update).await)
+                    {
                         return Ok(());
                     }
                     connect_failures = 0;
@@ -866,7 +1008,16 @@ async fn run_captions_socket(
         )
     };
 
-    while let Some(chunk) = pending.chunks.front() {
+    let mut replay_remaining = pending.chunks.len();
+    while replay_remaining > 0 {
+        let dropped = drain_ready_audio(audio, audio_closed, pending, on_update);
+        replay_remaining = replay_remaining.saturating_sub(dropped);
+        if replay_remaining == 0 {
+            break;
+        }
+        let Some(chunk) = pending.chunks.front() else {
+            break;
+        };
         if !chunk.pcm.is_empty() {
             state.observe_replayed_audio(chunk);
             if let Err(err) = send_audio(&mut socket, &chunk.pcm, "captions_stream").await {
@@ -875,9 +1026,10 @@ async fn run_captions_socket(
             metrics.ws_bytes_sent += chunk.pcm.len();
         }
         pending.chunks.pop_front();
+        replay_remaining -= 1;
     }
 
-    let exit_reason = if *audio_closed {
+    let exit_reason = if *audio_closed && pending.chunks.is_empty() {
         SocketExit::AudioClosed
     } else {
         stream_until_boundary(
@@ -885,6 +1037,7 @@ async fn run_captions_socket(
             state,
             audio,
             audio_closed,
+            pending,
             &mut made_progress,
             timings,
             metrics,
@@ -896,8 +1049,15 @@ async fn run_captions_socket(
 
     if matches!(exit_reason, SocketExit::StallRollover) {
         // Stalled translate session had no output for `translate_stall`; skip draining and replay
-        // the recent untranslated audio onto a fresh socket.
-        pending.chunks = state.take_translate_pre_roll();
+        // the recent untranslated audio (plus any still-queued chunks) onto a fresh socket.
+        let mut replay = state.take_translate_pre_roll();
+        for chunk in std::mem::take(&mut pending.chunks) {
+            if replay.len() >= RECONNECT_BUFFER_MAX_CHUNKS {
+                replay.pop_front();
+            }
+            replay.push_back(chunk);
+        }
+        pending.chunks = replay;
         socket.close(None).await.ok();
         return Ok(SocketExit::StallRollover);
     }
@@ -916,12 +1076,73 @@ async fn run_captions_socket(
     .map_err(|err| fail(err, made_progress))?;
 
     socket.close(None).await.ok();
-    if *audio_closed {
+    if *audio_closed && pending.chunks.is_empty() {
         state.commit_interim(on_update);
         Ok(SocketExit::AudioClosed)
     } else {
         Ok(exit_reason)
     }
+}
+
+fn drain_ready_audio(
+    audio: &mut UnboundedReceiver<CaptionAudio>,
+    audio_closed: &mut bool,
+    pending: &mut PendingAudio,
+    on_update: &impl Fn(CaptionUpdate),
+) -> usize {
+    if *audio_closed {
+        return 0;
+    }
+    let mut dropped = 0;
+    loop {
+        match audio.try_recv() {
+            Ok(chunk) if !chunk.pcm.is_empty() => {
+                if pending.push_live(chunk, on_update) {
+                    dropped += 1;
+                }
+            }
+            Ok(_) => {}
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                *audio_closed = true;
+                break;
+            }
+        }
+    }
+    dropped
+}
+
+fn handle_stream_message(
+    message: ServerMessage,
+    state: &mut CaptionState,
+    rollover_deadline: &mut Option<tokio::time::Instant>,
+    made_progress: &mut bool,
+    metrics: &mut DeliveryStats,
+    on_update: &impl Fn(CaptionUpdate),
+) -> bool {
+    *made_progress = true;
+    if let Some(go_away) = message.go_away.as_ref() {
+        let now = tokio::time::Instant::now();
+        let time_left = go_away
+            .time_left
+            .as_deref()
+            .and_then(parse_duration)
+            .unwrap_or(Duration::ZERO);
+        let capped = (now + ROLLOVER_MAX_WAIT).min(
+            (now + time_left)
+                .checked_sub(ROLLOVER_DRAIN_RESERVE)
+                .unwrap_or(now),
+        );
+        *rollover_deadline = Some(rollover_deadline.map_or(capped, |d| d.min(capped)));
+        tracing::debug!(
+            time_left_ms = u64::try_from(time_left.as_millis()).unwrap_or(u64::MAX),
+            "Gemini GoAway received; armed live captions rollover"
+        );
+    }
+    let boundary = state.apply(message, metrics, on_update);
+    rollover_deadline.is_some_and(|deadline| {
+        boundary != MessageBoundary::None || tokio::time::Instant::now() >= deadline
+    })
 }
 
 #[allow(
@@ -933,6 +1154,7 @@ async fn stream_until_boundary(
     state: &mut CaptionState,
     audio: &mut UnboundedReceiver<CaptionAudio>,
     audio_closed: &mut bool,
+    pending: &mut PendingAudio,
     made_progress: &mut bool,
     timings: CaptionTimings,
     metrics: &mut DeliveryStats,
@@ -943,68 +1165,93 @@ async fn stream_until_boundary(
     let is_translate = state.is_translate();
 
     loop {
+        drain_ready_audio(audio, audio_closed, pending, on_update);
+        if pending.chunks.is_empty() {
+            if *audio_closed {
+                return Ok(SocketExit::AudioClosed);
+            }
+            if pending.notice_active {
+                pending.on_reconnected(on_update);
+            }
+        }
+
         let hard_deadline = rollover_deadline.unwrap_or(rollover_at);
         let silence_deadline = state.last_audible + TRANSLATE_SILENCE_BOUNDARY;
-        tokio::select! {
-            chunk = audio.recv() => match chunk {
-                Some(chunk) if !chunk.pcm.is_empty() => {
-                    state.observe_audio(&chunk);
-                    send_audio(socket, &chunk.pcm, "captions_stream").await?;
-                    metrics.ws_bytes_sent += chunk.pcm.len();
-                    if rollover_deadline.is_none()
-                        && state.is_translate_stalled(timings.translate_stall_chunks)
-                    {
-                        tracing::debug!(
-                            chunks = timings.translate_stall_chunks,
-                            "Gemini live translate stalled without output; refreshing session"
-                        );
-                        return Ok(SocketExit::StallRollover);
+        let has_queued = !pending.chunks.is_empty();
+
+        let incoming_message = if has_queued {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(rollover_at), if rollover_deadline.is_none() => {
+                    rollover_deadline = Some(tokio::time::Instant::now() + ROLLOVER_MAX_WAIT);
+                    tracing::debug!("Gemini live captions rollover timer reached");
+                    continue;
+                }
+                () = tokio::time::sleep_until(hard_deadline), if rollover_deadline.is_some() => {
+                    return Ok(SocketExit::Rollover);
+                }
+                () = tokio::time::sleep_until(silence_deadline), if is_translate && rollover_deadline.is_some() => {
+                    return Ok(SocketExit::Rollover);
+                }
+                message = receive(socket, "captions_stream") => Some(message?),
+                () = std::future::ready(()) => None,
+            }
+        } else {
+            tokio::select! {
+                chunk = audio.recv() => match chunk {
+                    Some(chunk) if !chunk.pcm.is_empty() => {
+                        pending.push_live(chunk, on_update);
+                        drain_ready_audio(audio, audio_closed, pending, on_update);
+                        None
                     }
+                    Some(_) => continue,
+                    None => {
+                        *audio_closed = true;
+                        return Ok(SocketExit::AudioClosed);
+                    }
+                },
+                message = receive(socket, "captions_stream") => Some(message?),
+                () = tokio::time::sleep_until(rollover_at), if rollover_deadline.is_none() => {
+                    rollover_deadline = Some(tokio::time::Instant::now() + ROLLOVER_MAX_WAIT);
+                    tracing::debug!("Gemini live captions rollover timer reached");
+                    continue;
                 }
-                Some(_) => {}
-                None => {
-                    *audio_closed = true;
-                    return Ok(SocketExit::AudioClosed);
+                () = tokio::time::sleep_until(hard_deadline), if rollover_deadline.is_some() => {
+                    return Ok(SocketExit::Rollover);
                 }
-            },
-            message = receive(socket, "captions_stream") => {
-                let message = message?;
-                *made_progress = true;
-                if let Some(go_away) = message.go_away.as_ref() {
-                    let now = tokio::time::Instant::now();
-                    let time_left = go_away
-                        .time_left
-                        .as_deref()
-                        .and_then(parse_duration)
-                        .unwrap_or(Duration::ZERO);
-                    let capped = (now + ROLLOVER_MAX_WAIT).min(
-                        (now + time_left)
-                            .checked_sub(ROLLOVER_DRAIN_RESERVE)
-                            .unwrap_or(now),
-                    );
-                    rollover_deadline = Some(rollover_deadline.map_or(capped, |d| d.min(capped)));
-                    tracing::debug!(
-                        time_left_ms = u64::try_from(time_left.as_millis()).unwrap_or(u64::MAX),
-                        "Gemini GoAway received; armed live captions rollover"
-                    );
-                }
-                let boundary = state.apply(message, metrics, on_update);
-                if let Some(deadline) = rollover_deadline
-                    && (boundary != MessageBoundary::None
-                        || tokio::time::Instant::now() >= deadline)
-                {
+                () = tokio::time::sleep_until(silence_deadline), if is_translate && rollover_deadline.is_some() => {
                     return Ok(SocketExit::Rollover);
                 }
             }
-            () = tokio::time::sleep_until(rollover_at), if rollover_deadline.is_none() => {
-                rollover_deadline = Some(tokio::time::Instant::now() + ROLLOVER_MAX_WAIT);
-                tracing::debug!("Gemini live captions rollover timer reached");
-            }
-            () = tokio::time::sleep_until(hard_deadline), if rollover_deadline.is_some() => {
+        };
+
+        if let Some(message) = incoming_message {
+            if handle_stream_message(
+                message,
+                state,
+                &mut rollover_deadline,
+                made_progress,
+                metrics,
+                on_update,
+            ) {
                 return Ok(SocketExit::Rollover);
             }
-            () = tokio::time::sleep_until(silence_deadline), if is_translate && rollover_deadline.is_some() => {
-                return Ok(SocketExit::Rollover);
+            continue;
+        }
+
+        if let Some(chunk) = pending.chunks.front() {
+            state.observe_audio(chunk);
+            send_audio(socket, &chunk.pcm, "captions_stream").await?;
+            metrics.ws_bytes_sent += chunk.pcm.len();
+            pending.chunks.pop_front();
+            if rollover_deadline.is_none()
+                && state.is_translate_stalled(timings.translate_stall_chunks)
+            {
+                tracing::debug!(
+                    chunks = timings.translate_stall_chunks,
+                    "Gemini live translate stalled without output; refreshing session"
+                );
+                return Ok(SocketExit::StallRollover);
             }
         }
     }
@@ -1037,6 +1284,7 @@ async fn drain_captions_socket(
         return Err(err);
     }
     let drain_start = tokio::time::Instant::now();
+    state.expire_ending_interim(drain_start);
     let base_deadline = drain_start + drain_timeout;
     let pending_deadline = (drain_start + ENDING_UTTERANCE_EVIDENCE_WINDOW).max(base_deadline);
     let max_deadline = base_deadline + ENDING_UTTERANCE_EVIDENCE_WINDOW;
@@ -1287,6 +1535,9 @@ mod tests {
             ("Short remark. Next sentence.", ""),
             ("Short remark. Next sentence.", "Trailing"),
             ("Short remark. Next sentence.", ""),
+            // Server closed on stop without emitting a final for "Trailing", so stop commits the
+            // retained ending interim rather than dropping words already shown on screen.
+            ("Short remark. Next sentence. Trailing", ""),
         ]
         .map(|(c, i)| CaptionUpdate::Live {
             committed: c.into(),
@@ -2887,6 +3138,609 @@ mod tests {
             !recorded
                 .iter()
                 .any(|u| matches!(u, CaptionUpdate::Notice(_)))
+        );
+    }
+
+    #[tokio::test]
+    async fn captions_stop_during_rollover_drain_delivers_pending_tail() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (draining_tx, draining_rx) = tokio::sync::oneshot::channel();
+        let (tail_sent_tx, tail_sent_rx) = tokio::sync::oneshot::channel();
+        let sock1_tags = Arc::new(Mutex::new(Vec::new()));
+        let sock2_tags = Arc::new(Mutex::new(Vec::new()));
+        let s1 = Arc::clone(&sock1_tags);
+        let s2 = Arc::clone(&sock2_tags);
+
+        let server = tokio::spawn(async move {
+            let (mut ws1, _) = accept_ws(&listener).await;
+            for _ in 0..2 {
+                let msg = recv_json(&mut ws1).await;
+                s1.lock()
+                    .expect("lock")
+                    .push(chunk_tag(&msg).expect("ws1 tag"));
+            }
+            ws1.send(Message::text(r#"{"goAway":{"timeLeft":"0.5s"}}"#))
+                .await
+                .expect("goAway");
+            assert!(is_audio_stream_end(&recv_json(&mut ws1).await));
+            draining_tx.send(()).expect("signal draining");
+            tail_sent_rx.await.expect("tail queued and closed");
+            ws1.send(Message::text(final_text("First part.")))
+                .await
+                .expect("first final");
+            ws1.send(Message::text(END)).await.expect("end 1");
+
+            let (mut ws2, _) = accept_ws(&listener).await;
+            read_audio_until_end(&mut ws2, &s2, None).await;
+            ws2.send(Message::text(final_text("Tail part.")))
+                .await
+                .expect("tail final");
+            ws2.send(Message::text(END)).await.expect("end 2");
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        tx.send(audible_chunk(1)).expect("send chunk 1");
+        tx.send(audible_chunk(2)).expect("send chunk 2");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(600),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+
+        draining_rx.await.expect("ws1 entered drain");
+        // Send two audible chunks during rollover drain and immediately stop.
+        tx.send(audible_chunk(3)).expect("send chunk 3");
+        tx.send(audible_chunk(4)).expect("send chunk 4");
+        drop(tx);
+        // Let drain_captions_socket read the chunks and closure before ending ws1's drain.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tail_sent_tx.send(()).expect("resume ws1 drain");
+
+        tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("finished promptly")
+            .expect("join")
+            .expect("rollover tail delivered ok");
+        server.await.expect("server");
+
+        assert_eq!(*sock1_tags.lock().expect("lock"), vec![1, 2]);
+        assert_eq!(*sock2_tags.lock().expect("lock"), vec![3, 4]);
+        let recorded = updates.lock().expect("lock").clone();
+        assert!(recorded.contains(&CaptionUpdate::SegmentDone("First part.".into())));
+        assert_eq!(
+            recorded.last(),
+            Some(&CaptionUpdate::Live {
+                committed: "Tail part.".into(),
+                interim: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn captions_transcribe_ending_interim_preserved_on_disconnect_before_final() {
+        use super::{CaptionState, DeliveryStats, ENDING_UTTERANCE_EVIDENCE_WINDOW};
+        use crate::provider::gemini::ws::ServerMessage;
+
+        fn apply(
+            state: &mut CaptionState,
+            now: tokio::time::Instant,
+            metrics: &mut DeliveryStats,
+            emitted: &Mutex<Vec<CaptionUpdate>>,
+            raw: &str,
+        ) {
+            let msg: ServerMessage = serde_json::from_str(raw).expect("valid server message");
+            state.apply_at(msg, now, metrics, &|u| {
+                emitted.lock().expect("lock").push(u);
+            });
+        }
+
+        let mut state = CaptionState::new(&CaptionMode::Transcribe {
+            languages: Vec::new(),
+            vocabulary: Vec::new(),
+        });
+        let mut metrics = DeliveryStats::default();
+        let emitted = Mutex::new(Vec::new());
+        let t0 = tokio::time::Instant::now();
+
+        // Interim followed by ACTIVITY_END and an immediate disconnect preserves "last words".
+        apply(
+            &mut state,
+            t0,
+            &mut metrics,
+            &emitted,
+            r#"{"serverContent":{"interimInputTranscription":{"text":"last words"}}}"#,
+        );
+        apply(&mut state, t0, &mut metrics, &emitted, END);
+        state.archive_socket_at(t0 + Duration::from_millis(200), &|u| {
+            emitted.lock().expect("lock").push(u);
+        });
+        let recorded = emitted.lock().expect("lock").clone();
+        assert!(
+            recorded.contains(&CaptionUpdate::SegmentDone("last words".into())),
+            "ending interim should be archived on disconnect: {recorded:?}"
+        );
+
+        // Once the ending-utterance window expires without a final, stale interim is not revived.
+        emitted.lock().expect("lock").clear();
+        apply(
+            &mut state,
+            t0,
+            &mut metrics,
+            &emitted,
+            r#"{"serverContent":{"interimInputTranscription":{"text":"filler"}}}"#,
+        );
+        apply(&mut state, t0, &mut metrics, &emitted, END);
+        state.archive_socket_at(
+            t0 + ENDING_UTTERANCE_EVIDENCE_WINDOW + Duration::from_millis(100),
+            &|u| emitted.lock().expect("lock").push(u),
+        );
+        let recorded = emitted.lock().expect("lock").clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|u| matches!(u, CaptionUpdate::SegmentDone(_))),
+            "expired ending interim should not be archived: {recorded:?}"
+        );
+
+        // When the delayed final arrives, it supersedes ending_interim without duplication.
+        emitted.lock().expect("lock").clear();
+        apply(
+            &mut state,
+            t0,
+            &mut metrics,
+            &emitted,
+            r#"{"serverContent":{"interimInputTranscription":{"text":"last words"}}}"#,
+        );
+        apply(&mut state, t0, &mut metrics, &emitted, END);
+        apply(
+            &mut state,
+            t0 + Duration::from_millis(200),
+            &mut metrics,
+            &emitted,
+            &final_text("Last words."),
+        );
+        state.archive_socket_at(t0 + Duration::from_millis(300), &|u| {
+            emitted.lock().expect("lock").push(u);
+        });
+        let recorded = emitted.lock().expect("lock").clone();
+        assert!(
+            recorded.contains(&CaptionUpdate::SegmentDone("Last words.".into())),
+            "delayed final should replace ending interim: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn captions_transcribe_audio_only_evidence_expires_after_sustained_silence() {
+        use super::{
+            AUDIBLE_EVIDENCE_WINDOW, CaptionState, DeliveryStats, ENDING_UTTERANCE_EVIDENCE_WINDOW,
+        };
+        use crate::provider::gemini::ws::ServerMessage;
+
+        fn apply(
+            state: &mut CaptionState,
+            now: tokio::time::Instant,
+            metrics: &mut DeliveryStats,
+            raw: &str,
+        ) {
+            let msg: ServerMessage = serde_json::from_str(raw).expect("valid server message");
+            state.apply_at(msg, now, metrics, &|_| {});
+        }
+
+        let mut state = CaptionState::new(&CaptionMode::Transcribe {
+            languages: Vec::new(),
+            vocabulary: Vec::new(),
+        });
+        let mut metrics = DeliveryStats::default();
+        let t0 = tokio::time::Instant::now();
+
+        // Two brief audible chunks followed by 60 s of silence must not authorize a later final.
+        state.observe_audio_at(&steady_audible_chunk(1), t0);
+        state.observe_audio_at(&steady_audible_chunk(2), t0 + Duration::from_millis(100));
+        state.observe_audio_at(&silent_chunk(), t0 + Duration::from_secs(60));
+        apply(
+            &mut state,
+            t0 + Duration::from_secs(60),
+            &mut metrics,
+            &final_text("Unrelated silence hallucination."),
+        );
+        assert_eq!(metrics.final_events, 0);
+        assert_eq!(metrics.discarded_finals, 1);
+        assert_eq!(state.socket_final, "");
+
+        // Fresh audio evidence + ACTIVITY_END still preserves the separate delayed-final grace
+        // period even past AUDIBLE_EVIDENCE_WINDOW.
+        let t1 = t0 + Duration::from_secs(70);
+        state.observe_audio_at(&steady_audible_chunk(3), t1);
+        state.observe_audio_at(&steady_audible_chunk(4), t1 + Duration::from_millis(100));
+        let end_at = t1 + AUDIBLE_EVIDENCE_WINDOW - Duration::from_millis(200);
+        apply(&mut state, end_at, &mut metrics, END);
+        let delayed_at = end_at + ENDING_UTTERANCE_EVIDENCE_WINDOW - Duration::from_millis(200);
+        assert!(delayed_at > t1 + AUDIBLE_EVIDENCE_WINDOW);
+        apply(
+            &mut state,
+            delayed_at,
+            &mut metrics,
+            &final_text("Genuine delayed final."),
+        );
+        assert_eq!(metrics.final_events, 1);
+        assert_eq!(state.socket_final, "Genuine delayed final.");
+    }
+
+    #[tokio::test]
+    async fn captions_live_audio_queue_bounds_backlog_and_notices_skipped_audio() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ws_ready_tx, ws_ready_rx) = tokio::sync::oneshot::channel();
+        let (release_server_tx, release_server_rx) = tokio::sync::oneshot::channel();
+        let received_tags = Arc::new(Mutex::new(Vec::new()));
+        let received_srv = Arc::clone(&received_tags);
+        let overflow_total = u16::try_from(RECONNECT_BUFFER_MAX_CHUNKS + 5).expect("fits");
+
+        let server = tokio::spawn(async move {
+            let (mut ws, _) = accept_ws(&listener).await;
+            let first = recv_json(&mut ws).await;
+            assert_eq!(chunk_tag(&first), Some(0));
+            ws_ready_tx.send(()).expect("ws ready");
+            release_server_rx.await.expect("release server");
+            read_audio_until_end(&mut ws, &received_srv, None).await;
+            ws.send(Message::text(END)).await.expect("end");
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        tx.send(audible_chunk(0)).expect("send handshake chunk");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(600),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+
+        ws_ready_rx.await.expect("ws connected");
+        // Enqueue more than RECONNECT_BUFFER_MAX_CHUNKS chunks in one burst before the socket can
+        // keep up: oldest chunks must be skipped and surfaced as a notice.
+        for tag in 1..=overflow_total {
+            tx.send(audible_chunk(tag)).expect("send burst chunk");
+        }
+        wait_for(&updates, |u| {
+            u.contains(&CaptionUpdate::Notice(Some(
+                "Slow connection — some audio skipped".into(),
+            )))
+        })
+        .await;
+        release_server_tx.send(()).expect("start reading");
+        wait_for(&updates, |u| u.contains(&CaptionUpdate::Notice(None))).await;
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("finished")
+            .expect("join")
+            .expect("stream ok");
+        server.await.expect("server");
+
+        let tags = received_tags.lock().expect("lock").clone();
+        assert!(
+            tags.len() <= RECONNECT_BUFFER_MAX_CHUNKS,
+            "backlog must stay bounded to {RECONNECT_BUFFER_MAX_CHUNKS}, got {}",
+            tags.len()
+        );
+        assert_eq!(tags.last().copied(), Some(overflow_total));
+    }
+
+    #[tokio::test]
+    async fn captions_transcribe_normal_stop_commits_unresolved_ending_interim() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            let (mut ws, _) = accept_ws(&listener).await;
+            let _a1 = recv_json(&mut ws).await;
+            let _a2 = recv_json(&mut ws).await;
+            ws.send(Message::text(
+                r#"{"serverContent":{"interimInputTranscription":{"text":"last words"}}}"#,
+            ))
+            .await
+            .expect("send interim");
+            ws.send(Message::text(END)).await.expect("send end");
+            assert!(is_audio_stream_end(&recv_json(&mut ws).await));
+            // Close without sending a delayed final; normal stop must still preserve "last words".
+            drop(ws);
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        tx.send(audible_chunk(1)).expect("a1");
+        tx.send(audible_chunk(2)).expect("a2");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(600),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+
+        // Wait for interim then ACTIVITY_END clearing the live interim, then stop cleanly.
+        wait_for(&updates, |u| u.len() >= 2).await;
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("finished")
+            .expect("join")
+            .expect("normal stop ok");
+        server.await.expect("server");
+
+        assert_eq!(
+            updates.lock().expect("lock").last(),
+            Some(&CaptionUpdate::Live {
+                committed: "last words".into(),
+                interim: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn translate_stall_watch_backs_off_caps_refreshes_and_rearms_on_output_or_break() {
+        let mut watch = super::TranslateStallWatch::default();
+        let t0 = tokio::time::Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Attempt 1 triggers at 1x (100 chunks = 10 s).
+        for i in 1..=100_u32 {
+            watch.on_audio(&audible_chunk(1), at(u64::from(i) * 100), true);
+        }
+        assert!(watch.is_stalled(100));
+        assert_eq!(
+            watch.on_stall_refresh().len(),
+            super::TRANSLATE_STALL_PREROLL_CHUNKS
+        );
+        watch.reset_socket_window();
+
+        // Attempt 2 backs off to 2x (200 chunks = 20 s): 100 chunks is not enough for a 3rd socket.
+        for i in 1..=100_u32 {
+            watch.on_audio(&audible_chunk(2), at(10_000 + u64::from(i) * 100), true);
+        }
+        assert!(!watch.is_stalled(100));
+        for i in 101..=200_u32 {
+            watch.on_audio(&audible_chunk(2), at(10_000 + u64::from(i) * 100), true);
+        }
+        assert!(watch.is_stalled(100));
+        let _ = watch.on_stall_refresh();
+        watch.reset_socket_window();
+
+        // Attempt 3 backs off to 4x (400 chunks = 40 s).
+        for i in 1..=399_u32 {
+            watch.on_audio(&audible_chunk(3), at(30_000 + u64::from(i) * 100), true);
+        }
+        assert!(!watch.is_stalled(100));
+        watch.on_audio(&audible_chunk(3), at(70_000), true);
+        assert!(watch.is_stalled(100));
+        let _ = watch.on_stall_refresh();
+        watch.reset_socket_window();
+
+        // Once TRANSLATE_STALL_MAX_REFRESHES is exhausted, continuous non-speech never reconnects again.
+        for i in 1..=1_000_u32 {
+            watch.on_audio(&audible_chunk(4), at(70_000 + u64::from(i) * 100), true);
+        }
+        assert!(!watch.is_stalled(100));
+
+        // A genuine silence break re-arms recovery back to the 1x threshold.
+        for i in 1..=super::TRANSLATE_STALL_SILENT_RESET_CHUNKS {
+            watch.on_audio(&silent_chunk(), at(170_000 + u64::from(i) * 100), true);
+        }
+        for i in 1..=100_u32 {
+            watch.on_audio(&audible_chunk(5), at(172_000 + u64::from(i) * 100), true);
+        }
+        assert!(watch.is_stalled(100));
+
+        // Translation output also re-arms recovery back to the 1x threshold.
+        let _ = watch.on_stall_refresh();
+        watch.on_output();
+        for i in 1..=100_u32 {
+            watch.on_audio(&audible_chunk(6), at(185_000 + u64::from(i) * 100), true);
+        }
+        assert!(watch.is_stalled(100));
+    }
+
+    #[tokio::test]
+    async fn captions_translate_continuous_non_speech_backs_off_instead_of_opening_third_socket_at_20s()
+     {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ws1_ready_tx, ws1_ready_rx) = tokio::sync::oneshot::channel();
+        let (ws2_ready_tx, ws2_ready_rx) = tokio::sync::oneshot::channel();
+        let sockets_opened = Arc::new(Mutex::new(0usize));
+        let sockets_srv = Arc::clone(&sockets_opened);
+
+        let server = tokio::spawn(async move {
+            let (mut ws1, _) = accept_ws(&listener).await;
+            *sockets_srv.lock().expect("lock") += 1;
+            let _ = recv_json(&mut ws1).await;
+            ws1_ready_tx.send(()).expect("ws1 ready");
+            while let Some(Ok(Message::Text(_))) = ws1.next().await {}
+
+            let (mut ws2, _) = accept_ws(&listener).await;
+            *sockets_srv.lock().expect("lock") += 1;
+            ws2_ready_tx.send(()).expect("ws2 ready");
+            let ws2_tags = Mutex::new(Vec::new());
+            read_audio_until_end(&mut ws2, &ws2_tags, None).await;
+            ws2.send(Message::text(END)).await.expect("end 2");
+        });
+
+        let req = translate_request();
+        tx.send(audible_chunk(0)).expect("send handshake chunk");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &|_| {},
+                super::CAPTION_ROLLOVER,
+                super::CAPTION_DRAIN_TIMEOUT,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), ws1_ready_rx)
+            .await
+            .expect("ws1 opened")
+            .expect("ws1 ready");
+
+        // 100 live chunks trigger the first stall refresh onto socket 2.
+        for i in 1..=super::TRANSLATE_STALL_CHUNKS {
+            tx.send(audible_chunk(u16::try_from(i).expect("fits")))
+                .expect("send ws1");
+        }
+        tokio::time::timeout(Duration::from_secs(5), ws2_ready_rx)
+            .await
+            .expect("ws2 opened")
+            .expect("ws2 ready");
+
+        // Another 100 chunks on socket 2 must NOT trigger a 3rd socket because backoff doubled.
+        for i in 1..=super::TRANSLATE_STALL_CHUNKS {
+            tx.send(audible_chunk(
+                u16::try_from(super::TRANSLATE_STALL_CHUNKS + i).expect("fits"),
+            ))
+            .expect("send ws2");
+        }
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("finished")
+            .expect("join")
+            .expect("stream ok");
+        server.await.expect("server");
+
+        assert_eq!(*sockets_opened.lock().expect("lock"), 2);
+    }
+
+    #[tokio::test]
+    async fn captions_replay_bounds_incoming_audio_during_reconnect_replay() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ws2_ready_tx, ws2_ready_rx) = tokio::sync::oneshot::channel();
+        let (release_ws2_tx, release_ws2_rx) = tokio::sync::oneshot::channel();
+        let ws2_tags = Arc::new(Mutex::new(Vec::new()));
+        let ws2_srv = Arc::clone(&ws2_tags);
+
+        let server = tokio::spawn(async move {
+            let (mut ws1, _) = accept_ws(&listener).await;
+            let _ = recv_json(&mut ws1).await;
+            drop(ws1);
+
+            let (mut ws2, _) = accept_ws(&listener).await;
+            ws2_ready_tx.send(()).expect("ws2 ready");
+            release_ws2_rx.await.expect("release ws2");
+            read_audio_until_end(&mut ws2, &ws2_srv, None).await;
+            ws2.send(Message::text(END)).await.expect("end 2");
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        tx.send(audible_chunk(1)).expect("initial chunk");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(600),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+
+        wait_for(&updates, |u| {
+            u.contains(&CaptionUpdate::Notice(Some("Reconnecting…".into())))
+        })
+        .await;
+        // Buffer 20 reconnect chunks while offline.
+        for tag in 2..=21_u16 {
+            tx.send(audible_chunk(tag)).expect("offline chunk");
+        }
+        ws2_ready_rx.await.expect("ws2 accepted");
+        // Immediately burst more than RECONNECT_BUFFER_MAX_CHUNKS live chunks while ws2 is
+        // replaying: the replay loop must drain and cap incoming live audio instead of letting
+        // the unbounded channel grow.
+        let burst_end = u16::try_from(21 + RECONNECT_BUFFER_MAX_CHUNKS + 10).expect("fits");
+        for tag in 22..=burst_end {
+            tx.send(audible_chunk(tag))
+                .expect("live burst during replay");
+        }
+        release_ws2_tx.send(()).expect("start reading ws2");
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("finished")
+            .expect("join")
+            .expect("replay bounded ok");
+        server.await.expect("server");
+
+        let tags = ws2_tags.lock().expect("lock").clone();
+        assert_eq!(tags.last().copied(), Some(burst_end));
+        assert!(
+            tags.len() < (burst_end as usize - 1),
+            "expected overflow during replay to drop stale chunks, received {} of {}",
+            tags.len(),
+            burst_end - 1
         );
     }
 }
