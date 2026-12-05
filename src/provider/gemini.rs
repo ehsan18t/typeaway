@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-use super::{Error, Model, OnInterim, Provider, Request};
+use super::{Error, KeySource, Model, OnInterim, Provider, Request};
 use crate::audio::{self, Chunk};
 use crate::keys::ApiKey;
 
@@ -79,8 +79,20 @@ impl Provider for Gemini {
         "Create one at aistudio.google.com."
     }
 
+    fn key_source(&self) -> KeySource {
+        KeySource {
+            label: "Get a free key from Google AI Studio",
+            url: "https://aistudio.google.com/apikey",
+            steps: "Sign in, choose Create API key, and paste it here.",
+        }
+    }
+
     fn models(&self) -> &'static [Model] {
         MODELS
+    }
+
+    fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Error>> {
+        check_key_at(REST_URL, key).boxed()
     }
 
     fn transcribe(
@@ -232,6 +244,31 @@ async fn connect_socket(url: &str, key: &ApiKey) -> Result<Socket, Error> {
         "Gemini WebSocket connected"
     );
     Ok(socket)
+}
+
+/// Reads the transcription model's details, which needs a valid key and costs nothing.
+async fn check_key_at(base_url: &str, key: ApiKey) -> Result<(), Error> {
+    let response = CLIENT
+        .get(format!("{base_url}/{TRANSCRIBE_MODEL}"))
+        .header("x-goog-api-key", api_key_header(&key)?)
+        .send()
+        .await
+        .map_err(|err| reqwest_network_error("check", err))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = response
+        .bytes()
+        .await
+        .map_err(|err| reqwest_network_error("check", err))?;
+    Err(http_error(
+        "check",
+        status.as_u16(),
+        &status.to_string(),
+        None,
+        &body,
+    ))
 }
 
 /// Sends the whole recording once the user stops talking.
@@ -466,6 +503,10 @@ fn classify_http_error(
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         })
         .unwrap_or_else(|| status_display.to_owned());
+    // Gemini answers an unknown key with 400 rather than 401.
+    if message.starts_with("API key not valid") {
+        return Error::AuthRejected("Gemini".into());
+    }
     Error::Refused(format!("Gemini refused the connection: {message}"))
 }
 
@@ -884,7 +925,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-    use super::{Error, LIVE_MODEL, TRANSCRIBE_MODEL, batch_at, run_at};
+    use super::{Error, LIVE_MODEL, TRANSCRIBE_MODEL, batch_at, check_key_at, run_at};
 
     fn test_request(model: &'static str, key: &str, smart: bool) -> Request {
         #[allow(
@@ -1195,6 +1236,40 @@ mod tests {
             matches!(err, Error::Refused(ref msg) if msg.contains("Bad model")),
             "got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn check_key_sends_the_key_and_reports_a_bad_one() {
+        #[allow(
+            deprecated,
+            reason = "ring lacks post-quantum key exchange; matches main.rs"
+        )]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (url, handle) = spawn_http_once("200 OK", r#"{"name":"models/x"}"#).await;
+        check_key_at(&url, ApiKey::new("good-key".into()))
+            .await
+            .expect("an accepted key checks out");
+        let raw_req = handle.await.expect("server");
+        assert!(raw_req.starts_with(&format!("GET /{TRANSCRIBE_MODEL} ")));
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("x-goog-api-key: good-key")
+        );
+
+        let (url, handle) = spawn_http_once(
+            "400 Bad Request",
+            r#"{"error":{"message":"API key not valid. Please pass a valid API key."}}"#,
+        )
+        .await;
+        let err = check_key_at(&url, ApiKey::new("bad-key".into()))
+            .await
+            .expect_err("a rejected key fails");
+        assert!(
+            matches!(err, Error::AuthRejected(ref p) if p == "Gemini"),
+            "got {err:?}"
+        );
+        handle.await.expect("server");
     }
 
     #[tokio::test]

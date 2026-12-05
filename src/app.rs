@@ -78,6 +78,11 @@ pub enum Activity {
 
 impl Global for Activity {}
 
+/// The controller's async runtime, for window work that needs one, like checking a key.
+pub struct Tokio(pub tokio::runtime::Handle);
+
+impl Global for Tokio {}
+
 /// Turns the tray's, other launches' and the globals' news into controller events.
 fn forward_events(events: &Events, instance: Listener, cx: &mut App) {
     let menu_events = events.clone();
@@ -148,6 +153,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         message_id: 0,
         window: None,
     };
+    cx.set_global(Tokio(controller.runtime.handle().clone()));
     controller.apply_hotkeys(cx);
     controller.mark_waiting(cx);
     controller.show_choices(true, cx);

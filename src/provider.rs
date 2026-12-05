@@ -18,8 +18,12 @@ pub trait Provider: Sync {
     fn name(&self) -> &'static str;
     /// Where to get a key, shown under the key field.
     fn key_hint(&self) -> &'static str;
+    /// Where first-run setup sends someone who has no key yet.
+    fn key_source(&self) -> KeySource;
     /// The models Settings offers. The first is the default.
     fn models(&self) -> &'static [Model];
+    /// Asks the provider whether it accepts `key`, without sending any audio.
+    fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Error>>;
     /// Streams `audio` until its sender is dropped and returns the final transcript.
     /// `on_interim` receives live, not-yet-final text.
     fn transcribe(
@@ -36,6 +40,15 @@ impl dyn Provider {
         let models = self.models();
         models.iter().find(|m| m.id == id).unwrap_or(&models[0])
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct KeySource {
+    /// The link's text.
+    pub label: &'static str,
+    pub url: &'static str,
+    /// What to do on that page.
+    pub steps: &'static str,
 }
 
 pub struct Model {
@@ -148,7 +161,7 @@ mod tests {
     use futures_util::future::BoxFuture;
     use tokio::sync::mpsc::{self, UnboundedReceiver};
 
-    use super::{Error, Model, OnInterim, Provider, Request, transcribe};
+    use super::{Error, KeySource, Model, OnInterim, Provider, Request, transcribe};
     use crate::audio::Chunk;
     use crate::keys::ApiKey;
 
@@ -167,8 +180,18 @@ mod tests {
         fn key_hint(&self) -> &'static str {
             ""
         }
+        fn key_source(&self) -> KeySource {
+            KeySource {
+                label: "",
+                url: "",
+                steps: "",
+            }
+        }
         fn models(&self) -> &'static [Model] {
             &[]
+        }
+        fn check_key(&self, _: ApiKey) -> BoxFuture<'static, Result<(), Error>> {
+            async { Ok(()) }.boxed()
         }
         fn transcribe(
             &self,

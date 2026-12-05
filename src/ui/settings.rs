@@ -552,7 +552,11 @@ fn notify_error(
 }
 
 /// The stock input field can't mask its text, so the key gets its own masked input.
-fn api_key_input(key_saver: &Entity<KeySaver>, window: &mut Window, cx: &mut App) -> Input {
+pub(super) fn api_key_input(
+    key_saver: &Entity<KeySaver>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Input {
     let provider = cx.global::<Config>().provider();
     let id = SharedString::from(format!("api-key-{}", provider.id()));
     let key_saver = key_saver.clone();

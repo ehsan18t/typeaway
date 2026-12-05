@@ -6,13 +6,14 @@
 mod history;
 mod home;
 mod settings;
+mod setup;
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::setting::SettingsState;
+use gpui_kit::component::setting::{SelectIndex, SettingsState};
 use gpui_kit::component::{
     ActiveTheme as _, StyledExt as _, Theme, ThemeMode, ThemeRegistry, TitleBar, h_flex, v_flex,
 };
@@ -24,7 +25,7 @@ use gpui_kit::{
     WindowBounds, WindowOptions, actions, div, img, px, size, transparent_black,
 };
 
-use crate::app::Activity;
+use crate::app::{Activity, Tokio};
 use crate::config::Config;
 use crate::history::History;
 use crate::{APP_ICON, audio, os_window};
@@ -105,6 +106,12 @@ impl Screen {
     }
 }
 
+/// Settings pages other screens link to, by their place in the Settings sidebar.
+#[derive(Debug, Clone, Copy)]
+enum SettingsPage {
+    Input = 2,
+}
+
 /// How long a copied dictation says so.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 
@@ -126,6 +133,12 @@ struct MainView {
     expanded: HashSet<u64>,
     /// A failed dictation whose banner was dismissed.
     dismissed: Option<u64>,
+    /// First-run setup, shown on Home in place of the shortcut until it's done.
+    setup: Option<setup::Step>,
+    key_check: Option<setup::KeyCheck>,
+    key_check_task: Option<Task<()>>,
+    /// Setup's box to dictate into.
+    try_it: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -134,6 +147,7 @@ impl MainView {
         let settings = cx.new(|cx| SettingsState::new(window, cx));
         let settings_page = settings.read(cx).selected_index().page_ix;
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search dictations"));
+        let try_it = cx.new(|cx| InputState::new(window, cx).placeholder("Your words land here"));
         let recorder = cx.new(|_| ShortcutRecorder::default());
         let window_handle = window.window_handle();
         let key_saver = cx.new(|cx| KeySaver::new(cx.global::<Config>(), window_handle));
@@ -144,7 +158,13 @@ impl MainView {
                     os_window::hide(window);
                 }
             }),
-            cx.observe_global::<Config>(|_, cx| cx.notify()),
+            cx.observe_global::<Config>(|this, cx| {
+                // Without a key nothing works, so setup comes back, starting at the key.
+                if this.setup.is_none() && cx.global::<Config>().key.is_none() {
+                    this.setup = Some(setup::Step::Key);
+                }
+                cx.notify();
+            }),
             cx.observe_global::<History>(|_, cx| cx.notify()),
             cx.observe_global::<Activity>(|_, cx| cx.notify()),
             cx.observe(&recorder, |_, _, cx| cx.notify()),
@@ -156,6 +176,11 @@ impl MainView {
                 }
             }),
             cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&try_it, |_, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     cx.notify();
                 }
@@ -174,6 +199,14 @@ impl MainView {
             copied_reset: None,
             expanded: HashSet::new(),
             dismissed: None,
+            setup: cx
+                .global::<Config>()
+                .key
+                .is_none()
+                .then_some(setup::Step::Key),
+            key_check: None,
+            key_check_task: None,
+            try_it,
             _subscriptions: subscriptions,
         }
     }
@@ -198,6 +231,50 @@ impl MainView {
     fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.screen = screen;
         self.recorder.update(cx, ShortcutRecorder::cancel);
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.go(Screen::Settings, cx);
+        let index = SelectIndex {
+            page_ix: page as usize,
+            group_ix: None,
+        };
+        self.settings.update(cx, |state, cx| {
+            state.set_query("", window, cx);
+            state.set_selected_index(index, cx);
+        });
+    }
+
+    /// Saves the key as typed, then asks the provider whether it takes it.
+    fn check_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_saver
+            .update(cx, |saver, cx| saver.flush(Some(window), cx));
+        let config = cx.global::<Config>();
+        let Some(key) = config.key.clone() else {
+            return;
+        };
+        let check = cx
+            .global::<Tokio>()
+            .0
+            .spawn(config.provider().check_key(key.clone()));
+        self.key_check = Some(setup::KeyCheck { key, result: None });
+        self.key_check_task = Some(cx.spawn(async move |this, cx| {
+            let result = match check.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(format!("That didn't work: {err}.").into()),
+                Err(err) => {
+                    tracing::error!(error = %err, "the key check stopped");
+                    Err("The check stopped. Try again.".into())
+                }
+            };
+            let _ = this.update(cx, |view, cx| {
+                if let Some(check) = view.key_check.as_mut() {
+                    check.result = Some(result);
+                }
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -274,19 +351,22 @@ fn title_bar(view: &WeakEntity<MainView>, main: &MainView, cx: &App) -> impl Int
 }
 
 impl Render for MainView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
         let body = match self.screen {
-            Screen::Home => v_flex()
-                .size_full()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(page(home::render(&view, self, cx))),
-                )
-                .child(home::footer(self, cx))
-                .into_any_element(),
+            Screen::Home => match self.setup {
+                Some(step) => page(setup::render(&view, self, step, window, cx)),
+                None => v_flex()
+                    .size_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(page(home::render(&view, self, cx))),
+                    )
+                    .child(home::footer(self, cx))
+                    .into_any_element(),
+            },
             Screen::History => page(history::render(&view, self, &self.search, cx)),
             Screen::Settings => settings::render(
                 &self.settings,

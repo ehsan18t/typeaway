@@ -123,7 +123,7 @@ fn pulse(millis: u64) -> Animation {
 }
 
 /// A key as a raised cap, pressed and lit while it's held.
-fn keycap(key: String, down: bool, cx: &App) -> impl IntoElement {
+pub(super) fn keycap(key: String, down: bool, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     div()
         .h(px(30.))
