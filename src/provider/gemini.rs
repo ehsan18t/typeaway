@@ -160,6 +160,8 @@ async fn run_at(
     .await?;
     let mut chunks = 1usize;
     let mut audio_bytes = first.len();
+    let mut speech = audio::SpeechDetector::default();
+    speech.push(&first);
     send_audio(&mut socket, &first, "stream").await?;
 
     let mut transcript = Transcript::new(request.smart);
@@ -169,6 +171,7 @@ async fn run_at(
                 Some(chunk) if !chunk.is_empty() => {
                     chunks += 1;
                     audio_bytes += chunk.len();
+                    speech.push(&chunk);
                     send_audio(&mut socket, &chunk, "stream").await?;
                 }
                 Some(_) => {}
@@ -197,7 +200,7 @@ async fn run_at(
         Error::Closed("Gemini timed out finishing the transcription".into())
     })??;
     socket.close(None).await.ok();
-    Ok(transcript.into_text())
+    Ok(transcript.into_text(speech.detected()))
 }
 
 async fn connect_socket(url: &str, key: &ApiKey) -> Result<Socket, Error> {
@@ -789,13 +792,14 @@ impl Transcript {
             .is_some_and(|activity| activity.kind == ActivityKind::ActivityEnd)
     }
 
-    fn into_text(self) -> String {
-        if !self.cumulative || self.heard {
+    fn into_text(self, heard_speech: bool) -> String {
+        if !self.cumulative || self.heard || heard_speech {
             self.text
         } else {
             if !self.text.is_empty() {
                 tracing::debug!(
                     had_interim = false,
+                    heard_speech = false,
                     dropped_chars = self.text.len(),
                     "dropped Gemini SMART silence reply"
                 );
@@ -861,7 +865,7 @@ mod tests {
         apply(&mut t, INTERIM);
         apply(&mut t, &final_text("Hello"));
         apply(&mut t, &final_text("Hello, world."));
-        assert_eq!(t.into_text(), "Hello, world.");
+        assert_eq!(t.into_text(false), "Hello, world.");
     }
 
     #[test]
@@ -870,7 +874,7 @@ mod tests {
         apply(&mut t, INTERIM);
         apply(&mut t, &final_text("hello "));
         apply(&mut t, &final_text("world"));
-        assert_eq!(t.into_text(), "hello world");
+        assert_eq!(t.into_text(false), "hello world");
     }
 
     #[test]
@@ -879,14 +883,21 @@ mod tests {
         apply(&mut t, INTERIM);
         apply(&mut t, &final_text("scratch"));
         apply(&mut t, r#"{"serverContent":{"inputTranscription":{}}}"#);
-        assert_eq!(t.into_text(), "");
+        assert_eq!(t.into_text(false), "");
     }
 
     #[test]
     fn reply_to_silence_is_dropped() {
         let mut t = Transcript::new(true);
         apply(&mut t, &final_text("I'm ready to help!"));
-        assert_eq!(t.into_text(), "");
+        assert_eq!(t.into_text(false), "");
+    }
+
+    #[test]
+    fn short_speech_without_interim_is_kept_in_smart_mode() {
+        let mut t = Transcript::new(true);
+        apply(&mut t, &final_text("Ship it now."));
+        assert_eq!(t.into_text(true), "Ship it now.");
     }
 
     #[test]
@@ -908,7 +919,7 @@ mod tests {
     fn verbatim_without_interim_keeps_text() {
         let mut t = Transcript::new(false);
         apply(&mut t, &final_text("hi"));
-        assert_eq!(t.into_text(), "hi");
+        assert_eq!(t.into_text(false), "hi");
     }
 
     use std::sync::{Arc, Mutex};

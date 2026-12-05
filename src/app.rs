@@ -584,8 +584,8 @@ impl Controller {
             reason = "recordings are far below 2^52 bytes"
         )]
         let seconds = outcome.audio.len() as f64 / BYTES_PER_SECOND as f64;
-        let result = match outcome.result {
-            Ok(text) if text.trim().is_empty() => {
+        let result = match classify_outcome(outcome.result, &outcome.audio) {
+            ClassifiedOutcome::SilentEmpty => {
                 tracing::info!(
                     job_id,
                     kind = ?job.kind,
@@ -596,8 +596,8 @@ impl Controller {
                 );
                 return self.message("Didn't catch anything".into(), cx);
             }
-            Ok(text) => Ok(text),
-            Err(err) => Err((err.category(), err.to_string())),
+            ClassifiedOutcome::Text(text) => Ok(text),
+            ClassifiedOutcome::Failed { category, message } => Err((category, message)),
         };
         let transcript = match &result {
             Ok(text) => Transcript::Text(text.clone()),
@@ -789,6 +789,38 @@ impl Controller {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ClassifiedOutcome {
+    SilentEmpty,
+    Text(String),
+    Failed {
+        category: &'static str,
+        message: String,
+    },
+}
+
+/// Keeps an empty transcription as a retryable failure when the recording actually held speech,
+/// while letting silent accidental taps pass without polluting History.
+fn classify_outcome(result: Result<String, provider::Error>, audio: &[u8]) -> ClassifiedOutcome {
+    match result {
+        Ok(text) if text.trim().is_empty() => {
+            if audio::has_speech(audio) {
+                ClassifiedOutcome::Failed {
+                    category: "empty",
+                    message: "Didn't catch anything".into(),
+                }
+            } else {
+                ClassifiedOutcome::SilentEmpty
+            }
+        }
+        Ok(text) => ClassifiedOutcome::Text(text),
+        Err(err) => ClassifiedOutcome::Failed {
+            category: err.category(),
+            message: err.to_string(),
+        },
+    }
+}
+
 fn should_show_interim(session: Session, active: Option<&ActiveJob>, job_id: u64) -> bool {
     active.is_some_and(|j| j.id == job_id) && matches!(session, Session::Holding | Session::Toggled)
 }
@@ -830,9 +862,10 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        ActiveJob, Job, apply_session_limit, paste_error_message, should_show_interim,
-        take_if_ended,
+        ActiveJob, ClassifiedOutcome, Job, apply_session_limit, classify_outcome,
+        paste_error_message, should_show_interim, take_if_ended,
     };
+    use crate::audio::{BYTES_PER_SECOND, CHUNK_BYTES};
     use crate::paste;
     use crate::session::{Command, Input, Session};
 
@@ -902,5 +935,27 @@ mod tests {
         );
         let other = paste::Error::Clipboard(arboard::Error::ContentNotAvailable);
         assert!(paste_error_message(&other).starts_with("Couldn't paste: "));
+    }
+
+    #[test]
+    fn empty_transcript_with_speech_becomes_retryable_failure() {
+        let silent = vec![0u8; BYTES_PER_SECOND];
+        assert_eq!(
+            classify_outcome(Ok(String::new()), &silent),
+            ClassifiedOutcome::SilentEmpty
+        );
+
+        let loud_sample = 6_000_i16.to_le_bytes();
+        let mut audible = Vec::with_capacity(CHUNK_BYTES * 3);
+        for _ in 0..(CHUNK_BYTES * 3 / 2) {
+            audible.extend_from_slice(&loud_sample);
+        }
+        assert_eq!(
+            classify_outcome(Ok("   ".into()), &audible),
+            ClassifiedOutcome::Failed {
+                category: "empty",
+                message: "Didn't catch anything".into(),
+            }
+        );
     }
 }

@@ -62,6 +62,45 @@ pub fn level(chunk: &[u8]) -> f32 {
     ((db + 50.) / 50.).clamp(0., 1.)
 }
 
+/// Loudness above typical room noise (~-40 dBFS) that counts as speech.
+const SPEECH_LEVEL: f32 = 0.20;
+/// About 200 ms of audible PCM, long enough to ignore key clicks and accidental taps.
+const MIN_SPEECH_BYTES: usize = CHUNK_BYTES * 2;
+
+/// Tracks whether streamed 16 kHz mono PCM contains enough audible speech to trust a transcript.
+#[derive(Default)]
+pub struct SpeechDetector {
+    audible_bytes: usize,
+}
+
+impl SpeechDetector {
+    pub fn push(&mut self, chunk: &[u8]) {
+        if self.detected() {
+            return;
+        }
+        // Inspect in 100 ms windows so a short remark inside a larger chunk isn't averaged out.
+        for window in chunk.chunks(CHUNK_BYTES) {
+            if level(window) >= SPEECH_LEVEL {
+                self.audible_bytes = self.audible_bytes.saturating_add(window.len());
+                if self.detected() {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn detected(&self) -> bool {
+        self.audible_bytes >= MIN_SPEECH_BYTES
+    }
+}
+
+/// Returns whether a 16 kHz mono PCM recording contains speech rather than silence or a brief tap.
+pub fn has_speech(pcm: &[u8]) -> bool {
+    let mut detector = SpeechDetector::default();
+    detector.push(pcm);
+    detector.detected()
+}
+
 /// Records until dropped. Dropping it stops the stream and flushes remaining audio before closing
 /// the chunk channel.
 pub struct Recorder {
@@ -459,9 +498,30 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::{
-        CHUNK_BYTES, Chunk, Converter, Error, Mode, RawEvent, WAV_HEADER, level, run_converter,
-        to_pcm, wav,
+        CHUNK_BYTES, Chunk, Converter, Error, Mode, RawEvent, SpeechDetector, WAV_HEADER,
+        has_speech, level, run_converter, to_pcm, wav,
     };
+
+    #[test]
+    fn has_speech_ignores_silence_and_brief_taps_but_catches_short_speech() {
+        assert!(!has_speech(&[]));
+        assert!(!has_speech(&vec![0u8; CHUNK_BYTES * 10]));
+        // A single 100 ms click or tap isn't enough to count as speech.
+        let tap = to_pcm(&sine_wave(16_000, 1_600, 440., 0.1));
+        assert!(!has_speech(&tap));
+        // 300 ms of quiet voice (~-30 dBFS) surrounded by silence counts as speech.
+        let mut short = vec![0u8; CHUNK_BYTES * 5];
+        short.extend_from_slice(&to_pcm(&sine_wave(16_000, 4_800, 440., 0.045)));
+        short.extend_from_slice(&vec![0u8; CHUNK_BYTES * 5]);
+        assert!(has_speech(&short));
+
+        // Streaming chunk by chunk agrees with whole-buffer inspection.
+        let mut detector = SpeechDetector::default();
+        for chunk in short.chunks(CHUNK_BYTES) {
+            detector.push(chunk);
+        }
+        assert!(detector.detected());
+    }
 
     #[test]
     fn level_maps_silence_speech_and_full_scale() {
