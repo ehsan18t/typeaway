@@ -196,14 +196,15 @@ for apps that hand a developer's key to clients, so we don't need them.
     Translate** (`gemini-4-live-translate`) as the default and sole option.
 - **Caption overlay:** a dedicated, reusable floating window (kept hidden when off, like the pill,
   so GPUI doesn't leak memory):
-  - Spacious and readable: ~`800 px` wide (capped to ~75% of display width on smaller screens),
-    tall enough for **3–4 wrapped lines minimum** (~`150–170 px` tall, `15–16 px` text, generous
-    line height and padding) so context isn't lost during fast conversation.
+  - Compact and readable: `480–640 px` wide (`50%` of display width, clamped), `108 px` tall
+    (2–3 wrapped lines at `14 px` text), positioned bottom-center at the same `48 px` bottom
+    offset as the dictation pill so it stays unobtrusive.
   - Finalized lines appear in `#F3EEE4` above the softer in-progress live line with the orange
     caret, anchored to the bottom so older lines scroll upward smoothly (clearing interim on each
     finalization so finished text never renders twice).
   - A slim status strip shows the live waveform/dot, optional translation target badge, elapsed/max
-    timer (e.g. `24m / 1h`), and a quiet stop-shortcut hint.
+    timer (e.g. `24:10 / 1h`), a quiet stop-shortcut hint, and a clickable `×` stop button kept out
+    of the drag region.
   - Opens without stealing focus (`SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` / `MA_NOACTIVATE` on
     Windows) and uses GPUI's native `WindowControlArea::Drag` (`HTCAPTION`) so Windows handles
     multi-monitor and mixed-DPI dragging natively; `observe_window_bounds` persists the physical

@@ -944,7 +944,6 @@ enum StreamMode {
 
 struct CaptionState {
     mode: StreamMode,
-    archived: String,
     socket_final: String,
     interim: String,
     speech: audio::SpeechDetector,
@@ -964,7 +963,6 @@ impl CaptionState {
         };
         Self {
             mode,
-            archived: String::new(),
             socket_final: String::new(),
             interim: String::new(),
             speech: audio::SpeechDetector::default(),
@@ -1067,35 +1065,33 @@ impl CaptionState {
     }
 
     fn archive_socket(&mut self, on_update: &impl Fn(CaptionUpdate)) {
-        self.commit_interim(on_update);
-        append_boundary(&mut self.archived, &self.socket_final);
+        if !self.interim.is_empty() {
+            append_boundary(&mut self.socket_final, &self.interim);
+            self.interim.clear();
+        }
+        let finished = self.socket_final.trim().to_owned();
         self.socket_final.clear();
+        self.last_emitted.0.clear();
+        self.last_emitted.1.clear();
         self.speech = audio::SpeechDetector::default();
         match &mut self.mode {
             StreamMode::Transcribe { heard_interim } => *heard_interim = false,
             StreamMode::Translate { turn_boundary } => *turn_boundary = false,
         }
-        self.emit_text(on_update);
-    }
-
-    fn committed_text(&self) -> String {
-        let current = self.socket_final.trim();
-        if self.archived.is_empty() {
-            current.to_owned()
-        } else if current.is_empty() {
-            self.archived.clone()
-        } else {
-            format!("{} {current}", self.archived)
+        if !finished.is_empty() {
+            on_update(CaptionUpdate::SegmentDone(finished));
         }
     }
 
     fn emit_text(&mut self, on_update: &impl Fn(CaptionUpdate)) {
-        let committed = self.committed_text();
-        let interim = self.interim.clone();
-        if self.last_emitted.0 != committed || self.last_emitted.1 != interim {
-            self.last_emitted.0.clone_from(&committed);
-            self.last_emitted.1.clone_from(&interim);
-            on_update(CaptionUpdate::Text { committed, interim });
+        let committed = self.socket_final.trim();
+        if self.last_emitted.0 != committed || self.last_emitted.1 != self.interim {
+            committed.clone_into(&mut self.last_emitted.0);
+            self.last_emitted.1.clone_from(&self.interim);
+            on_update(CaptionUpdate::Live {
+                committed: committed.to_owned(),
+                interim: self.interim.clone(),
+            });
         }
     }
 }
@@ -1161,37 +1157,15 @@ fn is_transient(err: &Error) -> bool {
 }
 
 fn reconnect_delay(attempt: usize) -> Duration {
-    let shift = u32::try_from(attempt.saturating_sub(1))
-        .unwrap_or(u32::MAX)
-        .min(10);
-    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(3).min(3);
     RECONNECT_BACKOFF_INITIAL
-        .saturating_mul(factor)
+        .saturating_mul(1u32 << shift)
         .min(RECONNECT_BACKOFF_MAX)
 }
 
 fn parse_duration(value: &str) -> Option<Duration> {
-    let secs = value.trim().strip_suffix('s')?;
-    if let Some((whole, frac)) = secs.split_once('.') {
-        let whole: u64 = whole.parse().ok()?;
-        let nanos = parse_nanos(frac)?;
-        Some(Duration::new(whole, nanos))
-    } else {
-        Some(Duration::from_secs(secs.parse::<u64>().ok()?))
-    }
-}
-
-fn parse_nanos(frac: &str) -> Option<u32> {
-    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut nanos = 0u32;
-    let mut place = 100_000_000u32;
-    for byte in frac.bytes().take(9) {
-        nanos += u32::from(byte - b'0') * place;
-        place /= 10;
-    }
-    Some(nanos)
+    let secs: f64 = value.trim().strip_suffix('s')?.parse().ok()?;
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 async fn stream_captions_at(
@@ -2354,7 +2328,7 @@ mod tests {
             ("Short remark. Next sentence.", "Trailing"),
             ("Short remark. Next sentence.", ""),
         ]
-        .map(|(c, i)| CaptionUpdate::Text {
+        .map(|(c, i)| CaptionUpdate::Live {
             committed: c.into(),
             interim: i.into(),
         });
@@ -2440,7 +2414,7 @@ mod tests {
         client.await.expect("join").expect("translate succeeded");
         server.await.expect("server");
         let expected = ["Hel", "Hello", "Hello world.", "Hello world. Second turn."].map(|c| {
-            CaptionUpdate::Text {
+            CaptionUpdate::Live {
                 committed: c.into(),
                 interim: String::new(),
             }
@@ -2523,10 +2497,15 @@ mod tests {
         combined.extend_from_slice(&tags2);
         let expected: Vec<u16> = (1..=total_sent).collect();
         assert_eq!(combined, expected, "s1={tags1:?}, s2={tags2:?}");
+        let recorded = updates.lock().expect("lock").clone();
+        assert!(
+            recorded.contains(&CaptionUpdate::SegmentDone("Part one.".into())),
+            "s1={tags1:?}, updates={recorded:?}"
+        );
         assert_eq!(
-            updates.lock().expect("lock").last(),
-            Some(&CaptionUpdate::Text {
-                committed: "Part one. Part two.".into(),
+            recorded.last(),
+            Some(&CaptionUpdate::Live {
+                committed: "Part two.".into(),
                 interim: String::new(),
             })
         );
@@ -2580,7 +2559,7 @@ mod tests {
         assert_eq!(seen_tags.lock().expect("lock").as_slice(), [10, 11, 12]);
         assert_eq!(
             updates.lock().expect("lock").last(),
-            Some(&CaptionUpdate::Text {
+            Some(&CaptionUpdate::Live {
                 committed: "Final words after stop.".into(),
                 interim: String::new(),
             })
@@ -2662,10 +2641,9 @@ mod tests {
             expected_replayed
         );
         let recorded = updates.lock().expect("lock").clone();
-        assert!(recorded.contains(&CaptionUpdate::Text {
-            committed: "Before drop. Half finished".into(),
-            interim: String::new(),
-        }));
+        assert!(recorded.contains(&CaptionUpdate::SegmentDone(
+            "Before drop. Half finished".into()
+        )));
         assert!(recorded.contains(&CaptionUpdate::Notice(Some("Reconnecting…".into()))));
         assert!(recorded.contains(&CaptionUpdate::Notice(Some(
             "Reconnecting — some audio skipped".into()
@@ -2673,8 +2651,8 @@ mod tests {
         assert!(recorded.contains(&CaptionUpdate::Notice(None)));
         assert_eq!(
             recorded.last(),
-            Some(&CaptionUpdate::Text {
-                committed: "Before drop. Half finished After reconnect.".into(),
+            Some(&CaptionUpdate::Live {
+                committed: "After reconnect.".into(),
                 interim: String::new(),
             })
         );

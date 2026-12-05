@@ -7,11 +7,12 @@ use gpui_kit::component::{StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, App, AppContext as _, Bounds, Context, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, Styled, Task, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle, WindowKind,
-    WindowOptions, div, point, pulsating_between, px, rgb, size,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Task, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle,
+    WindowKind, WindowOptions, div, point, pulsating_between, px, rgb, size,
 };
 
+use crate::app::{Event, Events};
 use crate::config::{self, Config};
 use crate::os_window::{self, PhysicalRect};
 
@@ -169,7 +170,23 @@ impl Captions {
                     )
                     .when_some(self.state.stop_hint.clone(), |this, hint| {
                         this.child(div().text_xs().text_color(rgb(MUTED)).child(hint))
-                    }),
+                    })
+                    .child(
+                        // Occluding keeps the card's drag area from intercepting clicks on close.
+                        div()
+                            .id("captions-stop")
+                            .occlude()
+                            .px_1()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .hover(|this| this.bg(rgb(BADGE_BG)).text_color(rgb(TEXT)))
+                            .cursor_pointer()
+                            .on_click(|_, _, cx| {
+                                cx.global::<Events>().send(Event::ToggleCaptions);
+                            })
+                            .child("×"),
+                    ),
             )
     }
 
@@ -205,22 +222,34 @@ fn live_dot() -> impl IntoElement {
         )
 }
 
-/// Returns a trailing slice of at most `VISIBLE_TAIL_CHARS` characters, snapped to whitespace when
-/// possible so the caption box stays fast even during multi-hour meetings.
+/// Returns a trailing slice of at most `VISIBLE_TAIL_CHARS` characters in `O(VISIBLE_TAIL_CHARS)`
+/// time, snapped to whitespace when possible so multi-hour sessions stay fast.
 pub fn tail_slice(text: &str) -> &str {
-    let total = text.chars().count();
-    if total <= VISIBLE_TAIL_CHARS {
+    let Some((start, _)) = text.char_indices().rev().nth(VISIBLE_TAIL_CHARS) else {
         return text;
-    }
-    let skip = total - VISIBLE_TAIL_CHARS;
-    let start = text
-        .char_indices()
-        .nth(skip)
-        .map_or(0, |(byte_idx, _)| byte_idx);
+    };
     let tail = &text[start..];
     match tail.find(char::is_whitespace) {
         Some(ws) if ws < 32 => tail[ws..].trim_start(),
         _ => tail,
+    }
+}
+
+/// Joins the visible tails of `archived` and `current` without scanning or copying the full
+/// archived transcript on every live update.
+pub fn tail_join(archived: &str, current: &str) -> String {
+    let current = current.trim();
+    let current_tail = tail_slice(current);
+    let current_chars = current_tail.chars().count();
+    if archived.is_empty() || current_chars >= VISIBLE_TAIL_CHARS {
+        return current_tail.to_owned();
+    }
+    let archived_tail = tail_slice(archived);
+    if current_tail.is_empty() {
+        archived_tail.to_owned()
+    } else {
+        let joined = format!("{archived_tail} {current_tail}");
+        tail_slice(&joined).to_owned()
     }
 }
 

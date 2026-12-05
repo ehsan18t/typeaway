@@ -31,8 +31,8 @@
 - **Paste into any app.** Text is inserted through the clipboard rather than simulated typing, so it works across keyboard layouts, stays out of clipboard history, and restores your previous clipboard afterwards. A direct typing option is also available for apps that block paste.
 - **Hold to talk or hands-free.** Hold <kbd>Ctrl</kbd> + <kbd>Win</kbd> (<kbd>Super</kbd> on Linux) while speaking, or press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> to start and stop. Press <kbd>Esc</kbd> to cancel. Every shortcut can be changed.
 - **Live dictation and translation.** Watch your words appear in a compact overlay pill as you speak, transcribe the full recording once you stop, or translate speech directly into another language at the cursor.
-- **Live captions for meetings and media.** Tap <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>L</kbd> to capture system audio and show rolling subtitles on screen without pasting, with seamless rollover across multi-hour calls and built-in duration and silence guardrails.
-- **Smart formatting and vocabulary.** Removes filler words and false starts, resolves self-corrections, and formats punctuation, numbers, and lists, or transcribes verbatim when turned off. Supports language hints and custom vocabulary.
+- **Live captions & translation for meetings and media.** Tap <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>K</kbd> to capture system audio and show rolling subtitles on screen without pasting — in the original language or translated live into 70+ languages — with seamless rollover across multi-hour calls and built-in duration and silence guardrails.
+- **Smart formatting, multi-language dictation, and vocabulary.** Removes filler words and false starts, resolves self-corrections, and formats punctuation, numbers, and lists, or transcribes verbatim when turned off. Supports Auto-detect or multiple selected languages for mixed-language speech, plus custom vocabulary.
 - **Nothing lost on errors or focus changes.** If the network drops or the API rejects a request, the recording is kept so you can retry it later. If you switch windows before text arrives, it waits on your clipboard instead of landing in the wrong place.
 - **Bring your own key, no telemetry.** Connects directly to Google Gemini or an OpenAI-compatible speech endpoint using your own API key, with no account, subscription, or relay server. Keys live in the OS credential store, and audio is sent only while dictating.
 
@@ -54,11 +54,12 @@
 <details>
 <summary><strong>Live captions</strong>: system audio subtitles, multi-hour rollover, and cost guardrails</summary>
 
-- Tap <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>L</kbd> (customizable) to start or stop live captions for system audio from meetings, calls, or videos without pasting into your active app.
-- Shows a 2–3 line rolling subtitle bar that stays on top without stealing focus, with a subtle elapsed timer and tray status indicator.
-- Automatically pre-warms and hands off to a fresh WebSocket connection before the 10-minute Live API limit, keeping multi-hour meetings continuous without dropping sentences.
+- Tap <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>K</kbd> (customizable or clearable) to start or stop live captions for system audio from meetings, calls, or videos without pasting into your active app.
+- Shows a compact, draggable 2–3 line rolling subtitle bar that stays on top without stealing focus, with a live waveform, optional translation badge, elapsed timer, and click-to-stop button.
+- Optional **Translate to** mode streams mixed-language system audio into 70+ target languages via Gemini Live Translate, switchable directly from the tray menu or **Settings → Captions**.
+- Automatically rolls over cleanly to a fresh WebSocket connection before the 10-minute Live API limit, keeping multi-hour meetings continuous without duplicating or dropping sentences.
 - Configurable **Max session duration** (30 min, 1 hour default, 2 hours, or 4 hours) and **Auto-stop after silence** (5 minutes default) prevent accidental API spend or wasted quota if a session is left running.
-- Captures system output natively via WASAPI loopback on Windows and PipeWire / PulseAudio sink capture on Linux.
+- Captures system output natively via WASAPI loopback on Windows (Linux PipeWire loopback planned next).
 - Saves the full session transcript to **History** when stopped (when history is enabled) so you can search and copy it later.
 
 </details>
@@ -70,7 +71,7 @@
 - Supports both live WebSocket streaming (words appear as you talk) and batch transcription (full recording sent on release).
 - **Translate-to-type** detects the spoken language automatically and pastes the translated text in your chosen target language.
 - **Smart formatting** removes filler words and false starts, handles mid-sentence corrections, and formats punctuation, numbers, and lists. Turn it off for word-for-word transcription.
-- Optional BCP-47 language hint (or leave blank for automatic detection) and a custom vocabulary list for names, product terms, and technical jargon.
+- Searchable multi-select **Languages** picker (Auto-detect across 85+ languages, or pick multiple languages for mixed-language speech) and a custom vocabulary list for names, product terms, and technical jargon.
 
 <p align="center">
   <img src="docs/screenshots/settings-speech.png" alt="Typeaway Speech settings showing provider, model, API key, and free-tier key switch." />
@@ -138,7 +139,7 @@ Download the latest release from the **Releases** page:
 | --- | --- | --- |
 | Dictate (hold) | <kbd>Ctrl</kbd> + <kbd>Win</kbd> | Hold while speaking; release either key to finish |
 | Dictate (toggle) | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>J</kbd> | Press once to start, press again to finish |
-| Live captions (toggle) | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>L</kbd> | Starts or stops live subtitles for system audio |
+| Live captions (toggle) | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>K</kbd> | Starts or stops live subtitles for system audio |
 | Cancel | <kbd>Esc</kbd> | Discards the active dictation without pasting |
 
 On Linux, <kbd>Win</kbd> is your <kbd>Super</kbd> key. Shortcuts and microphone selection live in **Settings → Input**.

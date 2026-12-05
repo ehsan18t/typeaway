@@ -181,6 +181,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         captions_window: None,
         captions: None,
         next_captions_id: 0,
+        pending_captions_message: None,
         message_id: 0,
         window: None,
     };
@@ -250,6 +251,8 @@ struct Controller {
     captions_window: Option<WindowHandle<Captions>>,
     captions: Option<CaptionsSession>,
     next_captions_id: u64,
+    /// Captions status/error deferred while dictation owns the pill, shown once dictation ends.
+    pending_captions_message: Option<String>,
     /// Bumped on every pill change, so a stale timer doesn't hide a newer state.
     message_id: u64,
     window: Option<AnyWindowHandle>,
@@ -831,10 +834,14 @@ impl Controller {
         }
     }
 
-    /// Shows a captions notification in the pill only when dictation isn't using it.
+    /// Shows a captions notification immediately when dictation is idle, or defers it until the
+    /// active dictation finishes so captions errors are never silently dropped.
     fn captions_message(&mut self, text: String, cx: &mut App) {
         if self.session.is_idle() {
+            self.pending_captions_message = None;
             self.message(text, cx);
+        } else {
+            self.pending_captions_message = Some(text);
         }
     }
 
@@ -1074,9 +1081,9 @@ impl Controller {
             }
             return;
         };
-        if session.stopping.is_some() {
-            if reason == CaptionsStopReason::Quit {
-                session.stopping = Some(CaptionsStopReason::Quit);
+        if let Some(existing) = session.stopping {
+            if let Some(next) = upgrade_stop_reason(existing, reason) {
+                session.stopping = Some(next);
             }
             return;
         }
@@ -1100,9 +1107,14 @@ impl Controller {
             return;
         };
         match update {
-            CaptionUpdate::Text { committed, interim } => {
+            CaptionUpdate::Live { committed, interim } => {
                 session.stream_committed = committed;
                 session.interim = interim;
+            }
+            CaptionUpdate::SegmentDone(finished) => {
+                append_transcript(&mut session.carry_over, &finished);
+                session.stream_committed.clear();
+                session.interim.clear();
             }
             CaptionUpdate::Notice(notice) => {
                 session.notice =
@@ -1239,27 +1251,28 @@ impl Controller {
         }
 
         self.finish_captions_session(&transcript, started_at, cx);
-        match (reason, result) {
-            (Some(CaptionsStopReason::Quit), _) => cx.quit(),
-            (Some(CaptionsStopReason::LimitReached), _) => {
+        match reason {
+            Some(CaptionsStopReason::Quit) => cx.quit(),
+            Some(CaptionsStopReason::LimitReached) => {
                 self.captions_message("Live captions reached the time limit".into(), cx);
             }
-            (Some(CaptionsStopReason::SilenceTimeout), _) => {
+            Some(CaptionsStopReason::SilenceTimeout) => {
                 self.captions_message("Live captions stopped after silence".into(), cx);
             }
-            (Some(CaptionsStopReason::KeyCleared), _) => {
+            Some(CaptionsStopReason::KeyCleared) => {
                 self.captions_message("Live captions stopped — API key removed".into(), cx);
             }
-            (Some(CaptionsStopReason::User), _) | (_, Some(Ok(())) | None) => {}
-            (None, Some(Err(err))) => {
-                tracing::warn!(
-                    captions_id = id,
-                    category = err.category(),
-                    "live captions stream failed"
-                );
-                self.captions_message(format!("Live captions stopped: {err}"), cx);
+            Some(CaptionsStopReason::User | CaptionsStopReason::Restart) => {}
+            None => {
+                if let Some(Err(err)) = result {
+                    tracing::warn!(
+                        captions_id = id,
+                        category = err.category(),
+                        "live captions stream failed"
+                    );
+                    self.captions_message(format!("Live captions stopped: {err}"), cx);
+                }
             }
-            (Some(CaptionsStopReason::Restart), _) => unreachable!(),
         }
     }
 
@@ -1330,6 +1343,12 @@ impl Controller {
     }
 
     fn hide(&mut self, cx: &mut App) {
+        if self.session.is_idle()
+            && let Some(text) = self.pending_captions_message.take()
+        {
+            self.message(text, cx);
+            return;
+        }
         if let Some(handle) = self.pill
             && !pill::hide(handle, cx)
         {
@@ -1443,7 +1462,6 @@ impl Controller {
 }
 
 fn captions_view(session: &CaptionsSession, config: &Config) -> captions::ViewState {
-    let combined = session.combined_committed();
     let target_language = session.active_config.translate_to.as_deref().map(|code| {
         languages::translate_name(code)
             .unwrap_or(code)
@@ -1451,7 +1469,7 @@ fn captions_view(session: &CaptionsSession, config: &Config) -> captions::ViewSt
             .into()
     });
     captions::ViewState {
-        committed: captions::tail_slice(&combined).to_owned().into(),
+        committed: captions::tail_join(&session.carry_over, &session.stream_committed).into(),
         interim: session.interim.clone().into(),
         target_language,
         elapsed: format_elapsed(session.started_at.elapsed()),
@@ -1462,6 +1480,31 @@ fn captions_view(session: &CaptionsSession, config: &Config) -> captions::ViewSt
             .captions_keys
             .as_ref()
             .map(|s| format!("{s} to stop").into()),
+    }
+}
+
+fn append_transcript(target: &mut String, segment: &str) {
+    let segment = segment.trim();
+    if segment.is_empty() {
+        return;
+    }
+    if !target.is_empty() && !target.chars().last().is_some_and(char::is_whitespace) {
+        target.push(' ');
+    }
+    target.push_str(segment);
+}
+
+/// Returns the replacement stop reason if `incoming` outranks `existing` while draining.
+fn upgrade_stop_reason(
+    existing: CaptionsStopReason,
+    incoming: CaptionsStopReason,
+) -> Option<CaptionsStopReason> {
+    if incoming == CaptionsStopReason::Quit {
+        Some(CaptionsStopReason::Quit)
+    } else if existing == CaptionsStopReason::Restart && incoming != CaptionsStopReason::Restart {
+        Some(incoming)
+    } else {
+        None
     }
 }
 
@@ -1558,9 +1601,9 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        ActiveCaptionConfig, ActiveJob, ClassifiedOutcome, Job, apply_session_limit,
-        classify_outcome, format_elapsed, join_transcript, paste_error_message,
-        should_show_interim, take_if_ended,
+        ActiveCaptionConfig, ActiveJob, CaptionsStopReason, ClassifiedOutcome, Job,
+        apply_session_limit, classify_outcome, format_elapsed, join_transcript,
+        paste_error_message, should_show_interim, take_if_ended, upgrade_stop_reason,
     };
     use crate::audio::{BYTES_PER_SECOND, CHUNK_BYTES};
     use crate::config::Config;
@@ -1688,5 +1731,25 @@ mod tests {
         assert_eq!(join_transcript("hello", "world"), "hello world");
         assert_eq!(format_elapsed(Duration::from_secs(65)), "01:05");
         assert_eq!(format_elapsed(Duration::from_secs(3665)), "1:01:05");
+    }
+
+    #[test]
+    fn user_stop_and_quit_override_pending_captions_restart() {
+        assert_eq!(
+            upgrade_stop_reason(CaptionsStopReason::Restart, CaptionsStopReason::User),
+            Some(CaptionsStopReason::User)
+        );
+        assert_eq!(
+            upgrade_stop_reason(CaptionsStopReason::Restart, CaptionsStopReason::Quit),
+            Some(CaptionsStopReason::Quit)
+        );
+        assert_eq!(
+            upgrade_stop_reason(CaptionsStopReason::User, CaptionsStopReason::Quit),
+            Some(CaptionsStopReason::Quit)
+        );
+        assert_eq!(
+            upgrade_stop_reason(CaptionsStopReason::User, CaptionsStopReason::Restart),
+            None
+        );
     }
 }

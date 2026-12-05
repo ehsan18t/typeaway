@@ -121,8 +121,10 @@ pub struct CaptionRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptionUpdate {
-    /// The full committed text and current in-progress interim text for this stream.
-    Text { committed: String, interim: String },
+    /// Current connection's finalized text and in-progress interim text.
+    Live { committed: String, interim: String },
+    /// Finished text from a connection that rolled over or dropped; appended once to the session.
+    SegmentDone(String),
     /// Transient status notice (e.g. reconnecting or skipped audio), or `None` once cleared.
     Notice(Option<String>),
 }
