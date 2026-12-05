@@ -512,7 +512,10 @@ impl Controller {
                 relay_task: Some(relay_task),
                 device: DeviceTracker::connected(output_device_id, device_name, initial_gen),
             }),
-            Err(err) if !output_device_id.is_empty() => {
+            Err(err)
+                if !output_device_id.is_empty()
+                    && !matches!(err, audio::Error::PipeWireUnavailable) =>
+            {
                 tracing::warn!(
                     captions_id = id,
                     error = %err,
@@ -830,7 +833,10 @@ impl Controller {
                             self.refresh_captions_window(cx);
                             return;
                         }
-                        Err(reopen_err) if pause_on_error => {
+                        Err(reopen_err)
+                            if pause_on_error
+                                && !matches!(reopen_err, audio::Error::PipeWireUnavailable) =>
+                        {
                             tracing::warn!(
                                 captions_id = id,
                                 error = %reopen_err,
@@ -929,11 +935,12 @@ impl Controller {
                 self.refresh_captions_window(cx);
             }
             Err(err) => {
-                let paused = self
-                    .captions
-                    .as_mut()
-                    .filter(|s| s.id == id)
-                    .is_some_and(|s| s.device.on_switch_err(saved_name));
+                let paused = !matches!(err, audio::Error::PipeWireUnavailable)
+                    && self
+                        .captions
+                        .as_mut()
+                        .filter(|s| s.id == id)
+                        .is_some_and(|s| s.device.on_switch_err(saved_name));
                 if paused {
                     tracing::warn!(
                         captions_id = id,

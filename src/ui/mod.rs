@@ -159,6 +159,8 @@ struct MainView {
     last_microphone: String,
     /// `(id, name)` playback outputs, refreshed when opening the window, Settings, or Captions.
     output_devices: Vec<(SharedString, SharedString)>,
+    /// Actionable message when the captions capture backend (e.g. `PipeWire` on Linux) is absent.
+    captions_unavailable: Option<SharedString>,
     /// Tracks `Config::captions_output_device` so unrelated config edits don't re-enumerate outputs.
     last_output_device: String,
     /// Cached OS start-up setting, refreshed when the window opens or reopens.
@@ -230,7 +232,7 @@ impl MainView {
                         this.microphones = list_microphones();
                         cx.notify();
                     } else if LIVE_CAPTIONS_SUPPORTED && page == SettingsPage::Captions.index() {
-                        this.output_devices = list_output_devices();
+                        (this.output_devices, this.captions_unavailable) = list_output_devices();
                         cx.notify();
                     }
                     this.recorder.update(cx, ShortcutRecorder::cancel);
@@ -247,6 +249,7 @@ impl MainView {
                 }
             }),
         ];
+        let (output_devices, captions_unavailable) = list_output_devices();
         Self {
             screen: Screen::Home,
             settings,
@@ -254,7 +257,8 @@ impl MainView {
             search,
             microphones: list_microphones(),
             last_microphone: cx.global::<Config>().microphone.clone(),
-            output_devices: list_output_devices(),
+            output_devices,
+            captions_unavailable,
             last_output_device: cx.global::<Config>().captions_output_device.clone(),
             autostart: settings::read_autostart(),
             recorder,
@@ -298,7 +302,7 @@ impl MainView {
                     .iter()
                     .any(|(id, _)| id.as_ref() == self.last_output_device.as_str())
             {
-                self.output_devices = list_output_devices();
+                (self.output_devices, self.captions_unavailable) = list_output_devices();
             }
         }
     }
@@ -306,7 +310,7 @@ impl MainView {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.visible = true;
         self.microphones = list_microphones();
-        self.output_devices = list_output_devices();
+        (self.output_devices, self.captions_unavailable) = list_output_devices();
         self.autostart = settings::read_autostart();
         cx.notify();
     }
@@ -338,7 +342,7 @@ impl MainView {
         self.screen = screen;
         if screen == Screen::Settings {
             self.microphones = list_microphones();
-            self.output_devices = list_output_devices();
+            (self.output_devices, self.captions_unavailable) = list_output_devices();
         }
         self.recorder.update(cx, ShortcutRecorder::cancel);
         cx.notify();
@@ -413,17 +417,21 @@ fn list_microphones() -> Vec<(SharedString, SharedString)> {
     microphones
 }
 
-fn list_output_devices() -> Vec<(SharedString, SharedString)> {
+fn list_output_devices() -> (Vec<(SharedString, SharedString)>, Option<SharedString>) {
     let mut devices = vec![(SharedString::default(), "Follow system default".into())];
+    let mut unavailable = None;
     if LIVE_CAPTIONS_SUPPORTED {
         match audio::output_devices() {
             Ok(found) => {
                 devices.extend(found.into_iter().map(|(id, name)| (id.into(), name.into())));
             }
+            Err(err @ audio::Error::PipeWireUnavailable) => {
+                unavailable = Some(err.to_string().into());
+            }
             Err(err) => tracing::warn!("listing output devices failed: {err}"),
         }
     }
-    devices
+    (devices, unavailable)
 }
 
 /// The window's own title bar: app mark on the left, screen switcher in the middle. The rest of
@@ -498,6 +506,7 @@ impl Render for MainView {
                     view: view.clone(),
                     microphones: self.microphones.clone(),
                     output_devices: self.output_devices.clone(),
+                    captions_unavailable: self.captions_unavailable.clone(),
                     autostart: self.autostart,
                     recorder: self.recorder.clone(),
                     key_saver: self.key_saver.clone(),

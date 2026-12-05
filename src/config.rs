@@ -12,8 +12,9 @@ use crate::hotkeys::Shortcut;
 use crate::keys::ApiKey;
 use crate::provider;
 
-/// Live captions ship on Windows first (WASAPI loopback); Linux loopback is M2.
-pub const LIVE_CAPTIONS_SUPPORTED: bool = cfg!(windows);
+/// Live captions capture system audio via WASAPI loopback on Windows and `PipeWire` sink monitors
+/// on Linux.
+pub const LIVE_CAPTIONS_SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

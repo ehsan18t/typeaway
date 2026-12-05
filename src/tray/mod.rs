@@ -14,6 +14,7 @@ use crate::config::Config;
 pub enum Action {
     Open,
     Quit,
+    ToggleCaptions,
     /// Use this microphone; empty for the system default.
     Microphone(String),
     Model(&'static str),
@@ -70,6 +71,9 @@ impl Tray {
 
     /// Marks the icon active while live captions are running.
     pub fn set_captions_active(&mut self, active: bool) -> anyhow::Result<()> {
+        // Always sync the native checkbox even when `active` didn't change: `muda` auto-toggles
+        // a CheckMenuItem on click before our event runs, so a blocked start must snap it back.
+        self.native.set_captions_active(active);
         if active == self.captions_active {
             return Ok(());
         }

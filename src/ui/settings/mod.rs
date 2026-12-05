@@ -51,6 +51,7 @@ pub(super) struct Props {
     pub(super) view: WeakEntity<MainView>,
     pub(super) microphones: Vec<(SharedString, SharedString)>,
     pub(super) output_devices: Vec<(SharedString, SharedString)>,
+    pub(super) captions_unavailable: Option<SharedString>,
     pub(super) autostart: bool,
     pub(super) recorder: Entity<ShortcutRecorder>,
     pub(super) key_saver: Entity<KeySaver>,
@@ -96,7 +97,12 @@ fn pages(props: Props, cx: &App) -> Vec<SettingPage> {
         speech_page(config, props.key_saver),
     ];
     if LIVE_CAPTIONS_SUPPORTED {
-        pages.push(captions_page(config, props.output_devices, props.view));
+        pages.push(captions_page(
+            config,
+            props.output_devices,
+            props.captions_unavailable,
+            props.view,
+        ));
     }
     pages.push(input_page(props.recorder, props.microphones));
     pages.push(history_page(config.keep_history));
@@ -106,6 +112,7 @@ fn pages(props: Props, cx: &App) -> Vec<SettingPage> {
 fn captions_page(
     config: &Config,
     mut output_devices: Vec<(SharedString, SharedString)>,
+    unavailable: Option<SharedString>,
     view: WeakEntity<MainView>,
 ) -> SettingPage {
     let translating = config.captions_translate_to.is_some();
@@ -132,6 +139,12 @@ fn captions_page(
         output_devices.push((config.captions_output_device.clone().into(), label));
     }
     let mut main_items = Vec::new();
+    if let Some(reason) = unavailable {
+        main_items.push(SettingItem::render(move |_, _, _| {
+            Alert::warning("captions-backend-unavailable", reason.clone())
+                .title("System audio capture unavailable")
+        }));
+    }
     if config.free_tier {
         main_items.push(captions_free_tier_item(
             !config.captions_free_tier_acknowledged,

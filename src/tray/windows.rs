@@ -31,4 +31,6 @@ impl NativeMenu {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+
+    pub fn set_captions_active(&self, _active: bool) {}
 }

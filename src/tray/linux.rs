@@ -11,6 +11,7 @@ use crate::languages;
 
 pub struct NativeMenu {
     items: Vec<(MenuId, Action)>,
+    captions: CheckMenuItem,
     microphones: Submenu,
     models: Submenu,
     languages: Submenu,
@@ -27,6 +28,8 @@ impl NativeMenu {
         let mut items = Vec::new();
         let open = MenuItem::new("Open Typeaway", true, None);
         items.push((open.id().clone(), Action::Open));
+        let captions = CheckMenuItem::new("Live captions", true, false, None);
+        items.push((captions.id().clone(), Action::ToggleCaptions));
         let microphones = Submenu::new("Microphone", true);
         let models = Submenu::new("Model", true);
         let languages = Submenu::new("Language", true);
@@ -35,6 +38,7 @@ impl NativeMenu {
         let quit = MenuItem::new("Quit", true, None);
         items.push((quit.id().clone(), Action::Quit));
         menu.append(&open)?;
+        menu.append(&captions)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&microphones)?;
         menu.append(&models)?;
@@ -51,6 +55,7 @@ impl NativeMenu {
             builder,
             Self {
                 items,
+                captions,
                 microphones,
                 models,
                 languages,
@@ -58,6 +63,10 @@ impl NativeMenu {
                 free_tier,
             },
         ))
+    }
+
+    pub fn set_captions_active(&self, active: bool) {
+        self.captions.set_checked(active);
     }
 
     pub fn action(&self, id: &MenuId) -> Option<Action> {

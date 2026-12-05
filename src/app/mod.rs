@@ -489,6 +489,10 @@ impl Controller {
         match self.tray.action(id) {
             Some(Action::Open) => self.open_window(cx),
             Some(Action::Quit) => self.request_quit(cx),
+            Some(Action::ToggleCaptions) => {
+                self.toggle_captions(cx);
+                let _ = self.tray.set_captions_active(self.captions.is_some());
+            }
             Some(Action::Microphone(id)) => config::update(cx, |c| c.microphone = id),
             Some(Action::Model(id)) => config::update(cx, |c| c.model = id.into()),
             Some(Action::Language(code)) => {

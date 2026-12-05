@@ -70,6 +70,9 @@ pub enum Error {
     NoDevice,
     #[error("system audio unavailable; check your output device")]
     NoOutputDevice,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[error("live captions on Linux require PipeWire; start PipeWire and try again")]
+    PipeWireUnavailable,
     #[error("{} unavailable: {source}", kind.label())]
     Device {
         kind: Source,
@@ -97,7 +100,7 @@ impl Error {
 
 /// Input devices as `(id, name)` pairs, for the settings picker.
 pub fn microphones() -> Result<Vec<(String, String)>, Error> {
-    Ok(cpal::default_host()
+    Ok(host::microphone_host()?
         .input_devices()
         .map_err(|source| Error::Device {
             kind: Source::Microphone,
@@ -112,17 +115,7 @@ pub fn microphones() -> Result<Vec<(String, String)>, Error> {
 
 /// Output playback devices as `(id, name)` pairs, for the captions audio picker.
 pub fn output_devices() -> Result<Vec<(String, String)>, Error> {
-    Ok(cpal::default_host()
-        .output_devices()
-        .map_err(|source| Error::Device {
-            kind: Source::SystemAudio,
-            source,
-        })?
-        .filter_map(|device| {
-            let id = device.id().ok()?.to_string();
-            Some((id, device.description().ok()?.name().to_owned()))
-        })
-        .collect())
+    host::output_devices()
 }
 
 /// Maps a level in dBFS onto the 0..=1 UI meter range (`<= -50 dBFS` is 0, `0 dBFS` is 1).
@@ -251,7 +244,7 @@ impl Recorder {
         chunks: UnboundedSender<Chunk>,
         on_error: impl FnOnce(Error) + Send + 'static,
     ) -> Result<Self, Error> {
-        let host = cpal::default_host();
+        let host = host::microphone_host()?;
         let device = if microphone.is_empty() {
             host.default_input_device()
         } else {
@@ -282,35 +275,16 @@ impl Recorder {
         )
     }
 
-    /// Captures an output playback device via loopback (e.g. WASAPI loopback on Windows).
-    /// `output_device` is a CPAL id from [`output_devices`], or empty for the system default.
-    /// Returns the active recorder and the human-readable name of the opened device.
+    /// Captures an output playback device via loopback (WASAPI loopback on Windows, `PipeWire` sink
+    /// monitor on Linux). `output_device` is a CPAL id from [`output_devices`], or empty for the
+    /// system default. Returns the active recorder and the human-readable name of the opened device.
     pub fn start_loopback_with_error(
         job_id: u64,
         output_device: &str,
         chunks: UnboundedSender<LoopbackChunk>,
         on_error: impl FnOnce(Error) + Send + 'static,
     ) -> Result<(Self, String), Error> {
-        let host = cpal::default_host();
-        let device = if output_device.is_empty() {
-            host.default_output_device()
-        } else {
-            output_device
-                .parse()
-                .ok()
-                .and_then(|id| host.device_by_id(&id))
-        }
-        .ok_or(Error::NoOutputDevice)?;
-        let device_name = device
-            .description()
-            .ok()
-            .map_or_else(|| "system audio".into(), |d| d.name().to_owned());
-        let supported = device
-            .default_output_config()
-            .map_err(|source| Error::Device {
-                kind: Source::SystemAudio,
-                source,
-            })?;
+        let (device, supported, device_name) = host::open_loopback_device(output_device)?;
         let pad_samples =
             (supported.sample_rate() as usize / 10) * usize::from(supported.channels());
         let recorder = Self::start_device(
@@ -1095,6 +1069,148 @@ fn to_pcm(samples: &[f32]) -> Chunk {
 
 /// Bytes before the samples in a [`wav`] file.
 pub const WAV_HEADER: usize = 44;
+
+#[cfg(target_os = "linux")]
+mod host {
+    use cpal::traits::{DeviceTrait, HostTrait as _};
+    use cpal::{Device, DeviceId, Host, HostId, SupportedStreamConfig};
+
+    use super::{Error, Source};
+
+    // CPAL 0.18.2's synthetic default sink monitor node name on PipeWire.
+    const PIPEWIRE_DEFAULT_SINK: &str = "sink_default";
+
+    pub(super) fn microphone_host() -> Result<Host, Error> {
+        // Keep microphones on ALSA so existing Linux ALSA device IDs and dictation routing stay
+        // unchanged when PipeWire is enabled for captions.
+        cpal::host_from_id(HostId::Alsa).map_err(|source| Error::Device {
+            kind: Source::Microphone,
+            source,
+        })
+    }
+
+    fn loopback_host() -> Result<Host, Error> {
+        cpal::host_from_id(HostId::PipeWire).map_err(|_| Error::PipeWireUnavailable)
+    }
+
+    pub(super) fn output_devices() -> Result<Vec<(String, String)>, Error> {
+        let host = loopback_host()?;
+        Ok(host
+            .output_devices()
+            .map_err(|source| Error::Device {
+                kind: Source::SystemAudio,
+                source,
+            })?
+            .filter_map(|device| {
+                // CPAL 0.18.2 exposes PipeWire sinks as input-capable Duplex nodes; exclude
+                // output-only `output_default` and synthetic `sink_default` (our picker has
+                // "Follow system default" for "").
+                if !device.supports_input() {
+                    return None;
+                }
+                let id = device.id().ok()?;
+                if id.id() == PIPEWIRE_DEFAULT_SINK {
+                    return None;
+                }
+                Some((id.to_string(), device.description().ok()?.name().to_owned()))
+            })
+            .collect())
+    }
+
+    pub(super) fn open_loopback_device(
+        output_device: &str,
+    ) -> Result<(Device, SupportedStreamConfig, String), Error> {
+        let host = loopback_host()?;
+        let (device, default_selected) = if output_device.is_empty() {
+            let default_sink_id = DeviceId::new(HostId::PipeWire, PIPEWIRE_DEFAULT_SINK);
+            let dev = host.device_by_id(&default_sink_id).or_else(|| {
+                host.output_devices()
+                    .ok()?
+                    .find(DeviceTrait::supports_input)
+            });
+            (dev.ok_or(Error::NoOutputDevice)?, true)
+        } else {
+            let dev = output_device
+                .parse()
+                .ok()
+                .and_then(|id| host.device_by_id(&id))
+                .filter(DeviceTrait::supports_input)
+                .ok_or(Error::NoOutputDevice)?;
+            (dev, false)
+        };
+        let device_name = if default_selected {
+            "default output".to_owned()
+        } else {
+            device
+                .description()
+                .ok()
+                .map_or_else(|| "system audio".into(), |d| d.name().to_owned())
+        };
+        let supported = device
+            .default_input_config()
+            .map_err(|source| Error::Device {
+                kind: Source::SystemAudio,
+                source,
+            })?;
+        Ok((device, supported, device_name))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod host {
+    use cpal::traits::{DeviceTrait as _, HostTrait as _};
+    use cpal::{Device, Host, SupportedStreamConfig};
+
+    use super::{Error, Source};
+
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "matches Linux ALSA host lookup signature"
+    )]
+    pub(super) fn microphone_host() -> Result<Host, Error> {
+        Ok(cpal::default_host())
+    }
+
+    pub(super) fn output_devices() -> Result<Vec<(String, String)>, Error> {
+        Ok(cpal::default_host()
+            .output_devices()
+            .map_err(|source| Error::Device {
+                kind: Source::SystemAudio,
+                source,
+            })?
+            .filter_map(|device| {
+                let id = device.id().ok()?.to_string();
+                Some((id, device.description().ok()?.name().to_owned()))
+            })
+            .collect())
+    }
+
+    pub(super) fn open_loopback_device(
+        output_device: &str,
+    ) -> Result<(Device, SupportedStreamConfig, String), Error> {
+        let host = cpal::default_host();
+        let device = if output_device.is_empty() {
+            host.default_output_device()
+        } else {
+            output_device
+                .parse()
+                .ok()
+                .and_then(|id| host.device_by_id(&id))
+        }
+        .ok_or(Error::NoOutputDevice)?;
+        let device_name = device
+            .description()
+            .ok()
+            .map_or_else(|| "system audio".into(), |d| d.name().to_owned());
+        let supported = device
+            .default_output_config()
+            .map_err(|source| Error::Device {
+                kind: Source::SystemAudio,
+                source,
+            })?;
+        Ok((device, supported, device_name))
+    }
+}
 
 /// Wraps 16 kHz mono 16-bit PCM in a WAV header, so recordings open in any player.
 pub fn wav(pcm: &[u8]) -> Vec<u8> {
