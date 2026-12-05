@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,6 +19,7 @@ use crate::keys::ApiKey;
 use crate::provider::Error;
 
 pub(super) const URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -124,10 +125,16 @@ pub(super) async fn send(
     message: &Value,
     stage: &'static str,
 ) -> Result<(), Error> {
-    socket
-        .send(Message::text(message.to_string()))
-        .await
-        .map_err(|err| ws_network_error(stage, &err))
+    tokio::time::timeout(
+        SEND_TIMEOUT,
+        socket.send(Message::text(message.to_string())),
+    )
+    .await
+    .map_err(|_| {
+        tracing::warn!(stage, "Gemini WebSocket send timed out");
+        Error::Network("Gemini".into())
+    })?
+    .map_err(|err| ws_network_error(stage, &err))
 }
 
 pub(super) async fn receive(
