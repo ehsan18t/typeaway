@@ -37,6 +37,8 @@ pub enum Event {
     /// A shortcut field started (true) or stopped recording. It needs the hotkeys' keys.
     RecordingShortcut(bool),
     Interim(u64, String),
+    /// How loud the latest audio of a dictation was, from 0 to 1.
+    Level(u64, f32),
     Ended(u64, Outcome),
     MicFailed(u64, audio::Error),
     SessionLimit(u64),
@@ -57,6 +59,21 @@ impl Events {
 
 impl Global for Events {}
 
+/// What dictation is doing, for the window. Recording carries the microphone level, 0 to 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Activity {
+    #[default]
+    Idle,
+    /// Recording while the hold shortcut is down.
+    Holding(f32),
+    /// Recording until the toggle shortcut is pressed again.
+    Toggled(f32),
+    /// Recording stopped; the text is on its way.
+    Writing,
+}
+
+impl Global for Activity {}
+
 /// `instance` is this copy's claim from [`instance::claim`]; a later launch opens the window.
 pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     keys::init()?;
@@ -68,6 +85,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     history.prune_and_save(config.history_retention)?;
     cx.set_global(config);
     cx.set_global(history);
+    cx.set_global(Activity::Idle);
 
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let events = Events(sender);
@@ -100,6 +118,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         tray: Tray::new()?,
         hotkeys: None,
         session: Session::default(),
+        level: 0.,
         next_job_id: 0,
         active: None,
         pill: None,
@@ -154,6 +173,8 @@ struct Controller {
     /// `None` while a shortcut is being recorded, or when the keyboard can't be watched.
     hotkeys: Option<Hotkeys>,
     session: Session,
+    /// The microphone level of the dictation being recorded.
+    level: f32,
     next_job_id: u64,
     active: Option<ActiveJob>,
     pill: Option<WindowHandle<Pill>>,
@@ -189,6 +210,19 @@ enum Job {
 
 impl Controller {
     fn handle(&mut self, event: Event, cx: &mut App) {
+        self.react(event, cx);
+        let activity = match self.session {
+            Session::Idle => Activity::Idle,
+            Session::Holding => Activity::Holding(self.level),
+            Session::Toggled => Activity::Toggled(self.level),
+            Session::Finishing => Activity::Writing,
+        };
+        if *cx.global::<Activity>() != activity {
+            cx.set_global(activity);
+        }
+    }
+
+    fn react(&mut self, event: Event, cx: &mut App) {
         match event {
             Event::Hotkey(input) => self.input(input, cx),
             Event::OpenWindow => self.open_window(cx),
@@ -214,6 +248,11 @@ impl Controller {
                     && cx.global::<Config>().overlay == Overlay::Live
                 {
                     self.show(State::Listening(text.into()), cx);
+                }
+            }
+            Event::Level(job_id, level) => {
+                if self.active.as_ref().is_some_and(|job| job.id == job_id) {
+                    self.level = level;
                 }
             }
             Event::Ended(job_id, outcome) => self.ended(job_id, outcome, cx),
@@ -286,8 +325,12 @@ impl Controller {
                     tracing::debug!(job_id = job.id, "stopping recording");
                     job.recorder = None;
                 }
-                // The overlay is only for while the user speaks; the text arrives by pasting.
-                self.hide(cx);
+                // Until the text arrives, say it's coming rather than look like nothing happened.
+                if cx.global::<Config>().overlay == Overlay::Off {
+                    self.hide(cx);
+                } else {
+                    self.show(State::Writing, cx);
+                }
             }
             Some(Command::Abort) => {
                 if let Some(mut job) = self.active.take() {
@@ -318,10 +361,23 @@ impl Controller {
         };
         let job_id = self.allocate_job_id();
         let (chunks, audio) = mpsc::unbounded_channel();
+        // The recorder's chunks pass through here on their way to the provider, so the window
+        // can show how loud they are. Closing `captured` ends the relay, which closes `chunks`.
+        let (captured, mut relay) = mpsc::unbounded_channel::<Chunk>();
+        let level_events = self.events.clone();
+        self.runtime.spawn(async move {
+            while let Some(chunk) = relay.recv().await {
+                level_events.send(Event::Level(job_id, audio::level(&chunk)));
+                if chunks.send(chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        self.level = 0.;
         let mic_events = self.events.clone();
         let mic = &cx.global::<Config>().microphone;
         let custom_mic = !mic.is_empty();
-        let recorder = match Recorder::start_with_error(job_id, mic, chunks, move |err| {
+        let recorder = match Recorder::start_with_error(job_id, mic, captured, move |err| {
             mic_events.send(Event::MicFailed(job_id, err));
         }) {
             Ok(recorder) => recorder,
@@ -423,7 +479,7 @@ impl Controller {
         });
         // Nothing is being said, so without this a retry would look like it did nothing.
         if cx.global::<Config>().overlay != Overlay::Off {
-            self.show(State::Transcribing, cx);
+            self.show(State::Writing, cx);
         }
     }
 
@@ -549,7 +605,7 @@ impl Controller {
                     "transcription failed"
                 );
                 let message = if has_saved_audio {
-                    format!("{err} · You can retry it from History")
+                    format!("{err} · Recording saved. Click the Typeaway icon to retry.")
                 } else {
                     err
                 };

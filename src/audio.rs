@@ -42,6 +42,26 @@ pub fn microphones() -> Result<Vec<(String, String)>, Error> {
         .collect())
 }
 
+/// How loud a chunk of PCM is, from 0 (silence, or below -50 dBFS) to 1 (full scale).
+pub fn level(chunk: &[u8]) -> f32 {
+    let samples = chunk.as_chunks::<2>().0;
+    if samples.is_empty() {
+        return 0.;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a chunk holds about 1,600 samples"
+    )]
+    let power = samples
+        .iter()
+        .map(|&pair| f32::from(i16::from_le_bytes(pair)) / f32::from(i16::MAX))
+        .map(|s| s * s)
+        .sum::<f32>()
+        / samples.len() as f32;
+    let db = 10. * power.max(1e-10).log10();
+    ((db + 50.) / 50.).clamp(0., 1.)
+}
+
 /// Records until dropped. Dropping it stops the stream and flushes remaining audio before closing
 /// the chunk channel.
 pub struct Recorder {
@@ -439,9 +459,20 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::{
-        CHUNK_BYTES, Chunk, Converter, Error, Mode, RawEvent, WAV_HEADER, run_converter, to_pcm,
-        wav,
+        CHUNK_BYTES, Chunk, Converter, Error, Mode, RawEvent, WAV_HEADER, level, run_converter,
+        to_pcm, wav,
     };
+
+    #[test]
+    fn level_maps_silence_speech_and_full_scale() {
+        assert!(level(&[]).abs() < f32::EPSILON);
+        assert!(level(&to_pcm(&[0.; 1600])).abs() < f32::EPSILON);
+        let full = level(&to_pcm(&[1.; 1600]));
+        assert!((full - 1.).abs() < 0.01, "full scale is {full}");
+        // A quiet voice, around -30 dBFS, sits in the lower half.
+        let quiet = level(&to_pcm(&sine_wave(16_000, 1600, 440., 0.045)));
+        assert!((0.2..0.5).contains(&quiet), "quiet voice is {quiet}");
+    }
 
     fn sine_wave(rate: usize, frames: usize, hz: f32, amp: f32) -> Vec<f32> {
         #[allow(clippy::cast_precision_loss)]

@@ -36,16 +36,22 @@ gpui_kit::assets::icon_assets!(
 
 /// The app icon, for `img`.
 const APP_ICON: &str = "app/icon.svg";
+/// The icon's wave, for `svg`, which the pill shows while the text is on its way.
+const WAVE: &str = "app/wave.svg";
 
 /// gpui-kit's own icons, the few extra Lucide icons the window uses, and the app icon.
 struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
-        if path == APP_ICON {
-            return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/icon-small.svg"
-            ))));
+        match path {
+            APP_ICON => {
+                return Ok(Some(Cow::Borrowed(include_bytes!(
+                    "../assets/icon-small.svg"
+                ))));
+            }
+            WAVE => return Ok(Some(Cow::Borrowed(include_bytes!("../assets/wave.svg")))),
+            _ => {}
         }
         match ExtraIcons.load(path)? {
             Some(bytes) => Ok(Some(bytes)),
