@@ -21,7 +21,9 @@ use crate::config::{self, Config};
 use crate::os_window;
 
 const MENU_WIDTH: Pixels = px(220.);
-const LIST_WIDTH: Pixels = px(270.);
+/// A list is as wide as its longest option, within these; a longer one is cut short.
+const LIST_MIN_WIDTH: Pixels = px(160.);
+const LIST_MAX_WIDTH: Pixels = px(340.);
 const GAP: Pixels = px(4.);
 const PADDING: Pixels = px(4.);
 const ROW: Pixels = px(26.);
@@ -124,7 +126,10 @@ impl TrayMenu {
     /// Room for the menu at the bottom left and the taller list on its right.
     fn area(&self, cx: &App) -> Size<Pixels> {
         let tallest = list_height(self.microphones.len()).max(list_height(models(cx)));
-        size(LIST_WIDTH + GAP + MENU_WIDTH, menu_height().max(tallest))
+        size(
+            LIST_MAX_WIDTH + GAP + MENU_WIDTH,
+            menu_height().max(tallest),
+        )
     }
 
     fn set_open(&mut self, open: Option<List>, cx: &mut Context<Self>) {
@@ -175,12 +180,13 @@ impl Render for TrayMenu {
                 .absolute()
                 .left(MENU_WIDTH + GAP)
                 .top(top)
-                .w(LIST_WIDTH)
+                .min_w(LIST_MIN_WIDTH)
+                .max_w(LIST_MAX_WIDTH)
                 .h(list_height)
                 .child(
                     div()
                         .id("options")
-                        .size_full()
+                        .h_full()
                         .overflow_y_scroll()
                         .children(self.options(open, cx)),
                 )
