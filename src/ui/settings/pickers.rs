@@ -1,0 +1,202 @@
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
+use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableVec};
+use gpui_kit::component::setting::SettingField;
+use gpui_kit::{
+    App, AppContext as _, Entity, ParentElement as _, SharedString, Styled as _, Subscription,
+    Window, div, px,
+};
+
+use crate::choice::{Choice, choices, language_values, recent_first, resolve_language_selection};
+use crate::config::{self, Config};
+use crate::languages;
+
+struct Picker<T, D: SearchableListDelegate<Item = Choice> + 'static> {
+    combobox: Entity<ComboboxState<D>>,
+    /// What the list was last built from.
+    shown: Option<T>,
+    /// A multi-select stays open while ticking, and rebuilding it then would move rows under the
+    /// pointer, so it waits until the list closes.
+    holding: bool,
+    _subscription: Subscription,
+}
+
+/// A searchable select box, its list built from `source` and rebuilt when that changes.
+/// `build` returns the list and the values to tick; `on_change` saves the values picked and
+/// returns the ones to tick.
+fn picker<T, D>(
+    key: &'static str,
+    multiple: bool,
+    source: T,
+    build: impl Fn(&T) -> (D, Vec<SharedString>),
+    on_change: impl Fn(&[SharedString], &mut App) -> Vec<SharedString> + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ComboboxState<D>>
+where
+    T: PartialEq + 'static,
+    D: SearchableListDelegate<Item = Choice> + 'static,
+{
+    let state = window.use_keyed_state(key, cx, |window, cx| {
+        let (items, values) = build(&source);
+        let combobox = cx.new(|cx| {
+            ComboboxState::new(items, Vec::new(), window, cx)
+                .multiple(multiple)
+                .searchable(true)
+        });
+        combobox.update(cx, |cb, cx| cb.set_selected_values(&values, window, cx));
+        let subscription = cx.subscribe_in(
+            &combobox,
+            window,
+            move |picker: &mut Picker<T, D>, combobox, event, window, cx| match event {
+                ComboboxEvent::Change(next) => {
+                    let ticked = on_change(next, cx);
+                    if ticked != *next {
+                        combobox.update(cx, |cb, cx| cb.set_selected_values(&ticked, window, cx));
+                    }
+                    picker.holding = multiple;
+                }
+                ComboboxEvent::Confirm(_) => {
+                    // The list opens next time without the last search.
+                    combobox.update(cx, |cb, cx| cb.set_query("", window, cx));
+                    picker.holding = false;
+                    window.refresh();
+                }
+            },
+        );
+        Picker {
+            combobox,
+            shown: None,
+            holding: false,
+            _subscription: subscription,
+        }
+    });
+    let picker = state.read(cx);
+    if !picker.holding && picker.shown.as_ref() != Some(&source) {
+        let (items, values) = build(&source);
+        let combobox = picker.combobox.clone();
+        combobox.update(cx, |cb, cx| {
+            cb.set_items(items, window, cx);
+            cb.set_selected_values(&values, window, cx);
+        });
+        state.update(cx, |picker, _| picker.shown = Some(source));
+    }
+    state.read(cx).combobox.clone()
+}
+
+/// A select box for a setting with a few fixed `(value, label)` options.
+pub(super) fn select(
+    key: &'static str,
+    options: Vec<(SharedString, SharedString)>,
+    current: impl Fn(&App) -> SharedString + 'static,
+    set: impl Fn(SharedString, &mut App) + Clone + 'static,
+) -> SettingField<SharedString> {
+    SettingField::render(move |field, window, cx| {
+        let set = set.clone();
+        let combobox = picker(
+            key,
+            false,
+            (options.clone(), current(cx)),
+            |(options, current)| (SearchableVec::new(choices(options)), vec![current.clone()]),
+            move |next, cx| {
+                if let Some(value) = next.first() {
+                    set(value.clone(), cx);
+                }
+                next.to_vec()
+            },
+            window,
+            cx,
+        );
+        div().w_56().child(
+            Combobox::new(&combobox)
+                .with_size(field.size())
+                .disabled(field.is_disabled())
+                .cleanable(false)
+                .menu_max_h(px(260.))
+                .search_placeholder("Search…")
+                .highlight_matches(true),
+        )
+    })
+}
+
+pub(super) fn languages_picker(
+    size: gpui_kit::component::Size,
+    disabled: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Div {
+    let config = cx.global::<Config>();
+    let source = (config.languages.clone(), config.recent_languages.clone());
+    let combobox = picker(
+        "speech-languages",
+        true,
+        source,
+        |(languages, recent)| {
+            let all = languages::dictation_choices(languages);
+            (
+                SearchableVec::new(recent_first(&all, recent)),
+                language_values(languages),
+            )
+        },
+        |next, cx| {
+            let previous = &cx.global::<Config>().languages;
+            let resolved = resolve_language_selection(previous, next);
+            let ticked = language_values(&resolved);
+            config::update(cx, |c| c.set_languages(resolved));
+            ticked
+        },
+        window,
+        cx,
+    );
+    div().w_full().child(
+        Combobox::new(&combobox)
+            .with_size(size)
+            .disabled(disabled)
+            .menu_max_h(px(260.))
+            .search_placeholder("Search languages…")
+            .highlight_matches(true),
+    )
+}
+
+pub(super) fn translate_picker(
+    size: gpui_kit::component::Size,
+    disabled: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Div {
+    let config = cx.global::<Config>();
+    let source = (
+        config.captions_translate_to.clone(),
+        config.recent_translations.clone(),
+    );
+    let combobox = picker(
+        "captions-translate-to",
+        false,
+        source,
+        |(current, recent)| {
+            let all = languages::translate_choices(current.as_deref());
+            let ticked = SharedString::from(current.clone().unwrap_or_default());
+            (SearchableVec::new(recent_first(&all, recent)), vec![ticked])
+        },
+        |next, cx| {
+            let to = next
+                .first()
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string);
+            config::update(cx, |c| c.set_translate_to(to));
+            next.to_vec()
+        },
+        window,
+        cx,
+    );
+    div().w_56().child(
+        Combobox::new(&combobox)
+            .with_size(size)
+            .disabled(disabled)
+            .cleanable(false)
+            .menu_width(px(260.))
+            .menu_max_h(px(260.))
+            .search_placeholder("Search languages…")
+            .highlight_matches(true),
+    )
+}

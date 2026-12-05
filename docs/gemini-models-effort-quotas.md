@@ -49,8 +49,8 @@ other Live protocols. [Model schema](https://aistudio.google.com/api-reference/m
 
 Reuse the HTTP client for key checks and batch transcription. Keep availability checks in the
 Gemini provider until another provider has a real use for the same interface.
-[Gemini provider](../src/provider/gemini.rs) · [Model lookup](../src/provider.rs) ·
-[Speech service settings](../src/ui/settings.rs)
+[Gemini provider](../src/provider/gemini/mod.rs) · [Model lookup](../src/provider/mod.rs) ·
+[Speech service settings](../src/ui/settings/mod.rs)
 
 ## Quota feedback and recovery
 
@@ -76,7 +76,7 @@ retention rules and show a retry action only when audio is available. Map errors
 messages and keep raw response bodies out of logs. Start with the HTTP batch path. Treat Live
 WebSocket upgrade failures and errors after connection according to the responses observed for
 that path. [Google error details](https://github.com/googleapis/googleapis/blob/master/google/rpc/error_details.proto) ·
-[Gemini response handling](../src/provider/gemini.rs)
+[Gemini response handling](../src/provider/gemini/mod.rs)
 
 ## Dictation feedback and retry
 
@@ -89,7 +89,7 @@ that path. [Google error details](https://github.com/googleapis/googleapis/blob/
   original model is unavailable or rate-limited. The choice applies to that attempt and leaves
   the default model intact. On success, show the result in History. On failure, preserve any
   successful transcript already associated with the entry.
-  [History retry](../src/history.rs) · [Session controller](../src/app.rs)
+  [History retry](../src/history.rs) · [Session controller](../src/app/mod.rs)
 - **Test dictation.** A separate explicit action in Speech service can send a short sample to
   the selected model and display the result in Settings. Keep it out of the normal paste and
   History flows. The key check itself only lists models and sends no audio.

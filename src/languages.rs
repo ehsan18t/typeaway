@@ -202,9 +202,6 @@ pub const TRANSLATE_TARGETS: &[Language] = &[
     lang("zu", "Zulu"),
 ];
 
-/// Curated target language codes shown in the tray `Translate ›` submenu.
-pub const QUICK_TRANSLATE: &[&str] = &["en", "bn", "ar", "es", "fr", "de", "hi", "ja"];
-
 /// Returns the display name for a BCP-47 language code, matched case-insensitively.
 #[must_use]
 pub fn name(code: &str) -> Option<&'static str> {
@@ -264,8 +261,7 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        ALL, Language, QUICK_TRANSLATE, TRANSLATE_TARGETS, dictation_choices, name, recent_choices,
-        translate_name,
+        ALL, Language, TRANSLATE_TARGETS, dictation_choices, name, recent_choices, translate_name,
     };
 
     fn assert_valid_sorted_list(list: &[Language]) {
@@ -304,21 +300,6 @@ mod tests {
             "expected 70+ translate targets, found {}",
             TRANSLATE_TARGETS.len()
         );
-    }
-
-    #[test]
-    fn quick_translate_codes_exist_in_translate_targets() {
-        let mut seen = HashSet::new();
-        for code in QUICK_TRANSLATE {
-            assert!(
-                seen.insert(code.to_ascii_lowercase()),
-                "duplicate quick-translate code: {code}"
-            );
-            assert!(
-                translate_name(code).is_some(),
-                "quick-translate code missing from TRANSLATE_TARGETS: {code}"
-            );
-        }
     }
 
     #[test]

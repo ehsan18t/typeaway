@@ -37,7 +37,7 @@ actions!(typeaway, [FocusSearch]);
 pub fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-f", FocusSearch, None)]);
     ThemeRegistry::global_mut(cx)
-        .load_themes_from_str(include_str!("../assets/theme.json"))
+        .load_themes_from_str(include_str!("../../assets/theme.json"))
         .expect("the bundled theme is valid");
     let theme = ThemeRegistry::global(cx).themes()[&SharedString::from("Typeaway Dark")].clone();
     Theme::global_mut(cx).apply_config(&theme);

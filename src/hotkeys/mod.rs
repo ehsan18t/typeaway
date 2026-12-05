@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::Input;
 
-#[cfg_attr(windows, path = "hotkeys/windows.rs")]
-#[cfg_attr(target_os = "linux", path = "hotkeys/linux.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod platform;
 
 pub use platform::mask_start_menu;

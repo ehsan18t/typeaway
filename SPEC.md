@@ -159,7 +159,8 @@ Details that shape the design:
   10-minute 16 kHz mono WAV (~19 MB, ~26 MB base64) fits inline without a separate file upload.
 - **Sequential WebSocket rollover (>10 min live captions):** `gemini-3.5-transcribe-live` caps each
   WebSocket at 10 minutes and sends `GoAway` ~60 s before closing. Rather than keeping two live
-  sockets open at once, `gemini.rs` uses a 9-minute rollover constant (plus `GoAway`) with a hard
+  sockets open at once, `provider/gemini/captions.rs` uses a 9-minute rollover constant (plus
+  `GoAway`) with a hard
   deadline reserving ~2 s for drain (`min(now + 30 s, go_away_deadline - 2 s)`): wait for the next
   natural boundary (`ACTIVITY_END` for transcribe, `turnComplete`/`generationComplete` or ~700 ms
   silence for translate) or until that hard deadline hits, send `audioStreamEnd: true`, drain final
@@ -449,30 +450,50 @@ reach it over one mpsc channel. The UI only renders state and sends events back.
 ### Rough layout
 ```
 src/
-  main.rs        startup
-  app.rs         session controller: hotkey, tray and network events → actions
-  session.rs     state machine (pure, unit-tested)
-  audio.rs       cpal → rubato → 16 kHz PCM
-  provider.rs    Provider trait, the list of providers, audio kept for Retry
+  main.rs              startup and bundled icon/SVG assets
+  app/
+    mod.rs             session controller shell: event loop, tray, pill, and hotkey glue
+    dictation.rs       dictation and retry job lifecycle
+    captions.rs        live captions session lifecycle, drain, restart, and guardrails
+  session.rs           dictation state machine (pure, unit-tested)
+  audio.rs             cpal mic & WASAPI loopback → rubato → 16 kHz PCM + speech check
   provider/
-    gemini.rs    Gemini Live API and generateContent client
-  hotkeys.rs     shortcuts, matching and recording over a keytap keyboard tap
-  tray.rs        tray menu
-  paste.rs       clipboard + paste
-  keys.rs        keyring-core store and ApiKey
-  config.rs      serde + toml settings file
-  languages.rs   built-in BCP-47 language list for searchable pickers
-  pill.rs        dictation overlay window
-  captions.rs    live captions floating window (3-4 lines, draggable)
-  history.rs     history folder: dictations, caption transcripts, WAV recordings, usage totals
-  autostart.rs   start with the OS session (auto-launch)
-  instance.rs    one running copy; a second launch opens the first copy's window
-  os_window.rs   hide/show native windows (per-platform modules)
-  ui.rs          app window: screens, title bar, theme
+    mod.rs             Provider trait, provider list, audio kept for Retry
+    gemini/
+      mod.rs           Gemini provider wiring, model tables, shared config helpers
+      batch.rs         generateContent batch transcription and key check
+      live.rs          single-turn live dictation WebSocket
+      captions.rs      continuous captions & live translate stream, rollover, reconnect
+      ws.rs            shared WebSocket transport and wire message structs
+      errors.rs        HTTP and WebSocket close-frame error mapping
+  hotkeys/             global shortcuts, matching, and recording (per-platform helpers)
+  tray/
+    mod.rs             tray icon/tooltip state and platform menu dispatch
+    menu.rs            custom GPUI right-click tray menu (Windows)
+    windows.rs         no-op native menu (Windows uses tray/menu.rs)
+    linux.rs           native tray menu (Linux)
+  paste/               clipboard + paste (per-platform helpers)
+  os_window/           hide/show, no-activate, drag/resize, and placement (per-platform)
+  keys.rs              keyring-core store and ApiKey
+  config.rs            serde + toml settings file
+  languages.rs         built-in BCP-47 dictation and Live Translate language catalogs
+  choice.rs            shared searchable list options and recent-language helpers
+  logging.rs           structured file logging and crash writer
+  pill.rs              dictation overlay window
+  captions.rs          live captions floating window (resizable, draggable, click-through)
+  history.rs           history folder: dictations, caption transcripts, WAV recordings, usage totals
+  autostart.rs         start with the OS session (auto-launch)
+  instance.rs          one running copy; a second launch opens the first copy's window
   ui/
-    home.rs      dashboard
-    history.rs   history screen and entry rows
-    settings.rs  settings pages and the shortcut recorder
+    mod.rs             app window: screens, title bar, theme
+    home.rs            dashboard
+    history.rs         history screen and entry rows
+    setup.rs           first-run setup wizard
+    settings/
+      mod.rs           settings pages (General, Speech, Captions, Input, History)
+      key_saver.rs     debounced API key input and keychain persistence
+      shortcuts.rs     global keyboard tap shortcut recorder and 3-way validation
+      pickers.rs       searchable select and multi-select language pickers
 ```
 Each provider implements one trait: id, name, key hint, dictation model list, translation model
 list (currently `gemini-4-live-translate` on Gemini), and `transcribe` / live caption streaming.

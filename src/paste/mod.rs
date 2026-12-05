@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use arboard::Clipboard;
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
-#[cfg_attr(windows, path = "paste/windows.rs")]
-#[cfg_attr(target_os = "linux", path = "paste/linux.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod platform;
 
 /// Cap waiting for held modifiers so a stuck key never blocks pasting indefinitely.

@@ -2,8 +2,8 @@
 //! while GPUI keeps working for a minimized one and leaks memory for every window it destroys,
 //! so the app's windows are created once and hidden instead of closed or minimized.
 
-#[cfg_attr(windows, path = "os_window/windows.rs")]
-#[cfg_attr(target_os = "linux", path = "os_window/linux.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod platform;
 
 pub use platform::{

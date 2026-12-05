@@ -63,6 +63,8 @@ place. If a crate or a framework feature already does it, we use it.
     unbounded channel is fine.
 - **Platform code:** `#[cfg(...)]` lives in per-platform modules (`paste/windows.rs`,
   `paste/linux.rs`) behind one shared function. Don't sprinkle `cfg` through business logic.
+- **Module layout:** Multi-file modules use `foo/mod.rs` with sibling submodules (`foo/bar.rs`);
+  single-file modules stay `foo.rs`.
 - **Unsafe:**
   - Only for OS calls with no safe crate.
   - Allowed per-module with `#[allow(unsafe_code)]`.
