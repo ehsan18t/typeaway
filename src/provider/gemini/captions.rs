@@ -8,7 +8,6 @@ use super::ws::{
     self, ActivityKind, ServerMessage, Socket, connect_socket, receive, send, send_audio,
 };
 use super::{LIVE_MODEL, SETUP_TIMEOUT, elapsed_ms};
-use crate::audio;
 use crate::provider::{CaptionAudio, CaptionMode, CaptionRequest, CaptionUpdate, Error};
 
 const CAPTION_ROLLOVER: Duration = Duration::from_mins(9);
@@ -16,6 +15,10 @@ const CAPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const ROLLOVER_MAX_WAIT: Duration = Duration::from_secs(30);
 const ROLLOVER_DRAIN_RESERVE: Duration = Duration::from_secs(2);
 const TRANSLATE_SILENCE_BOUNDARY: Duration = Duration::from_millis(700);
+/// At least 200 ms (two 100 ms chunks) of real audible input authorizes a final-only SMART reply.
+const MIN_AUDIBLE_CHUNKS_FOR_FINAL: u32 = 2;
+/// How long an ending utterance's evidence stays valid after `ACTIVITY_END` for a delayed final.
+const ENDING_UTTERANCE_EVIDENCE_WINDOW: Duration = Duration::from_secs(2);
 const RECONNECT_BUFFER_MAX_CHUNKS: usize = 100;
 const MAX_CONNECT_FAILURES: usize = 5;
 const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
@@ -90,8 +93,94 @@ enum MessageBoundary {
     TurnEnd,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalAcceptance {
+    CurrentUtterance,
+    LateEndingUtterance,
+}
+
+#[derive(Default)]
+struct TranscribeEvidence {
+    heard_interim: bool,
+    activity_started: bool,
+    audible_chunks: u32,
+    received_final: bool,
+    ending_evidence_until: Option<tokio::time::Instant>,
+}
+
+impl TranscribeEvidence {
+    fn has_current_evidence(&self) -> bool {
+        self.heard_interim
+            || self.activity_started
+            || self.audible_chunks >= MIN_AUDIBLE_CHUNKS_FOR_FINAL
+    }
+
+    fn has_any_current_activity(&self) -> bool {
+        self.heard_interim || self.activity_started || self.audible_chunks > 0
+    }
+
+    fn has_ending_evidence(&self, now: tokio::time::Instant) -> bool {
+        self.ending_evidence_until.is_some_and(|until| now <= until)
+    }
+
+    fn has_pending_final(&self, now: tokio::time::Instant) -> bool {
+        (self.has_current_evidence() && !self.received_final) || self.has_ending_evidence(now)
+    }
+
+    fn on_audio(&mut self, audible: bool) {
+        if audible {
+            self.audible_chunks = self.audible_chunks.saturating_add(1);
+            if self.audible_chunks >= MIN_AUDIBLE_CHUNKS_FOR_FINAL {
+                self.received_final = false;
+            }
+        }
+    }
+
+    fn on_activity_start(&mut self) {
+        self.activity_started = true;
+        self.received_final = false;
+    }
+
+    fn on_interim(&mut self) {
+        self.heard_interim = true;
+        self.received_final = false;
+    }
+
+    fn on_final(&mut self, now: tokio::time::Instant) -> Option<FinalAcceptance> {
+        if self.has_ending_evidence(now) && self.has_any_current_activity() {
+            // A delayed final for the just-ended utterance arrived after the next utterance
+            // already started: accept it without wiping the new utterance's evidence or interim.
+            self.ending_evidence_until = None;
+            return Some(FinalAcceptance::LateEndingUtterance);
+        }
+        if self.has_current_evidence() {
+            self.heard_interim = false;
+            self.activity_started = false;
+            self.audible_chunks = 0;
+            self.ending_evidence_until = None;
+            self.received_final = true;
+            return Some(FinalAcceptance::CurrentUtterance);
+        }
+        if self.has_ending_evidence(now) {
+            self.ending_evidence_until = None;
+            return Some(FinalAcceptance::CurrentUtterance);
+        }
+        None
+    }
+
+    fn on_activity_end(&mut self, now: tokio::time::Instant) {
+        if !self.received_final && self.has_current_evidence() {
+            self.ending_evidence_until = Some(now + ENDING_UTTERANCE_EVIDENCE_WINDOW);
+        }
+        self.heard_interim = false;
+        self.activity_started = false;
+        self.audible_chunks = 0;
+        self.received_final = false;
+    }
+}
+
 enum StreamMode {
-    Transcribe { heard_interim: bool },
+    Transcribe(TranscribeEvidence),
     Translate { turn_boundary: bool },
 }
 
@@ -110,7 +199,6 @@ struct CaptionState {
     mode: StreamMode,
     socket_final: String,
     interim: String,
-    speech: audio::SpeechDetector,
     last_audible: tokio::time::Instant,
     last_emitted: (String, String),
 }
@@ -118,9 +206,7 @@ struct CaptionState {
 impl CaptionState {
     fn new(mode: &CaptionMode) -> Self {
         let mode = match mode {
-            CaptionMode::Transcribe { .. } => StreamMode::Transcribe {
-                heard_interim: false,
-            },
+            CaptionMode::Transcribe { .. } => StreamMode::Transcribe(TranscribeEvidence::default()),
             CaptionMode::Translate { .. } => StreamMode::Translate {
                 turn_boundary: false,
             },
@@ -129,7 +215,6 @@ impl CaptionState {
             mode,
             socket_final: String::new(),
             interim: String::new(),
-            speech: audio::SpeechDetector::default(),
             last_audible: tokio::time::Instant::now(),
             last_emitted: (String::new(), String::new()),
         }
@@ -139,10 +224,20 @@ impl CaptionState {
         matches!(self.mode, StreamMode::Translate { .. })
     }
 
+    fn has_pending_transcribe_final(&self, now: tokio::time::Instant) -> bool {
+        matches!(&self.mode, StreamMode::Transcribe(ev) if ev.has_pending_final(now))
+    }
+
+    fn is_transcribe_ending_pending(&self, now: tokio::time::Instant) -> bool {
+        matches!(&self.mode, StreamMode::Transcribe(ev) if ev.has_ending_evidence(now))
+    }
+
     fn observe_audio(&mut self, chunk: &CaptionAudio) {
-        self.speech.push(&chunk.pcm);
         if chunk.audible {
             self.last_audible = tokio::time::Instant::now();
+        }
+        if let StreamMode::Transcribe(ev) = &mut self.mode {
+            ev.on_audio(chunk.audible);
         }
     }
 
@@ -152,44 +247,68 @@ impl CaptionState {
         metrics: &mut DeliveryStats,
         on_update: &impl Fn(CaptionUpdate),
     ) -> MessageBoundary {
+        self.apply_at(message, tokio::time::Instant::now(), metrics, on_update)
+    }
+
+    fn apply_at(
+        &mut self,
+        message: ServerMessage,
+        now: tokio::time::Instant,
+        metrics: &mut DeliveryStats,
+        on_update: &impl Fn(CaptionUpdate),
+    ) -> MessageBoundary {
         metrics.rx_messages += 1;
         if message.voice_activity.is_some() {
             metrics.vad_events += 1;
         }
         let mut boundary = MessageBoundary::None;
         match &mut self.mode {
-            StreamMode::Transcribe { heard_interim } => {
+            StreamMode::Transcribe(ev) => {
+                if message
+                    .voice_activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.kind == ActivityKind::ActivityStart)
+                {
+                    ev.on_activity_start();
+                }
                 if let Some(content) = message.server_content {
                     if let Some(interim) = content.interim_input_transcription {
                         let trimmed = interim.text.trim();
                         if !trimmed.is_empty() {
-                            *heard_interim = true;
+                            ev.on_interim();
                             metrics.interim_events += 1;
                         }
                         trimmed.clone_into(&mut self.interim);
                     }
-                    if let Some(segment) = content.input_transcription {
-                        if *heard_interim || self.speech.detected() {
-                            if !segment.text.trim().is_empty() {
+                    if let Some(segment) = content.input_transcription
+                        && !segment.text.trim().is_empty()
+                    {
+                        match ev.on_final(now) {
+                            Some(FinalAcceptance::CurrentUtterance) => {
                                 metrics.final_events += 1;
                                 self.socket_final = segment.text;
                                 self.interim.clear();
                             }
-                        } else if !segment.text.trim().is_empty() {
-                            metrics.discarded_finals += 1;
-                            tracing::debug!(
-                                had_interim = false,
-                                heard_speech = false,
-                                dropped_chars = segment.text.len(),
-                                "dropped Gemini live captions SMART silence reply"
-                            );
+                            Some(FinalAcceptance::LateEndingUtterance) => {
+                                metrics.final_events += 1;
+                                self.socket_final = segment.text;
+                            }
+                            None => {
+                                metrics.discarded_finals += 1;
+                                tracing::debug!(
+                                    dropped_chars = segment.text.len(),
+                                    "dropped Gemini live captions SMART silence reply"
+                                );
+                            }
                         }
                     }
                 }
                 if message
                     .voice_activity
+                    .as_ref()
                     .is_some_and(|activity| activity.kind == ActivityKind::ActivityEnd)
                 {
+                    ev.on_activity_end(now);
                     self.interim.clear();
                     boundary = MessageBoundary::TurnEnd;
                 }
@@ -249,10 +368,10 @@ impl CaptionState {
         self.socket_final.clear();
         self.last_emitted.0.clear();
         self.last_emitted.1.clear();
-        // `speech` carries over: it's the same system audio, and a fresh connection that starts
-        // mid-sentence has no quiet moment of its own to measure speech against.
+        // Reset per-utterance evidence at rollover so earlier speech on a previous socket cannot
+        // authorize an unrelated silence reply on the new socket.
         match &mut self.mode {
-            StreamMode::Transcribe { heard_interim } => *heard_interim = false,
+            StreamMode::Transcribe(ev) => *ev = TranscribeEvidence::default(),
             StreamMode::Translate { turn_boundary } => *turn_boundary = false,
         }
         if !finished.is_empty() {
@@ -759,7 +878,9 @@ async fn drain_captions_socket(
         }
         return Err(err);
     }
-    let deadline = tokio::time::Instant::now() + drain_timeout;
+    let now = tokio::time::Instant::now();
+    let deadline = now + drain_timeout;
+    let mut saw_turn_end = state.is_transcribe_ending_pending(now);
     loop {
         tokio::select! {
             chunk = audio.recv(), if !*audio_closed => match chunk {
@@ -770,6 +891,9 @@ async fn drain_captions_socket(
             message = receive(socket, "captions_drain") => match message {
                 Ok(message) => {
                     if state.apply(message, metrics, on_update) == MessageBoundary::TurnEnd {
+                        saw_turn_end = true;
+                    }
+                    if saw_turn_end && !state.has_pending_transcribe_final(tokio::time::Instant::now()) {
                         return Ok(());
                     }
                 }
@@ -1819,5 +1943,336 @@ mod tests {
             r#"{"serverContent":{"outputTranscription":{"text":"Hi"},"turnComplete":true}}"#,
         );
         assert_eq!(metrics.translation_events, 1);
+    }
+
+    const START: &str =
+        r#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.5s"}}"#;
+
+    fn steady_audible_chunk(tag: u16) -> CaptionAudio {
+        // Constant amplitude (no quiet dips): previously defeated SpeechDetector's floor check.
+        let mut chunk = vec![0u8; crate::audio::CHUNK_BYTES];
+        for sample in chunk.as_chunks_mut::<2>().0 {
+            *sample = 8_000_i16.to_le_bytes();
+        }
+        chunk[..2].copy_from_slice(&tag.to_le_bytes());
+        CaptionAudio {
+            pcm: chunk,
+            audible: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn captions_transcribe_steady_audio_final_only_and_silence_final_only() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            let (mut ws, _) = accept_ws(&listener).await;
+            let _a1 = recv_json(&mut ws).await;
+            let _a2 = recv_json(&mut ws).await;
+            // Final-only SMART reply on steady audio (no interim, no ACTIVITY_START) must be kept.
+            ws.send(Message::text(final_text("Steady audio sentence.")))
+                .await
+                .expect("send final");
+            ws.send(Message::text(END)).await.expect("send end");
+
+            // After ACTIVITY_END, silence with a final-only reply must be discarded: earlier
+            // speech cannot authorize an unrelated silence reply.
+            let _s1 = recv_json(&mut ws).await;
+            ws.send(Message::text(final_text("Hallucinated during silence.")))
+                .await
+                .expect("send silence final");
+            assert!(is_audio_stream_end(&recv_json(&mut ws).await));
+            ws.send(Message::text(END)).await.expect("drain end");
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        tx.send(steady_audible_chunk(1)).expect("a1");
+        tx.send(steady_audible_chunk(2)).expect("a2");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(60),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+
+        wait_for(&updates, |u| !u.is_empty()).await;
+        tx.send(silent_chunk()).expect("s1");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(tx);
+
+        client.await.expect("join").expect("stream ok");
+        server.await.expect("server");
+        let recorded = updates.lock().expect("lock").clone();
+        assert_eq!(
+            recorded,
+            vec![CaptionUpdate::Live {
+                committed: "Steady audio sentence.".into(),
+                interim: String::new(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn captions_transcribe_both_end_orders_late_final_after_next_start_and_expiry() {
+        use super::{CaptionState, DeliveryStats, ENDING_UTTERANCE_EVIDENCE_WINDOW};
+        use crate::provider::gemini::ws::ServerMessage;
+
+        fn apply_at(
+            state: &mut CaptionState,
+            now: tokio::time::Instant,
+            metrics: &mut DeliveryStats,
+            emitted: &Mutex<Vec<CaptionUpdate>>,
+            raw: &str,
+        ) {
+            let msg: ServerMessage = serde_json::from_str(raw).expect("valid server message");
+            state.apply_at(msg, now, metrics, &|u| {
+                emitted.lock().expect("lock").push(u);
+            });
+        }
+
+        let mut state = CaptionState::new(&CaptionMode::Transcribe {
+            languages: Vec::new(),
+            vocabulary: Vec::new(),
+        });
+        let mut metrics = DeliveryStats::default();
+        let emitted = Mutex::new(Vec::new());
+        let t0 = tokio::time::Instant::now();
+
+        // Order A: final before ACTIVITY_END, authorized by ACTIVITY_START alone.
+        apply_at(&mut state, t0, &mut metrics, &emitted, START);
+        apply_at(
+            &mut state,
+            t0,
+            &mut metrics,
+            &emitted,
+            &final_text("First."),
+        );
+        apply_at(&mut state, t0, &mut metrics, &emitted, END);
+
+        // Order B: ACTIVITY_END before delayed final (within 2 s window).
+        state.observe_audio(&steady_audible_chunk(1));
+        state.observe_audio(&steady_audible_chunk(2));
+        apply_at(&mut state, t0, &mut metrics, &emitted, END);
+        apply_at(
+            &mut state,
+            t0 + Duration::from_millis(400),
+            &mut metrics,
+            &emitted,
+            &final_text("First. Second."),
+        );
+
+        // Late final arriving AFTER next utterance already started: accepts late final while
+        // preserving the new utterance's interim and evidence.
+        state.observe_audio(&steady_audible_chunk(3));
+        state.observe_audio(&steady_audible_chunk(4));
+        let t1 = t0 + Duration::from_secs(1);
+        apply_at(&mut state, t1, &mut metrics, &emitted, END);
+        let t2 = t1 + Duration::from_millis(150);
+        apply_at(&mut state, t2, &mut metrics, &emitted, START);
+        apply_at(
+            &mut state,
+            t2,
+            &mut metrics,
+            &emitted,
+            r#"{"serverContent":{"interimInputTranscription":{"text":"Fourth"}}}"#,
+        );
+        // Late final for utterance 3 arrives while utterance 4 is in progress.
+        apply_at(
+            &mut state,
+            t2 + Duration::from_millis(100),
+            &mut metrics,
+            &emitted,
+            &final_text("First. Second. Third."),
+        );
+        assert_eq!(state.interim, "Fourth");
+        // Now utterance 4's final arrives and is accepted via utterance 4's preserved evidence.
+        apply_at(
+            &mut state,
+            t2 + Duration::from_millis(300),
+            &mut metrics,
+            &emitted,
+            &final_text("First. Second. Third. Fourth."),
+        );
+        assert_eq!(state.interim, "");
+
+        // Expired ending-utterance window (> 2 s after ACTIVITY_END) must reject an unrelated final.
+        state.observe_audio(&steady_audible_chunk(5));
+        state.observe_audio(&steady_audible_chunk(6));
+        let t3 = t2 + Duration::from_secs(1);
+        apply_at(&mut state, t3, &mut metrics, &emitted, END);
+        apply_at(
+            &mut state,
+            t3 + ENDING_UTTERANCE_EVIDENCE_WINDOW + Duration::from_millis(100),
+            &mut metrics,
+            &emitted,
+            &final_text("Too late hallucination."),
+        );
+        assert_eq!(metrics.final_events, 4);
+        assert_eq!(metrics.discarded_finals, 1);
+        assert_eq!(state.socket_final, "First. Second. Third. Fourth.");
+    }
+
+    #[tokio::test]
+    async fn captions_transcribe_stop_keeps_draining_past_activity_end_for_final_only_utterance() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        tx.send(steady_audible_chunk(1)).expect("a1");
+        tx.send(steady_audible_chunk(2)).expect("a2");
+        drop(tx);
+
+        let server = tokio::spawn(async move {
+            let (mut ws, _) = accept_ws(&listener).await;
+            let _a1 = recv_json(&mut ws).await;
+            let _a2 = recv_json(&mut ws).await;
+            assert!(is_audio_stream_end(&recv_json(&mut ws).await));
+            // End-of-speech arrives BEFORE the final on stop; client must keep draining for it.
+            ws.send(Message::text(END)).await.expect("end before final");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            ws.send(Message::text(final_text("Final-only utterance at stop.")))
+                .await
+                .expect("delayed final");
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        stream_captions_at(
+            &format!("ws://{addr}/ws"),
+            &req,
+            rx,
+            &move |u| updates_cb.lock().expect("lock").push(u),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("stop drain ok");
+        server.await.expect("server");
+
+        assert_eq!(
+            updates.lock().expect("lock").last(),
+            Some(&CaptionUpdate::Live {
+                committed: "Final-only utterance at stop.".into(),
+                interim: String::new(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn captions_transcribe_rollover_mid_utterance_drains_final_and_resets_evidence() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ws2_ready_tx, ws2_ready_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (mut ws1, _) = accept_ws(&listener).await;
+            let _a1 = recv_json(&mut ws1).await;
+            let _a2 = recv_json(&mut ws1).await;
+            // Trigger immediate rollover mid-utterance (before any interim or final arrived).
+            ws1.send(Message::text(r#"{"goAway":{"timeLeft":"2.05s"}}"#))
+                .await
+                .expect("goAway");
+            while let Some(Ok(Message::Text(text))) = ws1.next().await {
+                let json: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+                if is_audio_stream_end(&json) {
+                    break;
+                }
+            }
+            // Send ACTIVITY_END first, then the delayed final on rollover drain.
+            ws1.send(Message::text(END)).await.expect("end 1");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            ws1.send(Message::text(final_text("Mid-utterance rollover final.")))
+                .await
+                .expect("delayed rollover final");
+
+            let (mut ws2, _) = accept_ws(&listener).await;
+            let _ = ws2_ready_tx.send(());
+            let _s1 = recv_json(&mut ws2).await;
+            // Socket 2 hears only silence: evidence must have reset at rollover so this is dropped.
+            ws2.send(Message::text(final_text("Spurious post-rollover silence.")))
+                .await
+                .expect("spurious final");
+            assert!(is_audio_stream_end(&recv_json(&mut ws2).await));
+            ws2.send(Message::text(END)).await.expect("end 2");
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        tx.send(steady_audible_chunk(1)).expect("a1");
+        tx.send(steady_audible_chunk(2)).expect("a2");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(600),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), ws2_ready_rx)
+            .await
+            .expect("rollover reached socket 2")
+            .expect("ws2 ready");
+        tx.send(silent_chunk()).expect("silence on ws2");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(3), client)
+            .await
+            .expect("finished promptly")
+            .expect("join")
+            .expect("rollover ok");
+        server.await.expect("server");
+
+        let recorded = updates.lock().expect("lock").clone();
+        assert!(
+            recorded.contains(&CaptionUpdate::SegmentDone(
+                "Mid-utterance rollover final.".into()
+            )),
+            "updates={recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|u| matches!(
+                u,
+                CaptionUpdate::Live { committed, .. } if committed.contains("Spurious")
+            )),
+            "spurious silence reply must be dropped after rollover: {recorded:?}"
+        );
     }
 }

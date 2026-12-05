@@ -57,6 +57,7 @@ pub(super) struct VoiceActivity {
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(super) enum ActivityKind {
+    ActivityStart,
     ActivityEnd,
     #[serde(other)]
     Other,
