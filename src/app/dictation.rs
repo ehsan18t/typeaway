@@ -1,7 +1,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{App, SharedString};
+use gpui_kit::{App, SharedString, Task};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::task::JoinHandle;
 use tracing::Instrument as _;
@@ -28,6 +28,7 @@ pub(super) struct ActiveJob {
     started_at: Instant,
     recorder: Option<Recorder>,
     task: JoinHandle<()>,
+    limit_timer: Option<Task<()>>,
     /// Where the current dictation should be pasted; `None` when it wasn't started by a hotkey.
     target: Option<paste::Target>,
     limit_hit: bool,
@@ -76,7 +77,24 @@ impl Controller {
     pub(super) fn on_session_limit(&mut self, job_id: u64, cx: &mut App) {
         if apply_session_limit(&mut self.session, &mut self.active, job_id) {
             tracing::info!(job_id, "session reached 10-minute limit");
+            self.show_writing(cx);
+        }
+    }
+
+    fn show_writing(&mut self, cx: &mut App) {
+        if cx.global::<Config>().overlay == Overlay::Off {
             self.hide(cx);
+        } else {
+            self.show(State::Writing, cx);
+        }
+    }
+
+    fn paste_message(&mut self, text: String, cx: &mut App) {
+        if self.session.is_idle() {
+            self.pending_paste_message = None;
+            self.message(text, cx);
+        } else {
+            self.pending_paste_message = Some(text);
         }
     }
 
@@ -101,7 +119,7 @@ impl Controller {
                     reason = "window_changed",
                     "paste skipped; copied to clipboard"
                 );
-                return self.message(paste_error_message(&err), cx);
+                return self.paste_message(paste_error_message(&err), cx);
             }
             paste::Error::Elevated => {
                 tracing::info!(
@@ -110,7 +128,7 @@ impl Controller {
                     reason = "elevated",
                     "paste skipped; copied to clipboard"
                 );
-                return self.message(paste_error_message(&err), cx);
+                return self.paste_message(paste_error_message(&err), cx);
             }
         };
         tracing::warn!(
@@ -120,7 +138,7 @@ impl Controller {
             error = %err,
             "paste failed"
         );
-        self.message(paste_error_message(&err), cx);
+        self.paste_message(paste_error_message(&err), cx);
     }
 
     pub(super) fn input(&mut self, input: Input, cx: &mut App) {
@@ -131,13 +149,10 @@ impl Controller {
                 if let Some(job) = self.active.as_mut() {
                     tracing::debug!(job_id = job.id, "stopping recording");
                     job.recorder = None;
+                    job.limit_timer = None;
                 }
                 // Until the text arrives, say it's coming rather than look like nothing happened.
-                if cx.global::<Config>().overlay == Overlay::Off {
-                    self.hide(cx);
-                } else {
-                    self.show(State::Writing, cx);
-                }
+                self.show_writing(cx);
             }
             Some(Command::Abort) => {
                 if let Some(mut job) = self.active.take() {
@@ -210,28 +225,29 @@ impl Controller {
             "job started"
         );
         let task = self.spawn_transcribe(job_id, Job::Dictation, provider, request, audio);
+        let limit_timer = Some(self.spawn_session_limit_timer(job_id, cx));
+        self.idle_id += 1;
         self.active = Some(ActiveJob {
             id: job_id,
             kind: Job::Dictation,
             started_at: Instant::now(),
             recorder: Some(recorder),
             task,
+            limit_timer,
             target,
             limit_hit: false,
         });
-        self.start_session_limit_timer(job_id, cx);
         if cx.global::<Config>().overlay != Overlay::Off {
             self.show(State::Listening(SharedString::default()), cx);
         }
     }
 
-    fn start_session_limit_timer(&self, job_id: u64, cx: &mut App) {
+    fn spawn_session_limit_timer(&self, job_id: u64, cx: &mut App) -> Task<()> {
         let events = self.events.clone();
         cx.spawn(async move |cx| {
             cx.background_executor().timer(SESSION_LIMIT).await;
             events.send(Event::SessionLimit(job_id));
         })
-        .detach();
     }
 
     pub(super) fn retry_entry(&mut self, id: u64, cx: &mut App) {
@@ -280,12 +296,14 @@ impl Controller {
             "job started"
         );
         let task = self.spawn_transcribe(job_id, job, provider, request, audio);
+        self.idle_id += 1;
         self.active = Some(ActiveJob {
             id: job_id,
             kind: job,
             started_at: Instant::now(),
             recorder: None,
             task,
+            limit_timer: None,
             target: None,
             limit_hit: false,
         });
@@ -516,6 +534,7 @@ fn apply_session_limit(session: &mut Session, active: &mut Option<ActiveJob>, jo
     if matches!(session.handle(Input::LimitReached), Some(Command::Stop)) {
         job.limit_hit = true;
         job.recorder = None;
+        job.limit_timer = None;
         return true;
     }
     false
@@ -555,6 +574,7 @@ mod tests {
             started_at: Instant::now(),
             recorder: None,
             task,
+            limit_timer: None,
             target: None,
             limit_hit: false,
         };

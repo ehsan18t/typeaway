@@ -205,6 +205,9 @@ pub fn open(
         let default_origin = os_window::rect(window).map(|r| (r.left, r.top));
         cx.new(|cx| {
             cx.observe_global::<Activity>(|pill: &mut Pill, cx| {
+                if !pill.visible {
+                    return;
+                }
                 if let Activity::Holding(level) | Activity::Toggled(level) = *cx.global() {
                     pill.levels.rotate_left(1);
                     pill.levels[BARS - 1] = level;
@@ -233,11 +236,13 @@ pub fn set(
     cx: &mut App,
 ) -> bool {
     match handle.update(cx, |pill, window, cx| {
-        // A new dictation shouldn't start with the last one's waveform.
-        if state == State::Listening(SharedString::default()) {
+        let was_visible = pill.visible;
+        // A new dictation, or revealing the pill mid-dictation, shouldn't start with stale bars.
+        if state == State::Listening(SharedString::default())
+            || (!was_visible && matches!(state, State::Listening(_)))
+        {
             pill.levels = [0.; BARS];
         }
-        let was_visible = pill.visible;
         pill.state = state;
         pill.visible = true;
         if !was_visible {

@@ -54,7 +54,7 @@ pub enum Event {
     Pasted(u64, Result<(), paste::Error>),
     HideMessage(u64),
     HistoryChanged,
-    /// The pill has been hidden this long, unless a newer pill state is set, see `message_id`.
+    /// The app has been idle this long, unless newer activity bumped `idle_id`.
     Idle(u64),
     ConfigChanged,
     /// The tray icon was right-clicked.
@@ -177,8 +177,10 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         captions_window: None,
         captions: None,
         next_captions_id: 0,
+        pending_paste_message: None,
         pending_captions_message: None,
         message_id: 0,
+        idle_id: 0,
         window: None,
     };
     cx.set_global(Tokio(controller.runtime.handle().clone()));
@@ -247,10 +249,14 @@ struct Controller {
     captions_window: Option<WindowHandle<Captions>>,
     captions: Option<CaptionsSession>,
     next_captions_id: u64,
+    /// Paste error deferred while a new dictation owns the pill, shown once dictation ends.
+    pending_paste_message: Option<String>,
     /// Captions status/error deferred while dictation owns the pill, shown once dictation ends.
     pending_captions_message: Option<String>,
     /// Bumped on every pill change, so a stale timer doesn't hide a newer state.
     message_id: u64,
+    /// Bumped on activity and idle scheduling, so stale `Idle` timers never trim memory early.
+    idle_id: u64,
     window: Option<AnyWindowHandle>,
 }
 
@@ -304,7 +310,7 @@ impl Controller {
             }
             Event::HistoryChanged => self.mark_waiting(cx),
             Event::Idle(id) => {
-                if id == self.message_id && self.session.is_idle() && self.captions.is_none() {
+                if id == self.idle_id && self.session.is_idle() && self.captions.is_none() {
                     os_window::release_idle_memory();
                 }
             }
@@ -386,7 +392,10 @@ impl Controller {
 
     fn hide(&mut self, cx: &mut App) {
         if self.session.is_idle()
-            && let Some(text) = self.pending_captions_message.take()
+            && let Some(text) = self
+                .pending_paste_message
+                .take()
+                .or_else(|| self.pending_captions_message.take())
         {
             self.message(text, cx);
             return;
@@ -401,8 +410,9 @@ impl Controller {
 
     /// Once the app has been idle for a while, hands the memory it used back to Windows. Waiting
     /// keeps a quick next dictation from paying to bring it back.
-    fn release_when_idle(&self, cx: &mut App) {
-        let id = self.message_id;
+    fn release_when_idle(&mut self, cx: &mut App) {
+        self.idle_id += 1;
+        let id = self.idle_id;
         let events = self.events.clone();
         cx.spawn(async move |cx| {
             cx.background_executor().timer(IDLE_AFTER).await;

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use gpui_kit::{App, SharedString};
+use gpui_kit::{App, SharedString, Task};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tracing::Instrument as _;
@@ -76,6 +76,7 @@ pub(super) struct CaptionsSession {
     recorder: Option<Recorder>,
     task: Option<JoinHandle<()>>,
     tick_task: JoinHandle<()>,
+    drain_timer: Option<Task<()>>,
     stopping: Option<CaptionsStopReason>,
     loopback_retries: u8,
 }
@@ -216,10 +217,12 @@ impl Controller {
             recorder: Some(recorder),
             task: Some(task),
             tick_task,
+            drain_timer: None,
             stopping: None,
             loopback_retries: 0,
         };
         let view = captions_view(&session, cx.global::<Config>());
+        self.idle_id += 1;
         self.captions = Some(session);
         self.show_captions_window(view, cx);
         if let Err(err) = self.tray.set_captions_active(true) {
@@ -384,11 +387,10 @@ impl Controller {
         session.recorder = None;
         session.audio_tx = None;
         let events = self.events.clone();
-        cx.spawn(async move |cx| {
+        session.drain_timer = Some(cx.spawn(async move |cx| {
             cx.background_executor().timer(CAPTIONS_DRAIN_TIMEOUT).await;
             events.send(Event::CaptionsDrainTimeout(id));
-        })
-        .detach();
+        }));
     }
 
     pub(super) fn on_captions_update(&mut self, id: u64, update: CaptionUpdate, cx: &mut App) {
