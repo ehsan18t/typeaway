@@ -3,8 +3,8 @@ use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableVec};
 use gpui_kit::component::setting::SettingField;
 use gpui_kit::{
-    App, AppContext as _, Entity, ParentElement as _, SharedString, Styled as _, Subscription,
-    Window, div, px,
+    App, AppContext as _, Entity, Focusable as _, ParentElement as _, SharedString, Styled as _,
+    Subscription, Window, div, px,
 };
 
 use crate::choice::{Choice, choices, language_values, recent_first, resolve_language_selection};
@@ -18,7 +18,8 @@ struct Picker<T, D: SearchableListDelegate<Item = Choice> + 'static> {
     /// A multi-select stays open while ticking, and rebuilding it then would move rows under the
     /// pointer, so it waits until the list closes.
     holding: bool,
-    _subscription: Subscription,
+    was_open: bool,
+    _subscriptions: [Subscription; 2],
 }
 
 /// A searchable select box, its list built from `source` and rebuilt when that changes.
@@ -45,22 +46,36 @@ where
                 .searchable(true)
         });
         combobox.update(cx, |cb, cx| cb.set_selected_values(&values, window, cx));
-        let subscription = cx.subscribe_in(
+        // `ComboboxState::focus_handle` switches to the list's handle while open, so comparing
+        // against the closed trigger handle detects every close, including blur (which doesn't
+        // emit `ComboboxEvent::Confirm`).
+        let trigger_focus = combobox.focus_handle(cx);
+        let on_event = cx.subscribe_in(
             &combobox,
             window,
-            move |picker: &mut Picker<T, D>, combobox, event, window, cx| match event {
-                ComboboxEvent::Change(next) => {
+            move |picker: &mut Picker<T, D>, combobox, event, window, cx| {
+                if let ComboboxEvent::Change(next) = event {
                     let ticked = on_change(next, cx);
                     if ticked != *next {
                         combobox.update(cx, |cb, cx| cb.set_selected_values(&ticked, window, cx));
                     }
                     picker.holding = multiple;
                 }
-                ComboboxEvent::Confirm(_) => {
-                    // The list opens next time without the last search.
-                    combobox.update(cx, |cb, cx| cb.set_query("", window, cx));
-                    picker.holding = false;
-                    window.refresh();
+            },
+        );
+        let on_close = cx.observe_in(
+            &combobox,
+            window,
+            move |picker: &mut Picker<T, D>, combobox, window, cx| {
+                let is_open = combobox.read(cx).focus_handle(cx) != trigger_focus;
+                let was_open = std::mem::replace(&mut picker.was_open, is_open);
+                if was_open && !is_open {
+                    if !combobox.read(cx).query(cx).is_empty() {
+                        combobox.update(cx, |cb, cx| cb.set_query("", window, cx));
+                    }
+                    if std::mem::take(&mut picker.holding) {
+                        window.refresh();
+                    }
                 }
             },
         );
@@ -68,7 +83,8 @@ where
             combobox,
             shown: None,
             holding: false,
-            _subscription: subscription,
+            was_open: false,
+            _subscriptions: [on_event, on_close],
         }
     });
     let picker = state.read(cx);
