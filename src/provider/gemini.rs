@@ -766,12 +766,16 @@ fn close_error(stage: &'static str, frame: Option<CloseFrame>) -> Error {
     };
     let code = u16::from(frame.code);
     let err = classify_close_frame(&frame, code);
-    tracing::warn!(
-        stage,
-        category = err.category(),
-        close_code = ?code,
-        "Gemini WebSocket closed"
-    );
+    if matches!(err, Error::Idle) {
+        tracing::debug!(stage, "Gemini closed the idle session");
+    } else {
+        tracing::warn!(
+            stage,
+            category = err.category(),
+            close_code = ?code,
+            "Gemini WebSocket closed"
+        );
+    }
     err
 }
 
@@ -779,6 +783,10 @@ fn classify_close_frame(frame: &CloseFrame, code: u16) -> Error {
     let reason = frame.reason.trim();
     if frame.code == CloseCode::Policy {
         let lower = reason.to_ascii_lowercase();
+        // Seen live: "Session closed due to client inactivity", two minutes after the last audio.
+        if lower.contains("inactivity") {
+            return Error::Idle;
+        }
         if contains_any(
             &lower,
             &[
@@ -1225,6 +1233,15 @@ async fn stream_captions_at(
             }
             Err((err, made_progress)) => {
                 state.archive_socket(on_update);
+                if matches!(err, Error::Idle) {
+                    // Gemini ends a session that hears nothing for two minutes, and silence is
+                    // normal in a meeting: wait for sound, then reconnect without a notice.
+                    if audio_closed || !wait_for_sound(&mut audio, &mut pending, on_update).await {
+                        return Ok(());
+                    }
+                    connect_failures = 0;
+                    continue;
+                }
                 if !is_transient(&err) {
                     return Err(err);
                 }
@@ -1308,6 +1325,24 @@ async fn connect_and_setup_captions(
                     }
                 }
             },
+        }
+    }
+}
+
+/// Waits for the next chunk of sound and queues it. Returns `false` if captions stopped first.
+async fn wait_for_sound(
+    audio: &mut UnboundedReceiver<Chunk>,
+    pending: &mut PendingAudio,
+    on_update: &impl Fn(CaptionUpdate),
+) -> bool {
+    loop {
+        match audio.recv().await {
+            Some(chunk) if chunk.is_empty() => {}
+            Some(chunk) => {
+                pending.push(chunk, on_update);
+                return true;
+            }
+            None => return false,
         }
     }
 }
@@ -1507,7 +1542,7 @@ async fn drain_captions_socket(
                         return Ok(());
                     }
                 }
-                Err(Error::Closed(_)) => return Ok(()),
+                Err(Error::Closed(_) | Error::Idle) => return Ok(()),
                 Err(err) => {
                     if *audio_closed {
                         return Ok(());
@@ -2719,5 +2754,83 @@ mod tests {
             "got {err:?}"
         );
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn captions_idle_close_waits_for_sound_then_reconnects_quietly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (silence_seen, silence_checked) = tokio::sync::oneshot::channel();
+        let tags = Arc::new(Mutex::new(Vec::new()));
+        let tags_srv = Arc::clone(&tags);
+
+        let server = tokio::spawn(async move {
+            let (mut ws1, _) = accept_ws(&listener).await;
+            let _first = recv_json(&mut ws1).await;
+            ws1.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "Session closed due to client inactivity".into(),
+            })))
+            .await
+            .expect("send idle close");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                    .await
+                    .is_err(),
+                "no reconnect while it's silent"
+            );
+            silence_seen.send(()).expect("test waiting");
+            let (mut ws2, _) = accept_ws(&listener).await;
+            read_audio_until_end(&mut ws2, &tags_srv, None).await;
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        tx.send(audible_chunk(1)).expect("first sound");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(600),
+                Duration::from_millis(200),
+            )
+            .await
+        });
+
+        silence_checked.await.expect("server checked the silence");
+        tx.send(audible_chunk(2)).expect("sound again");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while tags.lock().expect("lock").is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the new connection heard the sound");
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(3), client)
+            .await
+            .expect("finished")
+            .expect("join")
+            .expect("an idle close isn't an error");
+        server.await.expect("server");
+        assert_eq!(tags.lock().expect("lock").as_slice(), [2]);
+        let recorded = updates.lock().expect("lock").clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|u| matches!(u, CaptionUpdate::Notice(_))),
+            "no reconnect notice for silence: {recorded:?}"
+        );
     }
 }

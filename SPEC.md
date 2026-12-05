@@ -166,6 +166,11 @@ Details that shape the design:
   chunks arriving during backoff/reconnect (capped at ~10 s; show a notice if audio had to be
   skipped so failures are never silent). Permanent `1008` policy rejections fail fast instead of
   looping. Keeps max concurrent Live sessions at 2 even while dictating during captions.
+- **Idle close (observed on Windows, M1b):** Gemini closes a Live session two minutes after its
+  last audio with `1008` "Session closed due to client inactivity". WASAPI loopback sends nothing
+  while nothing plays, so a quiet stretch in a meeting triggers it. That close maps to
+  `Error::Idle`, not a rejection: captions keep their text, wait for the next sound, and reconnect
+  then, with no notice and no traffic in between. The 5-minute silence auto-stop still applies.
 - Translate output includes audio we throw away but still pay for on the paid tier. Paid prices
   listed per minute: translate about $0.037, transcribe-live about $0.009. All five dictation
   models (and `gemini-4-live-translate`) are listed as free of charge on the free tier.

@@ -143,6 +143,10 @@ pub enum Error {
     Refused(String),
     #[error("{0}")]
     Closed(String),
+    /// The provider ended a session that had heard nothing for a while. Nothing is wrong: live
+    /// captions reconnect once there's sound again.
+    #[error("the session ended after a long silence")]
+    Idle,
     #[error("unexpected reply from {0}")]
     Protocol(String),
 }
@@ -157,6 +161,7 @@ impl Error {
             Self::Network(_) => "network",
             Self::Refused(_) => "refused",
             Self::Closed(_) => "closed",
+            Self::Idle => "idle",
             Self::Protocol(_) => "protocol",
         }
     }
