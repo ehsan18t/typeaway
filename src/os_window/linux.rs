@@ -24,6 +24,12 @@ pub fn rect(_: &Window) -> Option<PhysicalRect> {
 
 pub fn move_to(_: &Window, _: i32, _: i32) {}
 
+pub fn move_resize(_: &Window, _: i32, _: i32, _: i32, _: i32) {}
+
+pub fn resizable(_: &Window) {}
+
+pub fn set_click_through(_: &Window, _: bool) {}
+
 pub fn release_idle_memory() {}
 
 pub fn is_minimized(_: &Window) -> bool {

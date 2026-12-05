@@ -226,7 +226,16 @@ for apps that hand a developer's key to clients, so we don't need them.
   - Opens without stealing focus (`SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` / `MA_NOACTIVATE` on
     Windows) and uses GPUI's native `WindowControlArea::Drag` (`HTCAPTION`) so Windows handles
     multi-monitor and mixed-DPI dragging natively; `observe_window_bounds` persists the physical
-    position (clamped to the nearest connected monitor's work area on restore).
+    position and size (clamped to the nearest connected monitor's work area on restore).
+  - **Resizable** from any edge or corner, down to `320 × 76 px`. GPUI resizes only titled
+    windows, so a window subclass answers `WM_NCHITTEST` with the edge codes in an 8 px band and
+    hands presses and cursors there to `DefWindowProc`, which runs Windows' native resize loop.
+    Up to 2,000 characters of the tail are rendered, enough to fill a large window.
+  - **Click-through:** a pointer-off button in the header, or the tray menu's **Click-through
+    captions** switch, lets clicks pass to the app underneath (`WS_EX_LAYERED` +
+    `WS_EX_TRANSPARENT`, fully opaque). The background fades to 60% and the border to 40% so the
+    app shows through, while the text keeps full strength. The window's own buttons give way to a
+    muted pointer-off icon; the tray switch turns it back off. The choice is remembered.
 - **Coexistence with dictation:** live captions run in their own independent state/controller
   separate from dictation, so holding `Ctrl+Win` to dictate a chat reply still works while captions
   are running (when the caption box overlaps bottom-center, the dictation pill repositions cleanly

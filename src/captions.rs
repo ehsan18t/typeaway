@@ -1,15 +1,18 @@
-//! Floating live captions window: spacious 3-4 line rolling subtitles, draggable without stealing
-//! focus, reused across sessions so GPUI never leaks memory.
+//! Floating live captions window: rolling subtitles that can be dragged and resized without
+//! stealing focus, or set to let clicks pass through, reused across sessions so GPUI never leaks
+//! memory.
 
 use std::time::Duration;
 
-use gpui_kit::component::{StyledExt as _, h_flex, v_flex};
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, App, AppContext as _, Bounds, Context, InteractiveElement as _,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
     Task, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle,
-    WindowKind, WindowOptions, div, point, pulsating_between, px, rgb, size,
+    WindowKind, WindowOptions, div, point, pulsating_between, px, rgb, rgba, size,
 };
 
 use crate::app::{Event, Events};
@@ -24,13 +27,20 @@ const ACCENT: u32 = 0xff_5b_2e;
 const LIVE: u32 = 0x34_d3_99;
 const BACKGROUND: u32 = 0x17_17_1c;
 const BORDER: u32 = 0x2e_2e_36;
+/// The same colours, faded so the app underneath shows through while clicks pass to it. The text
+/// keeps full strength, and 60% of the dark background stays behind it to keep it readable.
+const BACKGROUND_THROUGH: u32 = 0x17_17_1c_99;
+const BORDER_THROUGH: u32 = 0x2e_2e_36_66;
 const BADGE_BG: u32 = 0x24_24_2c;
 
 const WINDOW_HEIGHT: f32 = 108.;
 const MAX_WIDTH: f32 = 640.;
 const MIN_WIDTH: f32 = 480.;
-/// Only render the trailing slice inside the 3-line viewport so multi-hour sessions stay fast.
-const VISIBLE_TAIL_CHARS: usize = 600;
+/// Smallest the window can be resized to: the header and one line of text.
+const RESIZE_MIN: (f32, f32) = (320., 76.);
+/// Only render the trailing slice that can fit even a large resized window, so multi-hour
+/// sessions stay fast.
+const VISIBLE_TAIL_CHARS: usize = 2_000;
 const SAVE_POSITION_DEBOUNCE: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Default)]
@@ -43,12 +53,16 @@ pub struct ViewState {
     pub warning_soon: bool,
     pub notice: Option<SharedString>,
     pub stop_hint: Option<SharedString>,
+    /// Clicks pass through to the app underneath, and the background fades.
+    pub click_through: bool,
 }
 
 pub struct Captions {
     state: ViewState,
     levels: [f32; BARS],
     save_task: Option<Task<()>>,
+    /// What the native window currently does with clicks, so the style changes only on a switch.
+    click_through_applied: bool,
 }
 
 impl Render for Captions {
@@ -99,9 +113,15 @@ impl Render for Captions {
             .px_4()
             .py_2()
             .rounded_2xl()
-            .bg(rgb(BACKGROUND))
+            .map(|this| {
+                if self.state.click_through {
+                    this.bg(rgba(BACKGROUND_THROUGH))
+                        .border_color(rgba(BORDER_THROUGH))
+                } else {
+                    this.bg(rgb(BACKGROUND)).border_color(rgb(BORDER))
+                }
+            })
             .border_1()
-            .border_color(rgb(BORDER))
             .text_color(rgb(TEXT))
             .window_control_area(WindowControlArea::Drag)
             .child(self.header())
@@ -171,22 +191,31 @@ impl Captions {
                     .when_some(self.state.stop_hint.clone(), |this, hint| {
                         this.child(div().text_xs().text_color(rgb(MUTED)).child(hint))
                     })
-                    .child(
-                        // Occluding keeps the card's drag area from intercepting clicks on close.
-                        div()
-                            .id("captions-stop")
-                            .occlude()
-                            .px_1()
-                            .rounded_md()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .hover(|this| this.bg(rgb(BADGE_BG)).text_color(rgb(TEXT)))
-                            .cursor_pointer()
-                            .on_click(|_, _, cx| {
-                                cx.global::<Events>().send(Event::ToggleCaptions);
-                            })
-                            .child("×"),
-                    ),
+                    .map(|this| {
+                        if self.state.click_through {
+                            // Nothing here can be clicked; the tray menu turns this off.
+                            this.child(
+                                Icon::new(Lucide::PointerOff)
+                                    .xsmall()
+                                    .text_color(rgb(MUTED)),
+                            )
+                        } else {
+                            this.child(
+                                header_button("captions-click-through", "Let clicks pass through")
+                                    .on_click(|_, _, cx| {
+                                        config::update(cx, |c| c.captions_click_through = true);
+                                    })
+                                    .child(Icon::new(Lucide::PointerOff).xsmall()),
+                            )
+                            .child(
+                                header_button("captions-stop", "Stop live captions")
+                                    .on_click(|_, _, cx| {
+                                        cx.global::<Events>().send(Event::ToggleCaptions);
+                                    })
+                                    .child("×"),
+                            )
+                        }
+                    }),
             )
     }
 
@@ -205,6 +234,22 @@ impl Captions {
                     .bg(rgb(TEXT))
             }))
     }
+}
+
+/// A small header button. Occluding keeps the card's drag area from taking its clicks.
+fn header_button(id: &'static str, tip: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .occlude()
+        .flex()
+        .items_center()
+        .px_1()
+        .rounded_md()
+        .text_xs()
+        .text_color(rgb(MUTED))
+        .hover(|this| this.bg(rgb(BADGE_BG)).text_color(rgb(TEXT)))
+        .cursor_pointer()
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
 }
 
 fn live_dot() -> impl IntoElement {
@@ -269,43 +314,36 @@ pub fn open(
         bounds.center().x - area.width / 2.,
         bounds.bottom() - area.height - px(48.),
     );
-    let saved_pos = cx.global::<Config>().captions_position;
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, area))),
         titlebar: None,
         focus: false,
         kind: WindowKind::PopUp,
         is_movable: true,
+        // GPUI resizes only titled windows; `os_window::resizable` handles the edges instead.
         is_resizable: false,
         is_minimizable: false,
+        window_min_size: Some(size(px(RESIZE_MIN.0), px(RESIZE_MIN.1))),
         window_background: WindowBackgroundAppearance::Transparent,
         ..WindowOptions::default()
     };
     cx.open_window(options, |window, cx| {
         os_window::frameless(window);
         os_window::no_activate(window);
-        if let Some((x, y)) = saved_pos {
-            os_window::move_to(window, x, y);
-        }
-        let initial_pos = os_window::rect(window).map(|r| (r.left, r.top));
+        os_window::resizable(window);
+        let initial = os_window::rect(window);
+        restore_placement(window, cx);
+        let click_through = state.click_through;
+        os_window::set_click_through(window, click_through);
         cx.new(|cx| {
             cx.observe_window_bounds(window, move |captions: &mut Captions, window, cx| {
                 on_moved();
                 let Some(rect) = os_window::rect(window) else {
                     return;
                 };
-                let pos = (rect.left, rect.top);
                 captions.save_task = Some(cx.spawn(async move |_, cx| {
                     cx.background_executor().timer(SAVE_POSITION_DEBOUNCE).await;
-                    cx.update(|cx| {
-                        let current = cx.global::<Config>().captions_position;
-                        if current.is_none() && Some(pos) == initial_pos {
-                            return;
-                        }
-                        if current != Some(pos) {
-                            config::update(cx, |c| c.captions_position = Some(pos));
-                        }
-                    });
+                    cx.update(|cx| save_placement(rect, initial, cx));
                 }));
             })
             .detach();
@@ -313,20 +351,59 @@ pub fn open(
                 state,
                 levels: [0.; BARS],
                 save_task: None,
+                click_through_applied: click_through,
             }
         })
     })
 }
 
-/// Shows the caption window with `state`, restoring its saved position if hidden.
+/// Puts the window back where, and as big as, it was last left.
+fn restore_placement(window: &Window, cx: &App) {
+    let config = cx.global::<Config>();
+    let (saved_pos, saved_size) = (config.captions_position, config.captions_size);
+    if saved_pos.is_none() && saved_size.is_none() {
+        return;
+    }
+    let Some(current) = os_window::rect(window) else {
+        return;
+    };
+    let (x, y) = saved_pos.unwrap_or((current.left, current.top));
+    let (width, height) = saved_size.unwrap_or((current.width(), current.height()));
+    os_window::move_resize(window, x, y, width, height);
+}
+
+/// Remembers a moved or resized window, but not the default placement it opened with.
+fn save_placement(rect: PhysicalRect, initial: Option<PhysicalRect>, cx: &mut App) {
+    let config = cx.global::<Config>();
+    let untouched = config.captions_position.is_none() && config.captions_size.is_none();
+    if untouched && Some(rect) == initial {
+        return;
+    }
+    let pos = Some((rect.left, rect.top));
+    let size = Some((rect.width(), rect.height()));
+    if config.captions_position != pos || config.captions_size != size {
+        config::update(cx, |c| {
+            c.captions_position = pos;
+            c.captions_size = size;
+        });
+    }
+}
+
+/// Matches the native window's click handling to `state`.
+fn apply_click_through(captions: &mut Captions, window: &Window) {
+    if captions.click_through_applied != captions.state.click_through {
+        os_window::set_click_through(window, captions.state.click_through);
+        captions.click_through_applied = captions.state.click_through;
+    }
+}
+
+/// Shows the caption window with `state`, restoring its saved position and size if hidden.
 pub fn show(handle: WindowHandle<Captions>, state: ViewState, cx: &mut App) -> bool {
-    let saved_pos = cx.global::<Config>().captions_position;
     match handle.update(cx, |captions, window, cx| {
         captions.state = state;
         captions.levels = [0.; BARS];
-        if let Some((x, y)) = saved_pos {
-            os_window::move_to(window, x, y);
-        }
+        restore_placement(window, cx);
+        apply_click_through(captions, window);
         os_window::show_inactive(window);
         cx.notify();
     }) {
@@ -340,8 +417,9 @@ pub fn show(handle: WindowHandle<Captions>, state: ViewState, cx: &mut App) -> b
 
 /// Updates displayed caption text/status without re-running window show/move calls.
 pub fn update(handle: WindowHandle<Captions>, state: ViewState, cx: &mut App) -> bool {
-    match handle.update(cx, |captions, _, cx| {
+    match handle.update(cx, |captions, window, cx| {
         captions.state = state;
+        apply_click_through(captions, window);
         cx.notify();
     }) {
         Ok(()) => true,

@@ -1502,6 +1502,7 @@ fn captions_view(session: &CaptionsSession, config: &Config) -> captions::ViewSt
             .captions_keys
             .as_ref()
             .map(|s| format!("{s} to stop").into()),
+        click_through: config.captions_click_through,
     }
 }
 
@@ -1752,12 +1753,15 @@ mod tests {
         let mut config = Config::default();
         let base = ActiveCaptionConfig::from_config(&config);
 
-        // Typing vocabulary, changing languages, toggling free tier, dragging overlay, or editing
-        // translate_model while transcribing must NOT trigger a captions restart.
+        // Typing vocabulary, changing languages, toggling free tier, moving, resizing or clicking
+        // through the overlay, or editing translate_model while transcribing must NOT trigger a
+        // captions restart.
         config.vocabulary = "Typeaway, GPUI".into();
         config.languages = vec!["bn-BD".into()];
         config.free_tier = false;
         config.captions_position = Some((100, 200));
+        config.captions_size = Some((900, 240));
+        config.captions_click_through = true;
         config.translate_model = "other-model".into();
         assert_eq!(ActiveCaptionConfig::from_config(&config), base);
 

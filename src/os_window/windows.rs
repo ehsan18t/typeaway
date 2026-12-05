@@ -2,7 +2,7 @@
 
 use gpui_kit::{Pixels, Size, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute,
 };
@@ -13,15 +13,21 @@ use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsIconic, MA_NOACTIVATE,
-    PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WS_EX_NOACTIVATE,
+    DefWindowProcW, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
+    LWA_ALPHA, MA_NOACTIVATE, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETCURSOR, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TRANSPARENT,
 };
 
 use super::PhysicalRect;
 
 const NO_ACTIVATE_SUBCLASS_ID: usize = 1;
+const RESIZE_SUBCLASS_ID: usize = 2;
+/// Width of the invisible grab band along each edge, in physical pixels.
+const RESIZE_BORDER: i32 = 8;
 
 /// Hides the window and its taskbar button.
 pub fn hide(window: &Window) {
@@ -92,6 +98,41 @@ pub fn no_activate(window: &Window) {
     }
 }
 
+/// Lets the window be resized by dragging its edges and corners, which GPUI offers only for
+/// windows with a title bar.
+pub fn resizable(window: &Window) {
+    // SAFETY: `handle` belongs to a live GPUI window, and the subclass removes itself on
+    // `WM_NCDESTROY`.
+    unsafe {
+        let _ = SetWindowSubclass(hwnd(window), Some(resize_proc), RESIZE_SUBCLASS_ID, 0);
+    }
+}
+
+/// Lets clicks fall through the window to whatever is underneath, or catches them again.
+pub fn set_click_through(window: &Window, on: bool) {
+    let handle = hwnd(window);
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "both styles are below 0x8000_0000, well within signed range"
+    )]
+    let bits = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+    // SAFETY: `handle` belongs to a live GPUI window. Windows hit-tests through a window only when
+    // it is both layered and transparent, and shows a layered window only once its attributes are
+    // set; full opacity leaves the drawing to GPUI.
+    unsafe {
+        let ex_style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        let ex_style = if on {
+            ex_style | bits
+        } else {
+            ex_style & !bits
+        };
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, ex_style);
+        if on {
+            let _ = SetLayeredWindowAttributes(handle, COLORREF(0), u8::MAX, LWA_ALPHA);
+        }
+    }
+}
+
 /// Returns the window's screen rectangle in physical pixels.
 #[must_use]
 pub fn rect(window: &Window) -> Option<PhysicalRect> {
@@ -108,10 +149,13 @@ pub fn rect(window: &Window) -> Option<PhysicalRect> {
 
 /// Moves the window to `(x, y)` in physical pixels, clamped to the nearest monitor's work area.
 pub fn move_to(window: &Window, x: i32, y: i32) {
-    let Some(current) = rect(window) else {
-        return;
-    };
-    let (width, height) = (current.width(), current.height());
+    if let Some(current) = rect(window) {
+        move_resize(window, x, y, current.width(), current.height());
+    }
+}
+
+/// Moves and sizes the window in physical pixels, kept inside the nearest monitor's work area.
+pub fn move_resize(window: &Window, x: i32, y: i32, width: i32, height: i32) {
     let center = POINT {
         x: x.saturating_add(width / 2),
         y: y.saturating_add(height / 2),
@@ -119,19 +163,21 @@ pub fn move_to(window: &Window, x: i32, y: i32) {
     let Some(area) = work_area(center) else {
         return;
     };
-    let clamped_x = x.clamp(area.left, (area.right - width).max(area.left));
-    let clamped_y = y.clamp(area.top, (area.bottom - height).max(area.top));
+    let width = width.min(area.right - area.left);
+    let height = height.min(area.bottom - area.top);
+    let x = x.clamp(area.left, area.right - width);
+    let y = y.clamp(area.top, area.bottom - height);
     // Async for the same reason as `set`. SAFETY: the handle belongs to a live GPUI window; a
     // failed move only leaves the window where it was.
     let _ = unsafe {
         SetWindowPos(
             hwnd(window),
             None,
-            clamped_x,
-            clamped_y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
 }
@@ -230,6 +276,89 @@ unsafe extern "system" fn no_activate_proc(
         // SAFETY: forwards unhandled messages to the next handler in `hwnd`'s subclass chain.
         _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
     }
+}
+
+unsafe extern "system" fn resize_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _subclass_id: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => match edge_at(hwnd, lparam) {
+            #[allow(clippy::cast_possible_wrap, reason = "hit-test codes are small")]
+            Some(edge) => LRESULT(edge as isize),
+            // SAFETY: forwards the message to the next handler in `hwnd`'s subclass chain.
+            None => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+        },
+        // GPUI would take a press or cursor on an edge for its own; Windows' default handling runs
+        // the native resize loop and shows the resize cursors.
+        WM_NCLBUTTONDOWN | WM_SETCURSOR if is_edge(hit_code(msg, wparam, lparam)) => {
+            // SAFETY: plain default handling of a message Windows sent to `hwnd`.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_NCDESTROY => {
+            // SAFETY: `hwnd` is the subclassed window being destroyed; removing this subclass on
+            // `WM_NCDESTROY` is required by `SetWindowSubclass`.
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(resize_proc), RESIZE_SUBCLASS_ID);
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+        }
+        // SAFETY: forwards unhandled messages to the next handler in `hwnd`'s subclass chain.
+        _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// The hit-test code a message carries: in `wparam` for a press, in `lparam`'s low word for a
+/// cursor request.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "hit-test codes are small and fit in the low word"
+)]
+fn hit_code(msg: u32, wparam: WPARAM, lparam: LPARAM) -> u32 {
+    if msg == WM_NCLBUTTONDOWN {
+        wparam.0 as u32
+    } else {
+        u32::from(lparam.0 as u16)
+    }
+}
+
+fn is_edge(hit: u32) -> bool {
+    (HTLEFT..=HTBOTTOMRIGHT).contains(&hit)
+}
+
+/// The resize edge or corner under the screen point in `lparam`, if any.
+fn edge_at(hwnd: HWND, lparam: LPARAM) -> Option<u32> {
+    let mut bounds = RECT::default();
+    // SAFETY: `hwnd` is a live window and `bounds` is a valid out pointer.
+    unsafe { GetWindowRect(hwnd, &raw mut bounds) }.ok()?;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "screen coordinates are packed as signed 16-bit words"
+    )]
+    let (x, y) = (
+        i32::from(lparam.0 as i16),
+        i32::from((lparam.0 >> 16) as i16),
+    );
+    let left = x < bounds.left + RESIZE_BORDER;
+    let right = x >= bounds.right - RESIZE_BORDER;
+    let top = y < bounds.top + RESIZE_BORDER;
+    let bottom = y >= bounds.bottom - RESIZE_BORDER;
+    Some(match (left, right, top, bottom) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, ..) => HTLEFT,
+        (_, true, ..) => HTRIGHT,
+        (_, _, true, _) => HTTOP,
+        (.., true) => HTBOTTOM,
+        _ => return None,
+    })
 }
 
 fn hwnd(window: &Window) -> HWND {

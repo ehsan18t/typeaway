@@ -43,7 +43,12 @@ impl List {
     /// How far down the menu its row is.
     fn row_top(self) -> Pixels {
         let after_first_divider = PADDING + ROW + DIVIDER;
-        let offset = if LIVE_CAPTIONS_SUPPORTED { ROW } else { px(0.) };
+        // Live captions and Click-through captions sit above Microphone.
+        let offset = if LIVE_CAPTIONS_SUPPORTED {
+            ROW * 2.
+        } else {
+            px(0.)
+        };
         let microphone = after_first_divider + offset;
         match self {
             Self::Microphones => microphone,
@@ -150,9 +155,10 @@ impl TrayMenu {
     }
 }
 
-/// Open, (Live captions), Microphone, Model, (Translate), Free tier and Quit, with two dividers.
+/// Open, (Live captions, Click-through captions), Microphone, Model, (Translate), Free tier and
+/// Quit, with two dividers.
 fn menu_height() -> Pixels {
-    let rows = if LIVE_CAPTIONS_SUPPORTED { 7. } else { 5. };
+    let rows = if LIVE_CAPTIONS_SUPPORTED { 8. } else { 5. };
     PADDING * 2. + ROW * rows + DIVIDER * 2.
 }
 
@@ -258,6 +264,7 @@ impl TrayMenu {
                 })
         };
         let captions_active = cx.global::<CaptionsActive>().0;
+        let click_through = cx.global::<Config>().captions_click_through;
         let mut rows = vec![
             opener("open", "Open Typeaway", None)
                 .on_click(closing(|cx| cx.global::<Events>().send(Event::OpenWindow)))
@@ -274,6 +281,18 @@ impl TrayMenu {
                     )
                     .on_click(closing(|cx| {
                         cx.global::<Events>().send(Event::ToggleCaptions);
+                    }))
+                    .into_any_element(),
+            );
+            rows.push(
+                opener("click-through", "Click-through captions", None)
+                    .child(
+                        Switch::new("click-through-switch")
+                            .xsmall()
+                            .checked(click_through),
+                    )
+                    .on_click(closing(move |cx| {
+                        config::update(cx, |c| c.captions_click_through = !click_through);
                     }))
                     .into_any_element(),
             );

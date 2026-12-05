@@ -195,6 +195,10 @@ pub struct Config {
     pub captions_silence_timeout: SilenceTimeout,
     /// Saved physical screen position `(x, y)` of the live captions window.
     pub captions_position: Option<(i32, i32)>,
+    /// Saved physical size `(width, height)` of the live captions window.
+    pub captions_size: Option<(i32, i32)>,
+    /// Whether clicks pass through the live captions window to the app underneath.
+    pub captions_click_through: bool,
     /// Whether the user confirmed sending meeting audio on a free-tier key.
     pub captions_free_tier_acknowledged: bool,
     /// Device id from `audio::microphones`, or empty for the system default.
@@ -229,6 +233,8 @@ impl Default for Config {
             captions_max_duration: CaptionsMaxDuration::default(),
             captions_silence_timeout: SilenceTimeout::default(),
             captions_position: None,
+            captions_size: None,
+            captions_click_through: false,
             captions_free_tier_acknowledged: false,
             microphone: String::new(),
             overlay: Overlay::default(),
