@@ -1010,28 +1010,60 @@ fn to_pcm(samples: &[f32]) -> Chunk {
 pub const WAV_HEADER: usize = 44;
 
 #[cfg(any(target_os = "linux", test))]
+const PIPEWIRE_RESERVED_IDS: [&str; 3] = ["sink_default", "input_default", "output_default"];
+
+#[cfg(any(target_os = "linux", test))]
 fn is_pipewire_sink_class(media_class: &str) -> bool {
     matches!(media_class, "Audio/Sink" | "Audio/Sink/Internal")
+}
+
+/// Collects unambiguous `PipeWire` playback sink `node.name`s, rejecting CPAL's reserved synthetic
+/// IDs and any name shared by multiple nodes.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct PipeWireSinkNames {
+    sinks: std::collections::HashSet<String>,
+    seen: std::collections::HashSet<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PipeWireSinkNames {
+    fn observe_node(&mut self, node_name: &str, media_class: Option<&str>) {
+        if node_name.is_empty() || PIPEWIRE_RESERVED_IDS.contains(&node_name) {
+            return;
+        }
+        if !self.seen.insert(node_name.to_owned()) {
+            self.sinks.remove(node_name);
+            return;
+        }
+        if media_class.is_some_and(is_pipewire_sink_class) {
+            self.sinks.insert(node_name.to_owned());
+        }
+    }
+
+    fn into_verified(self) -> std::collections::HashSet<String> {
+        self.sinks
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod host {
     use std::cell::{Cell, RefCell};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::rc::Rc;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
-    use cpal::traits::{DeviceTrait, HostTrait as _};
+    use cpal::traits::{DeviceTrait as _, HostTrait as _};
     use cpal::{Device, DeviceId, Host, HostId, SupportedStreamConfig};
     use pipewire::{
         self as pw, context::ContextRc, core::PW_ID_CORE, main_loop::MainLoopRc,
         properties::PropertiesBox, types::ObjectType,
     };
 
-    use super::{Error, Source, is_pipewire_sink_class};
+    use super::{Error, PipeWireSinkNames, Source};
 
     // CPAL 0.18.2's synthetic default sink monitor node name on PipeWire.
     const PIPEWIRE_DEFAULT_SINK: &str = "sink_default";
@@ -1074,18 +1106,20 @@ mod host {
         Some(props)
     }
 
-    /// Queries the `PipeWire` registry for node names whose `media.class` is a playback sink.
+    /// Queries the `PipeWire` registry for unambiguous node names whose `media.class` is a
+    /// playback sink.
     ///
-    /// CPAL exposes both `Audio/Sink` and `Audio/Duplex` as input-capable output devices, but only
-    /// sets `STREAM_CAPTURE_SINK` for actual sinks; filtering by this set prevents accidentally
-    /// capturing microphone/line input from a duplex interface.
+    /// CPAL exposes both `Audio/Sink` and `Audio/Duplex` as input-capable output devices, only
+    /// sets `STREAM_CAPTURE_SINK` for actual sinks, and prepends synthetic `input_default` ahead
+    /// of real nodes; filtering by this set prevents capturing microphone/line input.
     fn verified_sink_names() -> Option<HashSet<String>> {
         let mainloop = MainLoopRc::new(None).ok()?;
         let context = ContextRc::new(&mainloop, None).ok()?;
         let core = context.connect_rc(pipewire_remote_props()).ok()?;
         let registry = core.get_registry_rc().ok()?;
 
-        let sinks: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+        let sinks: Rc<RefCell<PipeWireSinkNames>> =
+            Rc::new(RefCell::new(PipeWireSinkNames::default()));
         let synced = Rc::new(Cell::new(false));
         let pending = core.sync(0).ok()?;
 
@@ -1114,14 +1148,10 @@ mod host {
                     let Some(props) = global.props else {
                         return;
                     };
-                    if props
-                        .get(*pw::keys::MEDIA_CLASS)
-                        .is_none_or(|class| !is_pipewire_sink_class(class))
-                    {
-                        return;
-                    }
                     if let Some(node_name) = props.get(*pw::keys::NODE_NAME) {
-                        sinks.borrow_mut().insert(node_name.to_owned());
+                        sinks
+                            .borrow_mut()
+                            .observe_node(node_name, props.get(*pw::keys::MEDIA_CLASS));
                     }
                 }
             })
@@ -1142,12 +1172,21 @@ mod host {
         mainloop.run();
         let _ = cancel_tx.send(());
 
-        synced.get().then(|| sinks.take())
+        synced.get().then(|| sinks.take().into_verified())
     }
 
     pub(super) fn output_devices() -> Result<Vec<(String, String)>, Error> {
         let host = loopback_host()?;
         let verified_sinks = verified_sink_names().ok_or(Error::PipeWireUnavailable)?;
+        let mut id_counts: HashMap<String, usize> = HashMap::new();
+        for device in host.devices().map_err(|source| Error::Device {
+            kind: Source::SystemAudio,
+            source,
+        })? {
+            if let Ok(id) = device.id() {
+                *id_counts.entry(id.id().to_owned()).or_default() += 1;
+            }
+        }
         Ok(host
             .output_devices()
             .map_err(|source| Error::Device {
@@ -1159,7 +1198,7 @@ mod host {
                     return None;
                 }
                 let id = device.id().ok()?;
-                if id.id() == PIPEWIRE_DEFAULT_SINK || !verified_sinks.contains(id.id()) {
+                if id_counts.get(id.id()) != Some(&1) || !verified_sinks.contains(id.id()) {
                     return None;
                 }
                 Some((id.to_string(), device.description().ok()?.name().to_owned()))
@@ -1183,9 +1222,17 @@ mod host {
             if id.host() != HostId::PipeWire || !verified_sinks.contains(id.id()) {
                 return Err(Error::NoOutputDevice);
             }
-            let dev = host
-                .device_by_id(&id)
-                .filter(DeviceTrait::supports_input)
+            let mut matches = host
+                .devices()
+                .map_err(|source| Error::Device {
+                    kind: Source::SystemAudio,
+                    source,
+                })?
+                .filter(|device| device.id().ok().as_ref() == Some(&id));
+            let dev = matches
+                .next()
+                .filter(|_| matches.next().is_none())
+                .filter(|device| device.supports_input() && device.supports_output())
                 .ok_or(Error::NoOutputDevice)?;
             (dev, false)
         };
@@ -1923,7 +1970,7 @@ mod tests {
     }
 
     #[test]
-    fn pipewire_sink_filter_rejects_duplex_and_sources() {
+    fn pipewire_sink_filter_rejects_duplex_sources_reserved_and_duplicates() {
         assert!(super::is_pipewire_sink_class("Audio/Sink"));
         assert!(super::is_pipewire_sink_class("Audio/Sink/Internal"));
         assert!(!super::is_pipewire_sink_class("Audio/Duplex"));
@@ -1932,5 +1979,29 @@ mod tests {
         assert!(!super::is_pipewire_sink_class("Audio/Source/Internal"));
         assert!(!super::is_pipewire_sink_class("Stream/Output/Audio"));
         assert!(!super::is_pipewire_sink_class(""));
+
+        let mut collector = super::PipeWireSinkNames::default();
+        // Genuine unique sinks pass.
+        collector.observe_node("alsa_output.usb-dac", Some("Audio/Sink"));
+        collector.observe_node("alsa_output.internal", Some("Audio/Sink/Internal"));
+        // Duplex and source nodes are excluded.
+        collector.observe_node("alsa_duplex.interface", Some("Audio/Duplex"));
+        collector.observe_node("alsa_input.mic", Some("Audio/Source"));
+        // Reserved synthetic CPAL IDs are rejected even when advertised as real Audio/Sink nodes.
+        collector.observe_node("input_default", Some("Audio/Sink"));
+        collector.observe_node("output_default", Some("Audio/Sink"));
+        collector.observe_node("sink_default", Some("Audio/Sink"));
+        // Duplicate names are rejected regardless of sink/source order.
+        collector.observe_node("colliding_sink_first", Some("Audio/Sink"));
+        collector.observe_node("colliding_sink_first", Some("Audio/Source"));
+        collector.observe_node("colliding_source_first", Some("Audio/Source"));
+        collector.observe_node("colliding_source_first", Some("Audio/Sink"));
+        collector.observe_node("colliding_two_sinks", Some("Audio/Sink"));
+        collector.observe_node("colliding_two_sinks", Some("Audio/Sink"));
+
+        let verified = collector.into_verified();
+        assert!(verified.contains("alsa_output.usb-dac"));
+        assert!(verified.contains("alsa_output.internal"));
+        assert_eq!(verified.len(), 2);
     }
 }
