@@ -52,6 +52,7 @@ pub struct ViewState {
     pub max_label: SharedString,
     pub warning_soon: bool,
     pub notice: Option<SharedString>,
+    pub capture_status: Option<SharedString>,
     pub stop_hint: Option<SharedString>,
     /// Clicks pass through to the app underneath, and the background fades.
     pub click_through: bool,
@@ -86,11 +87,12 @@ impl Render for Captions {
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .when(!has_text, |this| {
-                        this.child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .child("Listening to system audio…"),
-                        )
+                        let empty_label = self
+                            .state
+                            .capture_status
+                            .clone()
+                            .unwrap_or_else(|| "Listening to system audio…".into());
+                        this.child(div().w_full().text_color(rgb(MUTED)).child(empty_label))
                     })
                     .when(!self.state.committed.is_empty(), |this| {
                         this.child(
@@ -127,7 +129,20 @@ impl Render for Captions {
             .text_color(rgb(TEXT))
             .window_control_area(WindowControlArea::Drag)
             .child(self.header())
-            .child(body);
+            .child(body)
+            .when(has_text, |this| {
+                this.when_some(self.state.capture_status.clone(), |this, status| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .pt_0p5()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(status),
+                    )
+                })
+            });
 
         div().size_full().p(px(4.)).child(card)
     }

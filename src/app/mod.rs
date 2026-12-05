@@ -61,7 +61,7 @@ pub enum Event {
     /// The tray icon was right-clicked.
     TrayMenu,
     CaptionsUpdate(u64, CaptionUpdate),
-    CaptionsLevel(u64, f32),
+    CaptionsAudio(u64, f32, bool),
     CaptionsEnded(u64, Result<(), provider::Error>),
     LoopbackFailed(u64, audio::Error),
     CaptionsTick(u64),
@@ -356,7 +356,9 @@ impl Controller {
             Event::ConfigChanged => self.on_config_changed(cx),
             Event::TrayMenu => self.show_menu(cx),
             Event::CaptionsUpdate(id, update) => self.on_captions_update(id, update, cx),
-            Event::CaptionsLevel(id, level) => self.on_captions_level(id, level, cx),
+            Event::CaptionsAudio(id, raw_dbfs, has_real_audio) => {
+                self.on_captions_audio(id, raw_dbfs, has_real_audio, cx);
+            }
             Event::CaptionsEnded(id, result) => self.on_captions_ended(id, Some(result), cx),
             Event::CaptionsDrainTimeout(id) => self.on_captions_ended(id, None, cx),
             Event::LoopbackFailed(id, err) => self.on_loopback_failed(id, &err, cx),

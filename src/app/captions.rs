@@ -16,10 +16,132 @@ use crate::provider::{self, CaptionAudio, CaptionMode, CaptionRequest, CaptionUp
 const CAPTIONS_TICK: Duration = Duration::from_secs(1);
 const CAPTIONS_WARNING_BEFORE: Duration = Duration::from_secs(60);
 const CAPTIONS_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const CAPTIONS_AUDIBLE_LEVEL: f32 = 0.05;
+/// Pre-gain dBFS at or below which real frames count as effectively silent for overlay status.
+const RAW_SILENT_DBFS: f32 = -80.0;
+/// Pre-gain dBFS at or above which real frames reset inactivity and mark audio audible for the
+/// provider. Matches the previous 0.05 level threshold.
 const RAW_AUDIBLE_DBFS: f32 = -47.5;
+/// Pre-gain dBFS below which real non-silent audio triggers the quiet-audio overlay status.
+/// Starting value to be calibrated from Phase 2 recordings; separate from `RAW_AUDIBLE_DBFS`.
+const UI_QUIET_DBFS: f32 = -36.0;
+const WAITING_AUDIO_AFTER: Duration = Duration::from_secs(5);
+const QUIET_AUDIO_AFTER: Duration = Duration::from_secs(5);
+const WAITING_CAPTIONS_AFTER: Duration = Duration::from_secs(10);
 const MAX_LOOPBACK_RETRIES: u8 = 3;
 const WARNING_NOTICE: &str = "Stopping in 1 min";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureStatus {
+    WaitingForAudio,
+    QuietAudio,
+    WaitingForCaptions,
+}
+
+fn format_capture_status(status: CaptureStatus, device_name: &str) -> String {
+    match status {
+        CaptureStatus::WaitingForAudio => format!("Waiting for audio on {device_name}"),
+        CaptureStatus::QuietAudio => format!("Audio on {device_name} is quiet"),
+        CaptureStatus::WaitingForCaptions => "Hearing audio, waiting for captions".into(),
+    }
+}
+
+/// Tracks pre-gain audio activity and caption progress for inactivity timeouts and overlay status.
+struct CaptureMonitor {
+    last_activity_at: Instant,
+    last_non_silent_at: Instant,
+    status_cleared_at: Instant,
+    quiet_since: Option<Instant>,
+    loud_since: Option<Instant>,
+}
+
+impl CaptureMonitor {
+    fn new(now: Instant, last_activity_at: Instant) -> Self {
+        Self {
+            last_activity_at,
+            last_non_silent_at: now,
+            status_cleared_at: now,
+            quiet_since: None,
+            loud_since: None,
+        }
+    }
+
+    /// Observes one loopback chunk's pre-gain metrics. Returns `true` when real audio met the raw
+    /// audibility threshold.
+    fn on_audio(&mut self, now: Instant, raw_dbfs: f32, has_real_audio: bool) -> bool {
+        if !has_real_audio || raw_dbfs <= RAW_SILENT_DBFS {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_non_silent_at) >= WAITING_AUDIO_AFTER {
+            self.quiet_since = None;
+            self.loud_since = None;
+        }
+        self.last_non_silent_at = now;
+        let audible = raw_dbfs >= RAW_AUDIBLE_DBFS;
+        if audible {
+            self.last_activity_at = now;
+        }
+        if raw_dbfs < UI_QUIET_DBFS {
+            self.quiet_since.get_or_insert(now);
+            self.loud_since = None;
+        } else {
+            self.loud_since.get_or_insert(now);
+            self.quiet_since = None;
+        }
+        audible
+    }
+
+    fn on_caption_progress(&mut self, now: Instant) {
+        self.last_activity_at = now;
+        self.status_cleared_at = now;
+        self.quiet_since = None;
+        self.loud_since = None;
+    }
+
+    fn on_device_changed(&mut self, now: Instant) {
+        self.last_non_silent_at = now;
+        self.status_cleared_at = now;
+        self.quiet_since = None;
+        self.loud_since = None;
+    }
+
+    fn since_activity(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_activity_at)
+    }
+
+    fn status(&self, now: Instant) -> Option<CaptureStatus> {
+        let silent_anchor = self.last_non_silent_at.max(self.status_cleared_at);
+        if now.saturating_duration_since(silent_anchor) >= WAITING_AUDIO_AFTER {
+            return Some(CaptureStatus::WaitingForAudio);
+        }
+        if let Some(since) = self.quiet_since
+            && now.saturating_duration_since(since) >= QUIET_AUDIO_AFTER
+        {
+            return Some(CaptureStatus::QuietAudio);
+        }
+        if let Some(since) = self.loud_since
+            && now.saturating_duration_since(since) >= WAITING_CAPTIONS_AFTER
+        {
+            return Some(CaptureStatus::WaitingForCaptions);
+        }
+        None
+    }
+}
+
+/// Returns `true` only when a `CaptionUpdate::Live` delivers genuinely new, nonempty text.
+/// Repeated cumulative text and clearing an interim do not count as progress.
+fn is_caption_progress(
+    prev_committed: &str,
+    prev_interim: &str,
+    next_committed: &str,
+    next_interim: &str,
+) -> bool {
+    let next_committed = next_committed.trim();
+    let next_interim = next_interim.trim();
+    let committed_progressed =
+        !next_committed.is_empty() && next_committed != prev_committed.trim();
+    let interim_progressed = !next_interim.is_empty() && next_interim != prev_interim.trim();
+    committed_progressed || interim_progressed
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuardrailAction {
@@ -65,14 +187,15 @@ enum CaptionsStopReason {
 
 pub(super) struct CaptionsCarryOver {
     started_at: Instant,
-    last_audible_at: Instant,
+    last_activity_at: Instant,
     text: String,
 }
 
 pub(super) struct CaptionsSession {
     id: u64,
     started_at: Instant,
-    last_audible_at: Instant,
+    monitor: CaptureMonitor,
+    device_name: String,
     carry_over: String,
     stream_committed: String,
     interim: String,
@@ -182,8 +305,8 @@ impl Controller {
         };
         let id = self.allocate_captions_id();
         let (stream_tx, stream_rx) = mpsc::unbounded_channel();
-        let recorder = match self.start_loopback_relay(id, stream_tx.clone()) {
-            Ok(recorder) => recorder,
+        let (recorder, device_name) = match self.start_loopback_relay(id, stream_tx.clone()) {
+            Ok(opened) => opened,
             Err(err) => {
                 tracing::warn!(captions_id = id, error = %err, "system audio capture failed");
                 if let Some(carry) = carry {
@@ -202,20 +325,22 @@ impl Controller {
             stream_rx,
         );
         let now = Instant::now();
-        let (started_at, last_audible_at, carry_over) = match carry {
-            Some(c) => (c.started_at, c.last_audible_at, c.text),
+        let (started_at, last_activity_at, carry_over) = match carry {
+            Some(c) => (c.started_at, c.last_activity_at, c.text),
             None => (now, now, String::new()),
         };
         tracing::info!(
             captions_id = id,
             provider = provider.id(),
             translating = active_config.translate_to.is_some(),
+            device = %device_name,
             "live captions started"
         );
         let session = CaptionsSession {
             id,
             started_at,
-            last_audible_at,
+            monitor: CaptureMonitor::new(now, last_activity_at),
+            device_name,
             carry_over,
             stream_committed: String::new(),
             interim: String::new(),
@@ -230,7 +355,7 @@ impl Controller {
             stopping: None,
             loopback_retries: 0,
         };
-        let view = captions_view(&session, cx.global::<Config>());
+        let view = captions_view(&session, cx.global::<Config>(), now);
         self.idle_id += 1;
         self.captions = Some(session);
         self.show_captions_window(view, cx);
@@ -332,17 +457,16 @@ impl Controller {
         &self,
         id: u64,
         stream_tx: UnboundedSender<CaptionAudio>,
-    ) -> Result<Recorder, audio::Error> {
+    ) -> Result<(Recorder, String), audio::Error> {
         let (captured, mut relay) = mpsc::unbounded_channel::<LoopbackChunk>();
-        let level_events = self.events.clone();
+        let audio_events = self.events.clone();
         self.runtime.spawn(async move {
             while let Some(chunk) = relay.recv().await {
-                let level = if chunk.has_real_audio {
-                    audio::dbfs_to_level(chunk.raw_dbfs)
-                } else {
-                    0.0
-                };
-                level_events.send(Event::CaptionsLevel(id, level));
+                audio_events.send(Event::CaptionsAudio(
+                    id,
+                    chunk.raw_dbfs,
+                    chunk.has_real_audio,
+                ));
                 let audible = chunk.has_real_audio && chunk.raw_dbfs >= RAW_AUDIBLE_DBFS;
                 if stream_tx
                     .send(CaptionAudio {
@@ -359,7 +483,6 @@ impl Controller {
         Recorder::start_loopback_with_error(id, "", captured, move |err| {
             err_events.send(Event::LoopbackFailed(id, err));
         })
-        .map(|(recorder, _device_name)| recorder)
     }
 
     fn show_captions_window(&mut self, view: captions::ViewState, cx: &mut App) {
@@ -380,7 +503,7 @@ impl Controller {
         let Some(session) = self.captions.as_ref() else {
             return;
         };
-        let view = captions_view(session, cx.global::<Config>());
+        let view = captions_view(session, cx.global::<Config>(), Instant::now());
         if let Some(handle) = self.captions_window
             && !captions::update(handle, view, cx)
         {
@@ -421,6 +544,14 @@ impl Controller {
         };
         match update {
             CaptionUpdate::Live { committed, interim } => {
+                if is_caption_progress(
+                    &session.stream_committed,
+                    &session.interim,
+                    &committed,
+                    &interim,
+                ) {
+                    session.monitor.on_caption_progress(Instant::now());
+                }
                 session.stream_committed = committed;
                 session.interim = interim;
             }
@@ -437,16 +568,34 @@ impl Controller {
         self.refresh_captions_window(cx);
     }
 
-    pub(super) fn on_captions_level(&mut self, id: u64, level: f32, cx: &mut App) {
-        let Some(session) = self.captions.as_mut().filter(|s| s.id == id) else {
-            return;
+    pub(super) fn on_captions_audio(
+        &mut self,
+        id: u64,
+        raw_dbfs: f32,
+        has_real_audio: bool,
+        cx: &mut App,
+    ) {
+        let now = Instant::now();
+        let status_changed = {
+            let Some(session) = self.captions.as_mut().filter(|s| s.id == id) else {
+                return;
+            };
+            let before = session.monitor.status(now);
+            if session.monitor.on_audio(now, raw_dbfs, has_real_audio) {
+                session.loopback_retries = 0;
+            }
+            session.monitor.status(now) != before
         };
-        if level > CAPTIONS_AUDIBLE_LEVEL {
-            session.last_audible_at = Instant::now();
-            session.loopback_retries = 0;
-        }
         if let Some(handle) = self.captions_window {
+            let level = if has_real_audio {
+                audio::dbfs_to_level(raw_dbfs)
+            } else {
+                0.0
+            };
             captions::push_level(handle, level, cx);
+        }
+        if status_changed {
+            self.refresh_captions_window(cx);
         }
     }
 
@@ -469,10 +618,13 @@ impl Controller {
                     "output device changed; reopening loopback"
                 );
                 match self.start_loopback_relay(id, stream_tx) {
-                    Ok(recorder) => {
+                    Ok((recorder, device_name)) => {
                         if let Some(session) = self.captions.as_mut().filter(|s| s.id == id) {
                             session.recorder = Some(recorder);
+                            session.device_name = device_name;
+                            session.monitor.on_device_changed(Instant::now());
                         }
+                        self.refresh_captions_window(cx);
                         return;
                     }
                     Err(reopen_err) => {
@@ -521,10 +673,11 @@ impl Controller {
             return false;
         };
         let config = cx.global::<Config>();
+        let now = Instant::now();
         let action = eval_guardrails(
             session.stopping.is_some(),
-            session.started_at.elapsed(),
-            session.last_audible_at.elapsed(),
+            now.saturating_duration_since(session.started_at),
+            session.monitor.since_activity(now),
             config.captions_max_duration,
             config.captions_silence_timeout,
             &mut session.warning_soon,
@@ -555,14 +708,14 @@ impl Controller {
         let include_interim = result.is_none() || matches!(result, Some(Err(_)));
         let transcript = session.final_transcript(include_interim);
         let started_at = session.started_at;
-        let last_audible_at = session.last_audible_at;
+        let last_activity_at = session.monitor.last_activity_at;
         drop(session);
 
         if reason == Some(CaptionsStopReason::Restart) {
             self.start_captions(
                 Some(CaptionsCarryOver {
                     started_at,
-                    last_audible_at,
+                    last_activity_at,
                     text: transcript,
                 }),
                 cx,
@@ -653,21 +806,35 @@ fn eval_guardrails(
     GuardrailAction::Continue
 }
 
-fn captions_view(session: &CaptionsSession, config: &Config) -> captions::ViewState {
+fn captions_view(session: &CaptionsSession, config: &Config, now: Instant) -> captions::ViewState {
     let target_language = session.active_config.translate_to.as_deref().map(|code| {
         languages::translate_name(code)
             .unwrap_or(code)
             .to_owned()
             .into()
     });
+    // Connection notices take priority over ordinary waiting/quiet capture status.
+    let has_connection_notice = session
+        .notice
+        .as_deref()
+        .is_some_and(|notice| notice != WARNING_NOTICE);
+    let capture_status = if has_connection_notice {
+        None
+    } else {
+        session
+            .monitor
+            .status(now)
+            .map(|status| format_capture_status(status, &session.device_name).into())
+    };
     captions::ViewState {
         committed: captions::tail_join(&session.carry_over, &session.stream_committed).into(),
         interim: session.interim.clone().into(),
         target_language,
-        elapsed: format_elapsed(session.started_at.elapsed()),
+        elapsed: format_elapsed(now.saturating_duration_since(session.started_at)),
         max_label: config.captions_max_duration.short_label().into(),
         warning_soon: session.warning_soon,
         notice: session.notice.clone().map(Into::into),
+        capture_status,
         stop_hint: config
             .captions_keys
             .as_ref()
@@ -723,11 +890,12 @@ fn format_elapsed(elapsed: Duration) -> SharedString {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
-        ActiveCaptionConfig, CaptionsStopReason, GuardrailAction, WARNING_NOTICE, eval_guardrails,
-        format_elapsed, join_transcript, upgrade_stop_reason,
+        ActiveCaptionConfig, CaptionsStopReason, CaptureMonitor, CaptureStatus, GuardrailAction,
+        WARNING_NOTICE, eval_guardrails, format_capture_status, format_elapsed,
+        is_caption_progress, join_transcript, upgrade_stop_reason,
     };
     use crate::config::{CaptionsMaxDuration, Config, SilenceTimeout};
 
@@ -909,5 +1077,143 @@ mod tests {
             &mut notice,
         );
         assert_eq!(action, GuardrailAction::Continue);
+    }
+
+    #[test]
+    fn hiss_at_minus_55_dbfs_without_captions_times_out_while_minus_52_with_captions_stays_active()
+    {
+        let t0 = Instant::now();
+        let mut hiss = CaptureMonitor::new(t0, t0);
+        // 5 minutes of steady -55 dBFS hiss + inserted padding with no captions.
+        for sec in 1..=300 {
+            let now = t0 + Duration::from_secs(sec);
+            assert!(!hiss.on_audio(now, -55.0, true));
+            assert!(!hiss.on_audio(now, -20.0, false));
+        }
+        let t_end = t0 + Duration::from_secs(300);
+        assert_eq!(hiss.since_activity(t_end), Duration::from_secs(300));
+        assert_eq!(hiss.status(t_end), Some(CaptureStatus::QuietAudio));
+        let mut warning_soon = false;
+        let mut notice = None;
+        assert_eq!(
+            eval_guardrails(
+                false,
+                Duration::from_secs(300),
+                hiss.since_activity(t_end),
+                CaptionsMaxDuration::Hour1,
+                SilenceTimeout::Minutes5,
+                &mut warning_soon,
+                &mut notice,
+            ),
+            GuardrailAction::Stop(CaptionsStopReason::SilenceTimeout)
+        );
+
+        // -52 dBFS speech with continuing captions stays active past 5 minutes and keeps status clear.
+        let mut quiet_speech = CaptureMonitor::new(t0, t0);
+        for sec in 1..=300 {
+            let now = t0 + Duration::from_secs(sec);
+            assert!(!quiet_speech.on_audio(now, -52.0, true));
+            if sec % 4 == 0 {
+                quiet_speech.on_caption_progress(now);
+            }
+        }
+        assert!(quiet_speech.since_activity(t_end) < Duration::from_secs(5));
+        assert_eq!(quiet_speech.status(t_end), None);
+        assert_eq!(
+            eval_guardrails(
+                false,
+                Duration::from_secs(300),
+                quiet_speech.since_activity(t_end),
+                CaptionsMaxDuration::Hour1,
+                SilenceTimeout::Minutes5,
+                &mut warning_soon,
+                &mut notice,
+            ),
+            GuardrailAction::Continue
+        );
+    }
+
+    #[test]
+    fn caption_progress_ignores_repeats_and_cleared_interims() {
+        assert!(!is_caption_progress("", "", "", ""));
+        assert!(!is_caption_progress("Hello.", "", "Hello.", ""));
+        assert!(!is_caption_progress("Hello.", "", "  Hello.  ", ""));
+        assert!(!is_caption_progress("Hello.", "draft", "Hello.", ""));
+        assert!(!is_caption_progress("", "draft", "", "   "));
+
+        assert!(is_caption_progress("", "", "", "Hel"));
+        assert!(is_caption_progress("", "Hel", "", "Hello"));
+        assert!(is_caption_progress("", "Hello", "Hello.", ""));
+        assert!(is_caption_progress("Hello.", "", "Hello. Next.", ""));
+    }
+
+    #[test]
+    fn overlay_capture_status_transitions_and_device_names() {
+        let t0 = Instant::now();
+        let mut monitor = CaptureMonitor::new(t0, t0);
+
+        // Absent or <= -80 dBFS real frames for 5 s -> Waiting for audio on <device>.
+        assert_eq!(monitor.status(t0 + Duration::from_secs(4)), None);
+        assert!(!monitor.on_audio(t0 + Duration::from_secs(4), -80.0, true));
+        assert!(!monitor.on_audio(t0 + Duration::from_secs(5), f32::NEG_INFINITY, true));
+        assert_eq!(
+            monitor.status(t0 + Duration::from_secs(5)),
+            Some(CaptureStatus::WaitingForAudio)
+        );
+        assert_eq!(
+            format_capture_status(CaptureStatus::WaitingForAudio, "Headphones"),
+            "Waiting for audio on Headphones"
+        );
+
+        // -45 dBFS real audio resets inactivity (>= -47.5) and clears waiting immediately, then
+        // shows quiet status after 5 s (< -36).
+        let t6 = t0 + Duration::from_secs(6);
+        assert!(monitor.on_audio(t6, -45.0, true));
+        assert_eq!(monitor.since_activity(t6), Duration::ZERO);
+        assert_eq!(monitor.status(t6), None);
+        for sec in 7..=11 {
+            assert!(monitor.on_audio(t0 + Duration::from_secs(sec), -45.0, true));
+        }
+        assert_eq!(
+            monitor.status(t0 + Duration::from_secs(11)),
+            Some(CaptureStatus::QuietAudio)
+        );
+        assert_eq!(
+            format_capture_status(CaptureStatus::QuietAudio, "Headphones"),
+            "Audio on Headphones is quiet"
+        );
+
+        // New caption text clears the temporary status immediately.
+        monitor.on_caption_progress(t0 + Duration::from_secs(12));
+        assert_eq!(monitor.status(t0 + Duration::from_secs(12)), None);
+
+        // Loud audio (-20 dBFS) for 10 s without new captions -> Hearing audio, waiting for captions.
+        for sec in 13..=23 {
+            assert!(monitor.on_audio(t0 + Duration::from_secs(sec), -20.0, true));
+        }
+        assert_eq!(monitor.status(t0 + Duration::from_secs(22)), None);
+        assert_eq!(
+            monitor.status(t0 + Duration::from_secs(23)),
+            Some(CaptureStatus::WaitingForCaptions)
+        );
+        assert_eq!(
+            format_capture_status(CaptureStatus::WaitingForCaptions, "Headphones"),
+            "Hearing audio, waiting for captions"
+        );
+
+        // A 5 s silence gap switches back to WaitingForAudio and resets the 10 s loud clock on resume.
+        assert_eq!(
+            monitor.status(t0 + Duration::from_secs(28)),
+            Some(CaptureStatus::WaitingForAudio)
+        );
+        for sec in 29..=38 {
+            assert!(monitor.on_audio(t0 + Duration::from_secs(sec), -20.0, true));
+        }
+        assert_eq!(monitor.status(t0 + Duration::from_secs(38)), None);
+        assert!(monitor.on_audio(t0 + Duration::from_secs(39), -20.0, true));
+        assert_eq!(
+            monitor.status(t0 + Duration::from_secs(39)),
+            Some(CaptureStatus::WaitingForCaptions)
+        );
     }
 }
