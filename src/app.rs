@@ -16,7 +16,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use crate::audio::{self, BYTES_PER_SECOND, CHUNK_BYTES, Chunk, Recorder};
 use crate::captions::{self, Captions};
 use crate::config::{self, Config, LIVE_CAPTIONS_SUPPORTED, Overlay};
-use crate::history::{self, History, Transcript};
+use crate::history::{self, History, SaveAudio, Transcript};
 use crate::hotkeys::{HotkeyEvent, Hotkeys, Shortcut};
 use crate::os_window::{self, PhysicalRect};
 use crate::pill::{self, Pill, State};
@@ -37,6 +37,10 @@ const CAPTIONS_WARNING_BEFORE: Duration = Duration::from_secs(60);
 const CAPTIONS_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTIONS_AUDIBLE_LEVEL: f32 = 0.05;
 const MAX_LOOPBACK_RETRIES: u8 = 3;
+/// Failed recordings shorter than 200 ms are accidental taps and skip History.
+const MIN_FAILED_AUDIO_BYTES: usize = CHUNK_BYTES * 2;
+/// Empty results from a hold this long are kept for Retry even when no speech was detected.
+const MIN_KEPT_EMPTY_BYTES: usize = BYTES_PER_SECOND;
 
 pub enum Event {
     Hotkey(HotkeyEvent),
@@ -630,9 +634,14 @@ impl Controller {
     }
 
     fn retry(&mut self, recording: &[u8], job: Job, cx: &mut App) {
-        let Some((provider, request)) = self.request(cx) else {
+        let Some((provider, mut request)) = self.request(cx) else {
             return;
         };
+        // The recording is complete, so send it whole: a live model would replay it as a stream
+        // and need interim text or a speech-level match before trusting the result.
+        if let Some(batch) = provider.models().iter().find(|m| !m.live) {
+            request.model = batch.id;
+        }
         let job_id = self.allocate_job_id();
         let (chunks, audio) = mpsc::unbounded_channel();
         for chunk in recording.chunks(CHUNK_BYTES) {
@@ -725,13 +734,22 @@ impl Controller {
             reason = "recordings are far below 2^52 bytes"
         )]
         let seconds = outcome.audio.len() as f64 / BYTES_PER_SECOND as f64;
-        let result = match classify_outcome(outcome.result, &outcome.audio) {
+        // Loudest 100 ms, so an empty result can be told apart from a mic that's too quiet.
+        let peak_level = outcome
+            .audio
+            .chunks(CHUNK_BYTES)
+            .map(audio::level)
+            .fold(0., f32::max);
+        let config = cx.global::<Config>();
+        let keeps_failed_audio = config.keep_history && config.save_audio != SaveAudio::Never;
+        let result = match classify_outcome(outcome.result, &outcome.audio, keeps_failed_audio) {
             ClassifiedOutcome::SilentEmpty => {
                 tracing::info!(
                     job_id,
                     kind = ?job.kind,
                     empty = true,
                     audio_secs = seconds,
+                    peak_level,
                     elapsed_ms,
                     "job ended"
                 );
@@ -745,7 +763,10 @@ impl Controller {
             Err((_, msg)) => Transcript::Failed(msg.clone()),
         };
         let retryable_id = match job.kind {
-            Job::Dictation => history::record(cx, transcript, &outcome.audio, seconds),
+            Job::Dictation if result.is_ok() || should_record_failed_dictation(&outcome.audio) => {
+                history::record(cx, transcript, &outcome.audio, seconds)
+            }
+            Job::Dictation => None,
             Job::RetryEntry(id) => {
                 history::retried(cx, id, transcript);
                 Some(id)
@@ -782,6 +803,7 @@ impl Controller {
                     kind = ?job.kind,
                     category,
                     audio_secs = seconds,
+                    peak_level,
                     elapsed_ms,
                     saved_audio = has_saved_audio,
                     "transcription failed"
@@ -1494,6 +1516,10 @@ fn append_transcript(target: &mut String, segment: &str) {
     target.push_str(segment);
 }
 
+fn should_record_failed_dictation(audio: &[u8]) -> bool {
+    audio.len() >= MIN_FAILED_AUDIO_BYTES
+}
+
 /// Returns the replacement stop reason if `incoming` outranks `existing` while draining.
 fn upgrade_stop_reason(
     existing: CaptionsStopReason,
@@ -1538,12 +1564,19 @@ enum ClassifiedOutcome {
     },
 }
 
-/// Keeps an empty transcription as a retryable failure when the recording actually held speech,
-/// while letting silent accidental taps pass without polluting History.
-fn classify_outcome(result: Result<String, provider::Error>, audio: &[u8]) -> ClassifiedOutcome {
+/// Keeps an empty transcription as a retryable failure when the recording held speech, or lasted a
+/// second or more and will be saved, so a voice the speech check missed (say, under a loud fan) is
+/// never lost. Silent taps, and silent holds whose recording wouldn't be kept for Retry, pass
+/// without polluting History.
+fn classify_outcome(
+    result: Result<String, provider::Error>,
+    audio: &[u8],
+    keeps_failed_audio: bool,
+) -> ClassifiedOutcome {
     match result {
         Ok(text) if text.trim().is_empty() => {
-            if audio::has_speech(audio) {
+            let long_enough = keeps_failed_audio && audio.len() >= MIN_KEPT_EMPTY_BYTES;
+            if long_enough || audio::has_speech(audio) {
                 ClassifiedOutcome::Failed {
                     category: "empty",
                     message: "Didn't catch anything".into(),
@@ -1603,7 +1636,8 @@ mod tests {
     use super::{
         ActiveCaptionConfig, ActiveJob, CaptionsStopReason, ClassifiedOutcome, Job,
         apply_session_limit, classify_outcome, format_elapsed, join_transcript,
-        paste_error_message, should_show_interim, take_if_ended, upgrade_stop_reason,
+        paste_error_message, should_record_failed_dictation, should_show_interim, take_if_ended,
+        upgrade_stop_reason,
     };
     use crate::audio::{BYTES_PER_SECOND, CHUNK_BYTES};
     use crate::config::Config;
@@ -1680,23 +1714,36 @@ mod tests {
 
     #[test]
     fn empty_transcript_with_speech_becomes_retryable_failure() {
-        let silent = vec![0u8; BYTES_PER_SECOND];
+        let empty_failure = ClassifiedOutcome::Failed {
+            category: "empty",
+            message: "Didn't catch anything".into(),
+        };
+        let tap = vec![0u8; BYTES_PER_SECOND / 2];
         assert_eq!(
-            classify_outcome(Ok(String::new()), &silent),
+            classify_outcome(Ok(String::new()), &tap, true),
+            ClassifiedOutcome::SilentEmpty
+        );
+        // A second or more is kept for Retry even when the speech check heard nothing...
+        let long_hold = vec![0u8; BYTES_PER_SECOND];
+        assert_eq!(
+            classify_outcome(Ok(String::new()), &long_hold, true),
+            empty_failure
+        );
+        // ...unless its recording wouldn't be saved, which would leave an entry with no Retry.
+        assert_eq!(
+            classify_outcome(Ok(String::new()), &long_hold, false),
             ClassifiedOutcome::SilentEmpty
         );
 
+        // Short, but with speech above the quiet start.
         let loud_sample = 6_000_i16.to_le_bytes();
-        let mut audible = Vec::with_capacity(CHUNK_BYTES * 3);
+        let mut audible = vec![0u8; CHUNK_BYTES];
         for _ in 0..(CHUNK_BYTES * 3 / 2) {
             audible.extend_from_slice(&loud_sample);
         }
         assert_eq!(
-            classify_outcome(Ok("   ".into()), &audible),
-            ClassifiedOutcome::Failed {
-                category: "empty",
-                message: "Didn't catch anything".into(),
-            }
+            classify_outcome(Ok("   ".into()), &audible, false),
+            empty_failure
         );
     }
 
@@ -1751,5 +1798,11 @@ mod tests {
             upgrade_stop_reason(CaptionsStopReason::User, CaptionsStopReason::Restart),
             None
         );
+    }
+
+    #[test]
+    fn short_failed_taps_skip_history_while_longer_recordings_are_kept() {
+        assert!(!should_record_failed_dictation(&vec![0u8; CHUNK_BYTES]));
+        assert!(should_record_failed_dictation(&vec![0u8; CHUNK_BYTES * 2]));
     }
 }

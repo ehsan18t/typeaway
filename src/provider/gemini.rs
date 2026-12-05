@@ -1073,7 +1073,8 @@ impl CaptionState {
         self.socket_final.clear();
         self.last_emitted.0.clear();
         self.last_emitted.1.clear();
-        self.speech = audio::SpeechDetector::default();
+        // `speech` carries over: it's the same system audio, and a fresh connection that starts
+        // mid-sentence has no quiet moment of its own to measure speech against.
         match &mut self.mode {
             StreamMode::Transcribe { heard_interim } => *heard_interim = false,
             StreamMode::Translate { turn_boundary } => *turn_boundary = false,
@@ -2152,12 +2153,15 @@ mod tests {
 
     type ServerWs = tokio_tungstenite::WebSocketStream<TcpStream>;
 
+    /// 100 ms of "speech" tagged for ordering checks. Every third chunk is a quiet breath so the
+    /// speech check sees a voice rising above its floor, as it does with a real one.
     fn audible_chunk(tag: u16) -> Vec<u8> {
+        let amplitude: i16 = if tag.is_multiple_of(3) { 300 } else { 6_000 };
         let mut chunk = vec![0u8; crate::audio::CHUNK_BYTES];
-        chunk[..2].copy_from_slice(&tag.to_le_bytes());
-        for sample in chunk[2..].as_chunks_mut::<2>().0 {
-            *sample = 6_000_i16.to_le_bytes();
+        for sample in chunk.as_chunks_mut::<2>().0 {
+            *sample = amplitude.to_le_bytes();
         }
+        chunk[..2].copy_from_slice(&tag.to_le_bytes());
         chunk
     }
 
@@ -2578,8 +2582,9 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut ws1, _) = accept_ws(&listener).await;
-            let _c1 = recv_json(&mut ws1).await;
-            let _c2 = recv_json(&mut ws1).await;
+            for _ in 0..3 {
+                recv_json(&mut ws1).await;
+            }
             ws1.send(Message::text(final_text("Before drop.")))
                 .await
                 .expect("before drop");
@@ -2608,6 +2613,8 @@ mod tests {
                 vocabulary: Vec::new(),
             },
         };
+        // A quiet breath first, then speech, so the first socket's final text counts.
+        tx.send(audible_chunk(3)).expect("initial quiet chunk");
         tx.send(audible_chunk(1)).expect("initial chunk 1");
         tx.send(audible_chunk(2)).expect("initial chunk 2");
         let client = tokio::spawn(async move {

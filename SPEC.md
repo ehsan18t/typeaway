@@ -137,8 +137,21 @@ Details that shape the design:
   transcript, with no interim transcript before it. However, short real dictations (≤ ~1.4 s) can
   also finish before Gemini sends its first interim text, so a SMART final transcript is accepted
   whenever **either** interim text arrived **or** the recording contains speech (`audio::has_speech`,
-  at least ~200 ms above the speech volume threshold). Live captions in SMART mode reuse the same
-  check so short meeting remarks aren't dropped.
+  at least ~200 ms that is both above level 0.08, about -46 dBFS, and 0.10, about 5 dB, above the
+  recording's background, its quietest tenth of 100 ms windows). Measuring against the
+  recording's own floor keeps a fan from counting as speech: with simulated fan noise mixed into
+  real quiet-laptop-mic dictations, a fixed 0.08 counted every silent hold as speech from a
+  -45 dBFS fan up, while floor + 0.10 counted none. The floor is the quietest tenth rather than the
+  single quietest window because one 100 ms dropout to silence (Bluetooth, noise suppression)
+  made a minimum-based floor count every silent hold under a fan as speech again; the tenth-based
+  floor still counted none, and found 96% of speech with no fan, 87–93% under a -45 dBFS fan and
+  71–76% under a -42 dBFS one. An empty result is kept as "Didn't catch anything" with Retry
+  whenever the check found speech, or the hold lasted a second or more and History will save its
+  recording, so speech the check misses is never lost; silent taps, and silent holds whose
+  recording wouldn't be kept, are dropped. Retrying a saved recording always uses the batch
+  transcribe model, which needs neither check. Live captions in SMART mode reuse the same check, measured across the whole
+  session rather than per connection, so a connection that opens mid-sentence after a rollover or
+  reconnect still has a quiet moment to compare against.
 - **Inline payload limit:** Gemini `generateContent` accepts up to 100 MB inline payloads, so a
   10-minute 16 kHz mono WAV (~19 MB, ~26 MB base64) fits inline without a separate file upload.
 - **Sequential WebSocket rollover (>10 min live captions):** `gemini-3.5-transcribe-live` caps each

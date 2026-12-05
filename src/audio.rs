@@ -106,35 +106,70 @@ pub fn level(chunk: &[u8]) -> f32 {
     ((db + 50.) / 50.).clamp(0., 1.)
 }
 
-/// Loudness above typical room noise (~-40 dBFS) that counts as speech.
-const SPEECH_LEVEL: f32 = 0.20;
-/// About 200 ms of audible PCM, long enough to ignore key clicks and accidental taps.
-const MIN_SPEECH_BYTES: usize = CHUNK_BYTES * 2;
+// Levels are counted in steps of 0.01 (`level` × 100).
+/// Never speech below level 0.08, about -46 dBFS, however quiet the room.
+const SPEECH_LEVEL_STEP: usize = 8;
+/// Speech must stand 0.10 (about 5 dB) above the recording's background level. A fan's steady
+/// noise sets that floor, so it never counts as speech on its own, while a quiet laptop mic's
+/// voice (0.10-0.30 over a room below 0.01) still does.
+const SPEECH_ABOVE_FLOOR_STEPS: usize = 10;
+/// About 200 ms of speech, long enough to ignore key clicks and accidental taps.
+const MIN_SPEECH_WINDOWS: u32 = 2;
 
-/// Tracks whether streamed 16 kHz mono PCM contains enough audible speech to trust a transcript.
-#[derive(Default)]
+/// Tracks whether streamed 16 kHz mono PCM holds speech, judged against its own background noise.
 pub struct SpeechDetector {
-    audible_bytes: usize,
+    /// How many 100 ms windows fell at each level, in steps of 0.01, so memory and work per chunk
+    /// stay fixed however long the stream runs.
+    counts: [u32; 101],
+    /// Once found, speech stays found: speech already heard doesn't stop counting.
+    found: bool,
+}
+
+impl Default for SpeechDetector {
+    fn default() -> Self {
+        Self {
+            counts: [0; 101],
+            found: false,
+        }
+    }
 }
 
 impl SpeechDetector {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "levels are 0..=1, so steps are 0..=100"
+    )]
     pub fn push(&mut self, chunk: &[u8]) {
-        if self.detected() {
+        if self.found {
             return;
         }
         // Inspect in 100 ms windows so a short remark inside a larger chunk isn't averaged out.
         for window in chunk.chunks(CHUNK_BYTES) {
-            if level(window) >= SPEECH_LEVEL {
-                self.audible_bytes = self.audible_bytes.saturating_add(window.len());
-                if self.detected() {
-                    return;
-                }
-            }
+            self.counts[(level(window) * 100.) as usize] += 1;
         }
+        // The background is the quietest tenth of the windows, never the single quietest one: a
+        // Bluetooth or noise-suppression dropout to near silence would otherwise make a fan look
+        // like speech.
+        let total: u32 = self.counts.iter().sum();
+        let rank = total / 10 + 1;
+        let mut seen = 0;
+        let floor_step = self
+            .counts
+            .iter()
+            .position(|&count| {
+                seen += count;
+                seen >= rank
+            })
+            .unwrap_or(0);
+        let first = (floor_step + SPEECH_ABOVE_FLOOR_STEPS)
+            .max(SPEECH_LEVEL_STEP)
+            .min(self.counts.len());
+        self.found = self.counts[first..].iter().sum::<u32>() >= MIN_SPEECH_WINDOWS;
     }
 
     pub fn detected(&self) -> bool {
-        self.audible_bytes >= MIN_SPEECH_BYTES
+        self.found
     }
 }
 
@@ -656,11 +691,26 @@ mod tests {
         // A single 100 ms click or tap isn't enough to count as speech.
         let tap = to_pcm(&sine_wave(16_000, 1_600, 440., 0.1));
         assert!(!has_speech(&tap));
-        // 300 ms of quiet voice (~-30 dBFS) surrounded by silence counts as speech.
+        // Room hiss below -50 dBFS isn't speech, however long it lasts.
+        let hiss = to_pcm(&sine_wave(16_000, 16_000, 440., 0.004));
+        assert!(!has_speech(&hiss));
+        // 300 ms of voice from a quiet laptop mic (~-44 dBFS, level ~0.12) counts as speech.
         let mut short = vec![0u8; CHUNK_BYTES * 5];
-        short.extend_from_slice(&to_pcm(&sine_wave(16_000, 4_800, 440., 0.045)));
+        short.extend_from_slice(&to_pcm(&sine_wave(16_000, 4_800, 440., 0.009)));
         short.extend_from_slice(&vec![0u8; CHUNK_BYTES * 5]);
         assert!(has_speech(&short));
+
+        // A steady fan (~-42 dBFS, level ~0.16) is the floor, not speech, however long it runs...
+        let fan = to_pcm(&sine_wave(16_000, 32_000, 120., 0.0112));
+        assert!(!has_speech(&fan));
+        // A 100 ms dropout to silence (Bluetooth, noise suppression) doesn't lower the floor.
+        let mut fan_with_dropout = fan.clone();
+        fan_with_dropout[..CHUNK_BYTES].fill(0);
+        assert!(!has_speech(&fan_with_dropout));
+        // ...while a voice clearly above it (~-34 dBFS) still counts.
+        let mut over_fan = fan.clone();
+        over_fan.extend_from_slice(&to_pcm(&sine_wave(16_000, 3_200, 440., 0.03)));
+        assert!(has_speech(&over_fan));
 
         // Streaming chunk by chunk agrees with whole-buffer inspection.
         let mut detector = SpeechDetector::default();
