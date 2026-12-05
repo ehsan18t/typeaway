@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod autostart;
 mod captions;
+mod choice;
 mod config;
 mod history;
 mod hotkeys;

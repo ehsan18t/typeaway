@@ -1,5 +1,9 @@
 //! Built-in BCP-47 language lists for transcription and live translation pickers.
 
+use std::iter;
+
+use gpui_kit::SharedString;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Language {
     pub code: &'static str,
@@ -218,11 +222,51 @@ pub fn translate_name(code: &str) -> Option<&'static str> {
         .map(|language| language.name)
 }
 
+/// The dictation language choices as `(code, name)`: Auto-detect (`""`) first, then the
+/// catalog, then any saved code the catalog lacks (say, from an older config) so it isn't dropped.
+pub fn dictation_choices(saved: &[String]) -> Vec<(SharedString, SharedString)> {
+    let unknown = saved
+        .iter()
+        .filter(|code| !code.is_empty() && name(code).is_none());
+    iter::once(("".into(), "Auto-detect".into()))
+        .chain(ALL.iter().map(|l| (l.code.into(), l.name.into())))
+        .chain(unknown.map(|code| (code.clone().into(), code.clone().into())))
+        .collect()
+}
+
+/// The caption translation choices as `(code, name)`: Off (`""`) first, then the catalog, then
+/// the saved code if the catalog lacks it.
+pub fn translate_choices(saved: Option<&str>) -> Vec<(SharedString, SharedString)> {
+    let unknown = saved.filter(|code| !code.is_empty() && translate_name(code).is_none());
+    iter::once(("".into(), "Off (original language)".into()))
+        .chain(
+            TRANSLATE_TARGETS
+                .iter()
+                .map(|l| (l.code.into(), l.name.into())),
+        )
+        .chain(unknown.map(|code| (code.to_owned().into(), code.to_owned().into())))
+        .collect()
+}
+
+/// Of `choices`, the `recent` ones, newest first.
+pub fn recent_choices(
+    choices: &[(SharedString, SharedString)],
+    recent: &[String],
+) -> Vec<(SharedString, SharedString)> {
+    recent
+        .iter()
+        .filter_map(|code| choices.iter().find(|(c, _)| c == code).cloned())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
-    use super::{ALL, Language, QUICK_TRANSLATE, TRANSLATE_TARGETS, name, translate_name};
+    use super::{
+        ALL, Language, QUICK_TRANSLATE, TRANSLATE_TARGETS, dictation_choices, name, recent_choices,
+        translate_name,
+    };
 
     fn assert_valid_sorted_list(list: &[Language]) {
         let mut codes = HashSet::new();
@@ -289,5 +333,20 @@ mod tests {
         assert_eq!(translate_name("zh-hans"), Some("Chinese (Simplified)"));
         assert_eq!(translate_name("PT-br"), Some("Portuguese (Brazil)"));
         assert_eq!(translate_name("xx"), None);
+    }
+
+    #[test]
+    fn choices_keep_unknown_saved_codes_and_recents_keep_their_order() {
+        let choices = dictation_choices(&["en".into(), "bn-BD".into()]);
+        assert_eq!(choices[0], ("".into(), "Auto-detect".into()));
+        assert!(choices.iter().any(|(code, _)| code == "en"));
+        assert_eq!(
+            choices.iter().filter(|(code, _)| code == "bn-BD").count(),
+            1
+        );
+
+        let recent = recent_choices(&choices, &["bn-BD".into(), "gone".into(), String::new()]);
+        let codes: Vec<_> = recent.iter().map(|(code, _)| code.as_ref()).collect();
+        assert_eq!(codes, ["bn-BD", ""]);
     }
 }

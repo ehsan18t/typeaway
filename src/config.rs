@@ -189,6 +189,10 @@ pub struct Config {
     pub free_tier: bool,
     /// Target language code for translated live captions, or `None` for original language.
     pub captions_translate_to: Option<String>,
+    /// The dictation languages picked lately, newest first; `""` is Auto-detect.
+    pub recent_languages: Vec<String>,
+    /// The caption translations picked lately, newest first; `""` is Off.
+    pub recent_translations: Vec<String>,
     /// Translation model id, or empty for the provider's default.
     pub translate_model: String,
     pub captions_max_duration: CaptionsMaxDuration,
@@ -229,6 +233,8 @@ impl Default for Config {
             vocabulary: String::new(),
             free_tier: true,
             captions_translate_to: None,
+            recent_languages: Vec::new(),
+            recent_translations: Vec::new(),
             translate_model: String::new(),
             captions_max_duration: CaptionsMaxDuration::default(),
             captions_silence_timeout: SilenceTimeout::default(),
@@ -250,6 +256,23 @@ impl Default for Config {
 impl Global for Config {}
 
 impl Config {
+    /// Sets the dictation languages, remembering the ones just added as recent picks.
+    pub fn set_languages(&mut self, languages: Vec<String>) {
+        if languages.is_empty() {
+            remember(&mut self.recent_languages, "");
+        }
+        for code in languages.iter().filter(|c| !self.languages.contains(c)) {
+            remember(&mut self.recent_languages, code);
+        }
+        self.languages = languages;
+    }
+
+    /// Sets the caption translation, remembering it as a recent pick.
+    pub fn set_translate_to(&mut self, to: Option<String>) {
+        remember(&mut self.recent_translations, to.as_deref().unwrap_or(""));
+        self.captions_translate_to = to;
+    }
+
     pub fn load_or_recover() -> Result<(Self, Option<String>), Error> {
         Self::load_or_recover_from(&path()?)
     }
@@ -281,6 +304,20 @@ impl Config {
             .captions_translate_to
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        // Recent picks start with what's picked already, so the lists show them from the start.
+        if config.recent_languages.is_empty() {
+            config.recent_languages = config
+                .languages
+                .iter()
+                .take(RECENT_PICKS)
+                .cloned()
+                .collect();
+        }
+        if config.recent_translations.is_empty()
+            && let Some(to) = &config.captions_translate_to
+        {
+            config.recent_translations.push(to.clone());
+        }
         Ok(config)
     }
 
@@ -352,6 +389,15 @@ impl Config {
 }
 
 /// Applies `change` to the global config and writes it to disk.
+/// How many recent picks the language lists show above the rest.
+const RECENT_PICKS: usize = 5;
+
+fn remember(recent: &mut Vec<String>, code: &str) {
+    recent.retain(|c| c != code);
+    recent.insert(0, code.to_owned());
+    recent.truncate(RECENT_PICKS);
+}
+
 pub fn update(cx: &mut App, change: impl FnOnce(&mut Config)) {
     cx.update_global::<Config, _>(|config, _| {
         change(config);
@@ -384,6 +430,34 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("typeaway-config-test-{name}"));
         fs::remove_dir_all(&dir).ok();
         dir
+    }
+
+    #[test]
+    fn recent_picks_keep_the_newest_few_once_each() {
+        let mut config = Config::default();
+        config.set_languages(vec!["en-US".into()]);
+        config.set_languages(vec!["en-US".into(), "bn-BD".into()]);
+        config.set_languages(Vec::new());
+        config.set_languages(vec!["en-US".into()]);
+        assert_eq!(config.recent_languages, ["en-US", "", "bn-BD"]);
+
+        for code in ["a", "b", "c", "d", "e", "f"] {
+            config.set_translate_to(Some(code.into()));
+        }
+        config.set_translate_to(None);
+        assert_eq!(config.recent_translations, ["", "f", "e", "d", "c"]);
+    }
+
+    #[test]
+    fn recent_picks_start_with_the_current_ones() {
+        let config = Config::parse(
+            "languages = [\"bn-BD\", \"en-US\"]
+captions_translate_to = \"ar\"
+",
+        )
+        .expect("parses");
+        assert_eq!(config.recent_languages, ["bn-BD", "en-US"]);
+        assert_eq!(config.recent_translations, ["ar"]);
     }
 
     #[test]

@@ -1417,7 +1417,7 @@ impl Controller {
             Some(Action::Microphone(id)) => config::update(cx, |c| c.microphone = id),
             Some(Action::Model(id)) => config::update(cx, |c| c.model = id.into()),
             Some(Action::CaptionsTranslate(target)) => {
-                config::update(cx, |c| c.captions_translate_to = target);
+                config::update(cx, |c| c.set_translate_to(target));
             }
             Some(Action::FreeTier) => config::update(cx, |c| c.free_tier = !c.free_tier),
             None => {}

@@ -4,23 +4,34 @@
 
 use std::iter;
 
+use gpui_kit::component::list::{List as ListView, ListDelegate, ListEvent, ListState};
+use gpui_kit::component::searchable_list::{
+    SearchableGroup, SearchableListItem as _, SearchableListItemElement,
+};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
-    Render, SharedString, Size, Stateful, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
-    point, px, size,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, ElementId, Entity,
+    FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, Pixels, Render, SharedString, Size, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point,
+    px, size,
 };
 
 use crate::app::{CaptionsActive, Event, Events};
+use crate::choice::{Choice, language_values, recent_first, resolve_language_selection};
 use crate::config::{self, Config, LIVE_CAPTIONS_SUPPORTED};
-use crate::{os_window, tray};
+use crate::{languages, os_window};
 
 const MENU_WIDTH: Pixels = px(220.);
+/// A language list is this wide, its search box above the languages.
+const LANGUAGES_WIDTH: Pixels = px(260.);
+const SEARCH: Pixels = px(36.);
 /// A list is as wide as its longest option, within these; a longer one is cut short.
 const LIST_MIN_WIDTH: Pixels = px(160.);
 const LIST_MAX_WIDTH: Pixels = px(340.);
@@ -36,6 +47,7 @@ const MOST_ROWS: usize = 8;
 enum List {
     Microphones,
     Models,
+    Languages,
     Translate,
 }
 
@@ -53,8 +65,13 @@ impl List {
         match self {
             Self::Microphones => microphone,
             Self::Models => microphone + ROW,
-            Self::Translate => microphone + ROW * 2.,
+            Self::Languages => microphone + ROW * 2.,
+            Self::Translate => microphone + ROW * 3.,
         }
+    }
+
+    fn searchable(self) -> bool {
+        matches!(self, Self::Languages | Self::Translate)
     }
 }
 
@@ -64,6 +81,8 @@ pub struct TrayMenu {
     open: Option<List>,
     /// `(id, name)` pairs, the system default first.
     microphones: Vec<(String, String)>,
+    /// The open language list, drawn like a Settings select box's.
+    languages: Entity<ListState<LanguageList>>,
     focus: FocusHandle,
 }
 
@@ -109,9 +128,14 @@ pub fn show(
                 }
             })
             .detach();
+            let languages =
+                cx.new(|cx| ListState::new(LanguageList::default(), window, cx).searchable(true));
+            cx.subscribe_in(&languages, window, TrayMenu::on_language_event)
+                .detach();
             let mut menu = TrayMenu {
                 open: None,
                 microphones,
+                languages,
                 focus: cx.focus_handle(),
             };
             menu.reveal(window, cx);
@@ -122,7 +146,7 @@ pub fn show(
 
 impl TrayMenu {
     fn reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open = None;
+        self.set_open(None, window, cx);
         let area = self.area(cx);
         // Resizing moves the window while GPUI is busy, which it can't handle, so only when needed.
         if window.bounds().size != area {
@@ -132,33 +156,196 @@ impl TrayMenu {
         os_window::show(window);
         window.activate_window();
         self.focus.focus(window, cx);
-        cx.notify();
     }
 
     /// Room for the menu at the bottom left and the taller list on its right.
     fn area(&self, cx: &App) -> Size<Pixels> {
-        let mut tallest = list_height(self.microphones.len()).max(list_height(models(cx)));
-        if LIVE_CAPTIONS_SUPPORTED {
-            tallest = tallest.max(list_height(translate_count(cx)));
-        }
+        let tallest = list_height(self.microphones.len())
+            .max(list_height(models(cx)))
+            .max(searchable_height());
         size(
             LIST_MAX_WIDTH + GAP + MENU_WIDTH,
             menu_height().max(tallest),
         )
     }
 
-    fn set_open(&mut self, open: Option<List>, cx: &mut Context<Self>) {
-        if self.open != open {
-            self.open = open;
-            cx.notify();
+    /// Opens `open` beside the menu, a language list with an empty search box to type into.
+    fn set_open(&mut self, open: Option<List>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open == open {
+            return;
+        }
+        self.open = open;
+        let config = cx.global::<Config>();
+        let (all, recent, ticked) = match open {
+            Some(List::Languages) => (
+                languages::dictation_choices(&config.languages),
+                config.recent_languages.clone(),
+                language_values(&config.languages),
+            ),
+            Some(List::Translate) => {
+                let current = config.captions_translate_to.as_deref();
+                (
+                    languages::translate_choices(current),
+                    config.recent_translations.clone(),
+                    vec![current.unwrap_or_default().to_owned().into()],
+                )
+            }
+            _ => {
+                self.focus.focus(window, cx);
+                cx.notify();
+                return;
+            }
+        };
+        self.languages.update(cx, |list, cx| {
+            let delegate = list.delegate_mut();
+            delegate.groups = recent_first(&all, &recent);
+            delegate.ticked = ticked;
+            list.set_selected_index(None, window, cx);
+            list.set_query("", window, cx);
+            list.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Ticks or unticks a dictation language, keeping the list open to pick more; switches the
+    /// caption translation and closes the menu. Esc closes it too.
+    fn on_language_event(
+        &mut self,
+        list: &Entity<ListState<LanguageList>>,
+        event: &ListEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ListEvent::Confirm(ix) => {
+                let Some(code) = list
+                    .read(cx)
+                    .delegate()
+                    .choice(*ix)
+                    .map(|c| c.value.to_string())
+                else {
+                    return;
+                };
+                match self.open {
+                    Some(List::Languages) => {
+                        let previous = cx.global::<Config>().languages.clone();
+                        let mut next = language_values(&previous);
+                        match next.iter().position(|value| *value == code) {
+                            Some(at) => _ = next.remove(at),
+                            None => next.push(code.into()),
+                        }
+                        let languages = resolve_language_selection(&previous, &next);
+                        let ticked = language_values(&languages);
+                        config::update(cx, |c| c.set_languages(languages));
+                        list.update(cx, |list, cx| {
+                            list.delegate_mut().ticked = ticked;
+                            cx.notify();
+                        });
+                    }
+                    Some(List::Translate) => {
+                        os_window::hide(window);
+                        let to = (!code.is_empty()).then_some(code);
+                        config::update(cx, |c| c.set_translate_to(to));
+                    }
+                    _ => {}
+                }
+            }
+            ListEvent::Cancel => os_window::hide(window),
+            ListEvent::Select(_) => {}
         }
     }
 }
 
-/// Open, (Live captions, Click-through captions), Microphone, Model, (Translate), Free tier and
-/// Quit, with two dividers.
+/// A language list's rows: the recent picks above every language, narrowed by the search.
+#[derive(Default)]
+struct LanguageList {
+    groups: Vec<SearchableGroup<Choice>>,
+    /// `groups` narrowed to the search.
+    shown: Vec<SearchableGroup<Choice>>,
+    ticked: Vec<SharedString>,
+    query: SharedString,
+}
+
+impl LanguageList {
+    fn choice(&self, ix: IndexPath) -> Option<&Choice> {
+        self.shown.get(ix.section)?.items.get(ix.row)
+    }
+}
+
+impl ListDelegate for LanguageList {
+    type Item = SearchableListItemElement;
+
+    fn perform_search(
+        &mut self,
+        query: &str,
+        _: &mut Window,
+        _: &mut Context<ListState<Self>>,
+    ) -> Task<()> {
+        self.query = query.trim().to_owned().into();
+        self.shown = self
+            .groups
+            .iter()
+            .map(|group| {
+                let matches = group.items.iter().filter(|c| c.matches(&self.query));
+                SearchableGroup::new(group.title.clone()).items(matches.cloned())
+            })
+            .collect();
+        Task::ready(())
+    }
+
+    fn sections_count(&self, _: &App) -> usize {
+        self.shown.len()
+    }
+
+    fn items_count(&self, section: usize, _: &App) -> usize {
+        self.shown.get(section).map_or(0, |group| group.items.len())
+    }
+
+    fn render_section_header(
+        &mut self,
+        section: usize,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Option<impl IntoElement> {
+        let group = self.shown.get(section)?;
+        Some(
+            div()
+                .py_0p5()
+                .px_2()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(group.title.clone()),
+        )
+    }
+
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Option<Self::Item> {
+        let choice = self.choice(ix)?;
+        let label = choice.render_highlighted(&self.query, window, cx);
+        Some(
+            SearchableListItemElement::new(ix.row)
+                .checked(self.ticked.contains(&choice.value))
+                .child(div().min_w_0().truncate().child(label)),
+        )
+    }
+
+    fn set_selected_index(
+        &mut self,
+        _: Option<IndexPath>,
+        _: &mut Window,
+        _: &mut Context<ListState<Self>>,
+    ) {
+    }
+}
+
+/// Open, (Live captions, Click-through captions), Microphone, Model, Language, (Translate), Free
+/// tier and Quit, with two dividers.
 fn menu_height() -> Pixels {
-    let rows = if LIVE_CAPTIONS_SUPPORTED { 8. } else { 5. };
+    let rows = if LIVE_CAPTIONS_SUPPORTED { 9. } else { 6. };
     PADDING * 2. + ROW * rows + DIVIDER * 2.
 }
 
@@ -168,12 +355,13 @@ fn list_height(options: usize) -> Pixels {
     PADDING * 2. + ROW * rows
 }
 
-fn models(cx: &App) -> usize {
-    cx.global::<Config>().provider().models().len()
+/// A language list's height: its search box, and as many rows as the longest other list.
+fn searchable_height() -> Pixels {
+    list_height(MOST_ROWS) + SEARCH
 }
 
-fn translate_count(cx: &App) -> usize {
-    tray::translate_choices(cx.global::<Config>().captions_translate_to.as_deref()).len()
+fn models(cx: &App) -> usize {
+    cx.global::<Config>().provider().models().len()
 }
 
 impl Render for TrayMenu {
@@ -188,12 +376,11 @@ impl Render for TrayMenu {
             .h(menu_height())
             .children(self.menu(&view, cx));
         let list = self.open.map(|open| {
-            let options = match open {
-                List::Microphones => self.microphones.len(),
-                List::Models => models(cx),
-                List::Translate => translate_count(cx),
+            let list_height = match open {
+                List::Microphones => list_height(self.microphones.len()),
+                List::Models => list_height(models(cx)),
+                List::Languages | List::Translate => searchable_height(),
             };
-            let list_height = list_height(options);
             // Level with its row, like a system submenu, unless that runs off the bottom.
             let top = (height - menu_height() + open.row_top() - PADDING)
                 .min(height - list_height)
@@ -201,22 +388,31 @@ impl Render for TrayMenu {
             let scroll_id = match open {
                 List::Microphones => "options-microphones",
                 List::Models => "options-models",
+                List::Languages => "options-languages",
                 List::Translate => "options-translate",
             };
             panel(cx)
                 .absolute()
                 .left(MENU_WIDTH + GAP)
                 .top(top)
-                .min_w(LIST_MIN_WIDTH)
-                .max_w(LIST_MAX_WIDTH)
                 .h(list_height)
-                .child(
-                    div()
-                        .id(scroll_id)
-                        .h_full()
-                        .overflow_y_scroll()
-                        .children(self.options(open, cx)),
-                )
+                .map(|this| {
+                    if open.searchable() {
+                        this.p_0().w(LANGUAGES_WIDTH).child(
+                            ListView::new(&self.languages)
+                                .search_placeholder("Search languages…")
+                                .p_1(),
+                        )
+                    } else {
+                        this.min_w(LIST_MIN_WIDTH).max_w(LIST_MAX_WIDTH).child(
+                            div()
+                                .id(scroll_id)
+                                .h_full()
+                                .overflow_y_scroll()
+                                .children(self.options(open, cx)),
+                        )
+                    }
+                })
         });
         div()
             .track_focus(&self.focus)
@@ -254,13 +450,13 @@ impl TrayMenu {
                 .when(list.is_some() && self.open == list, |this| {
                     this.bg(cx.theme().list_hover)
                 })
-                .on_hover(move |&hovered, _, cx| {
+                .on_hover(move |&hovered, window, cx| {
                     if hovered {
-                        let _ = hover.update(cx, |menu, cx| menu.set_open(list, cx));
+                        let _ = hover.update(cx, |menu, cx| menu.set_open(list, window, cx));
                     }
                 })
-                .on_click(move |_, _, cx| {
-                    let _ = click.update(cx, |menu, cx| menu.set_open(list, cx));
+                .on_click(move |_, window, cx| {
+                    let _ = click.update(cx, |menu, cx| menu.set_open(list, window, cx));
                 })
         };
         let captions_active = cx.global::<CaptionsActive>().0;
@@ -299,6 +495,7 @@ impl TrayMenu {
         }
         rows.push(opener("microphones", "Microphone", Some(List::Microphones)).into_any_element());
         rows.push(opener("models", "Model", Some(List::Models)).into_any_element());
+        rows.push(opener("languages", "Language", Some(List::Languages)).into_any_element());
         if LIVE_CAPTIONS_SUPPORTED {
             rows.push(opener("translate", "Translate", Some(List::Translate)).into_any_element());
         }
@@ -364,21 +561,8 @@ impl TrayMenu {
                     })
                     .collect()
             }
-            List::Translate => {
-                let current = config.captions_translate_to.as_deref();
-                tray::translate_choices(current)
-                    .into_iter()
-                    .map(|(code, label)| {
-                        let checked = current == code.as_deref();
-                        let id = format!("translate-{}", code.as_deref().unwrap_or("off"));
-                        choice(id, label, checked, cx)
-                            .on_click(closing(move |cx| {
-                                config::update(cx, |c| c.captions_translate_to.clone_from(&code));
-                            }))
-                            .into_any_element()
-                    })
-                    .collect()
-            }
+            // Drawn by `LanguageList`.
+            List::Languages | List::Translate => Vec::new(),
         }
     }
 }

@@ -118,7 +118,10 @@ Features we get from the API instead of building them:
   mixed-language / code-switching speech), or empty (`[]`) for automatic detection across 85+
   languages. Settings uses `gpui-kit`'s searchable multi-select `Combobox` with an explicit
   **Auto-detect** option at the top (default; selecting any language deselects Auto-detect, and
-  clicking Auto-detect or clearing all languages restores Auto-detect).
+  clicking Auto-detect or clearing all languages restores Auto-detect). Every Settings select box
+  is that searchable `Combobox`; a list opens without the last search. The two language pickers
+  show the last five languages picked under **Recent** (starting with the ones already picked),
+  above **All languages**.
 - **Push-to-talk:** turn off automatic voice detection and send `activityStart` / `activityEnd`
   on key down / key up.
 - **Continuous live captions:** leave server-side automatic voice activity detection (VAD) enabled
@@ -289,10 +292,12 @@ Any failure goes to `Error`. The overlay shows the message, and the recording is
 - **Sounds:** short start, stop and error sounds, on by default.
 - **Tray:** the app icon. Left click opens the window; right click opens the app's own menu
   rising from the pointer, as Windows places one, drawn in its colours: Open Typeaway, a **Live
-  captions** switch, Microphone ›, Model ›, and Translate › (hovering opens its list beside the
-  menu, always on its right — near the screen's edge the whole menu moves left to make room — the
-  one in use ticked; a list longer than eight scrolls; Translate › offers `Off` and quick target
-  languages, with the full searchable list in Settings), a Free tier key switch, and Quit. The
+  captions** switch, Microphone ›, Model ›, Language › and Translate › (hovering opens its list
+  beside the menu, always on its right — near the screen's edge the whole menu moves left to make
+  room — the one in use ticked; a list longer than eight scrolls; Language › and Translate › list
+  every language in the same searchable list as the Settings select box (search box focused,
+  recent picks first, arrow keys and Enter); Language › ticks and unticks languages and stays open
+  like the Settings picker, while picking a translation closes the menu), a Free tier key switch, and Quit. The
   menu and its list share one transparent window, because a second window would take focus and
   close the first; a click on the empty part closes it. It closes when anything else is clicked
   or on Esc. The microphones are listed afresh as it opens. Windows' own menus can only be grey

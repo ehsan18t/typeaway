@@ -10,13 +10,13 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
+use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableVec};
 use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings, SettingsState,
 };
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -30,6 +30,7 @@ use keytap::{EventKind, Key, Tap, TryRecvError};
 use super::MainView;
 use crate::app::{Event, Events};
 use crate::autostart;
+use crate::choice::{Choice, choices, language_values, recent_first, resolve_language_selection};
 use crate::config::{
     self, CaptionsMaxDuration, Config, LIVE_CAPTIONS_SUPPORTED, Overlay, SilenceTimeout,
 };
@@ -129,7 +130,8 @@ fn captions_page(config: &Config) -> SettingPage {
         ),
         SettingItem::new(
             "Translation model",
-            SettingField::dropdown(
+            select(
+                "select-translate-models",
                 translate_models,
                 |cx| {
                     let config = cx.global::<Config>();
@@ -191,7 +193,8 @@ fn captions_limits_group() -> SettingGroup {
     SettingGroup::new().items([
         SettingItem::new(
             "Max session duration",
-            SettingField::dropdown(
+            select(
+                "select-durations",
                 durations,
                 |cx| cx.global::<Config>().captions_max_duration.label().into(),
                 |value, cx| {
@@ -206,7 +209,8 @@ fn captions_limits_group() -> SettingGroup {
         .description("Stops captions automatically to keep sessions bounded."),
         SettingItem::new(
             "Auto-stop after silence",
-            SettingField::dropdown(
+            select(
+                "select-silences",
                 silences,
                 |cx| {
                     cx.global::<Config>()
@@ -240,7 +244,8 @@ fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
     let provider_saver = key_saver.clone();
     let model_item = SettingItem::new(
         "Model",
-        SettingField::dropdown(
+        select(
+            "select-models",
             models,
             |cx| {
                 let config = cx.global::<Config>();
@@ -257,7 +262,8 @@ fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
     let service = [
         SettingItem::new(
             "Provider",
-            SettingField::dropdown(
+            select(
+                "select-providers",
                 providers,
                 |cx| cx.global::<Config>().provider.clone().into(),
                 move |value, cx| set_provider(&value, &provider_saver, cx),
@@ -363,7 +369,8 @@ fn input_page(
         .group(heading("Microphone", None))
         .group(SettingGroup::new().item(SettingItem::new(
             "Input device",
-            SettingField::dropdown(
+            select(
+                "select-microphones",
                 microphones,
                 |cx| cx.global::<Config>().microphone.clone().into(),
                 |value, cx| config::update(cx, |c| c.microphone = value.into()),
@@ -412,7 +419,8 @@ fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) ->
                 .description("Starts in the tray when you sign in, ready to dictate."),
                 SettingItem::new(
                     "While you talk, show",
-                    SettingField::dropdown(
+                    select(
+                        "select-overlay",
                         overlay,
                         |cx| cx.global::<Config>().overlay.label().into(),
                         |value, cx| {
@@ -473,7 +481,8 @@ fn history_page(keep_history: bool) -> SettingPage {
         .description("Keeps what you dictate on this computer, so you can find, copy or retry it."),
         SettingItem::new(
             "Save recordings",
-            SettingField::dropdown(
+            select(
+                "select-save-audio",
                 save_audio,
                 |cx| cx.global::<Config>().save_audio.label().into(),
                 |value, cx| {
@@ -487,7 +496,8 @@ fn history_page(keep_history: bool) -> SettingPage {
         .description("A saved recording can be transcribed again. Saved as WAV files."),
         SettingItem::new(
             "Keep for",
-            SettingField::dropdown(
+            select(
+                "select-retention",
                 retention,
                 |cx| cx.global::<Config>().history_retention.label().into(),
                 |value, cx| {
@@ -1042,143 +1052,112 @@ fn finish(
     done || updated.is_err()
 }
 
-/// Item for the searchable multi-select Languages combobox. `code == ""` represents Auto-detect.
-#[derive(Clone, PartialEq, Eq)]
-struct LanguageOption {
-    code: SharedString,
-    name: SharedString,
-}
-
-impl SearchableListItem for LanguageOption {
-    type Value = SharedString;
-
-    fn title(&self) -> SharedString {
-        self.name.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.code
-    }
-
-    fn matches(&self, query: &str) -> bool {
-        let q = query.to_lowercase();
-        self.name.to_lowercase().contains(&q) || self.code.to_lowercase().contains(&q)
-    }
-}
-
-struct LanguagePickerState<T> {
-    combobox: Entity<ComboboxState<SearchableVec<LanguageOption>>>,
-    last_synced: T,
+struct Picker<T, D: SearchableListDelegate<Item = Choice> + 'static> {
+    combobox: Entity<ComboboxState<D>>,
+    /// What the list was last built from.
+    shown: Option<T>,
+    /// A multi-select stays open while ticking, and rebuilding it then would move rows under the
+    /// pointer, so it waits until the list closes.
+    holding: bool,
     _subscription: Subscription,
 }
 
-#[derive(Clone, Copy)]
-struct LanguagePickerSpec {
+/// A searchable select box, its list built from `source` and rebuilt when that changes.
+/// `build` returns the list and the values to tick; `on_change` saves the values picked and
+/// returns the ones to tick.
+fn picker<T, D>(
     key: &'static str,
     multiple: bool,
-}
-
-fn language_combobox<T: Clone + PartialEq + 'static>(
-    spec: LanguagePickerSpec,
-    saved: T,
-    build_items: impl FnOnce(&T) -> Vec<LanguageOption>,
-    to_values: impl Fn(&T) -> Vec<SharedString> + Copy + 'static,
-    on_change: impl Fn(&[SharedString], &mut App) -> T + 'static,
+    source: T,
+    build: impl Fn(&T) -> (D, Vec<SharedString>),
+    on_change: impl Fn(&[SharedString], &mut App) -> Vec<SharedString> + 'static,
     window: &mut Window,
     cx: &mut App,
-) -> Entity<ComboboxState<SearchableVec<LanguageOption>>> {
-    let state = window.use_keyed_state(spec.key, cx, |window, cx| {
-        let items = build_items(&saved);
-        let initial_values = to_values(&saved);
-        let selected: Vec<IndexPath> = initial_values
-            .iter()
-            .filter_map(|v| items.iter().position(|item| &item.code == v))
-            .map(IndexPath::new)
-            .collect();
+) -> Entity<ComboboxState<D>>
+where
+    T: PartialEq + 'static,
+    D: SearchableListDelegate<Item = Choice> + 'static,
+{
+    let state = window.use_keyed_state(key, cx, |window, cx| {
+        let (items, values) = build(&source);
         let combobox = cx.new(|cx| {
-            ComboboxState::new(SearchableVec::new(items), selected, window, cx)
-                .multiple(spec.multiple)
+            ComboboxState::new(items, Vec::new(), window, cx)
+                .multiple(multiple)
                 .searchable(true)
         });
+        combobox.update(cx, |cb, cx| cb.set_selected_values(&values, window, cx));
         let subscription = cx.subscribe_in(
             &combobox,
             window,
-            move |picker: &mut LanguagePickerState<T>, combobox, event, window, cx| {
-                let ComboboxEvent::Change(next) = event else {
-                    return;
-                };
-                let resolved = on_change(next, cx);
-                let display_values = to_values(&resolved);
-                if display_values != *next {
-                    combobox.update(cx, |cb, cx| {
-                        cb.set_selected_values(&display_values, window, cx);
-                    });
+            move |picker: &mut Picker<T, D>, combobox, event, window, cx| match event {
+                ComboboxEvent::Change(next) => {
+                    let ticked = on_change(next, cx);
+                    if ticked != *next {
+                        combobox.update(cx, |cb, cx| cb.set_selected_values(&ticked, window, cx));
+                    }
+                    picker.holding = multiple;
                 }
-                picker.last_synced = resolved;
+                ComboboxEvent::Confirm(_) => {
+                    // The list opens next time without the last search.
+                    combobox.update(cx, |cb, cx| cb.set_query("", window, cx));
+                    picker.holding = false;
+                    window.refresh();
+                }
             },
         );
-        LanguagePickerState {
+        Picker {
             combobox,
-            last_synced: saved.clone(),
+            shown: None,
+            holding: false,
             _subscription: subscription,
         }
     });
-
-    if state.read(cx).last_synced != saved {
-        let values = to_values(&saved);
-        let combobox = state.read(cx).combobox.clone();
-        combobox.update(cx, |cb, cx| cb.set_selected_values(&values, window, cx));
-        state.update(cx, |s, _| s.last_synced = saved);
+    let picker = state.read(cx);
+    if !picker.holding && picker.shown.as_ref() != Some(&source) {
+        let (items, values) = build(&source);
+        let combobox = picker.combobox.clone();
+        combobox.update(cx, |cb, cx| {
+            cb.set_items(items, window, cx);
+            cb.set_selected_values(&values, window, cx);
+        });
+        state.update(cx, |picker, _| picker.shown = Some(source));
     }
-
     state.read(cx).combobox.clone()
 }
 
-fn language_options(saved: &[String]) -> Vec<LanguageOption> {
-    let mut items = Vec::with_capacity(1 + languages::ALL.len() + saved.len());
-    items.push(LanguageOption {
-        code: SharedString::new_static(""),
-        name: SharedString::new_static("Auto-detect"),
-    });
-    for lang in languages::ALL {
-        items.push(LanguageOption {
-            code: SharedString::new_static(lang.code),
-            name: SharedString::new_static(lang.name),
-        });
-    }
-    // Keep any custom/legacy code (e.g. "en" from an older config) visible so it isn't dropped.
-    for code in saved {
-        if !code.is_empty() && languages::name(code).is_none() {
-            items.push(LanguageOption {
-                code: SharedString::from(code.clone()),
-                name: SharedString::from(code.clone()),
-            });
-        }
-    }
-    items
-}
-
-fn selected_combobox_values(languages: &[String]) -> Vec<SharedString> {
-    if languages.is_empty() {
-        vec![SharedString::new_static("")]
-    } else {
-        languages.iter().cloned().map(SharedString::from).collect()
-    }
-}
-
-/// Keeps `""` ("Auto-detect") mutually exclusive with concrete language codes: selecting any
-/// language drops Auto-detect, and selecting Auto-detect (or unselecting the last language)
-/// returns `[]`.
-fn resolve_language_selection(previous: &[String], next: &[SharedString]) -> Vec<String> {
-    let was_auto = previous.is_empty();
-    let auto_selected = next.iter().any(|v| v.is_empty());
-    if auto_selected && !was_auto {
-        return Vec::new();
-    }
-    next.iter()
-        .filter(|v| !v.is_empty())
-        .map(ToString::to_string)
-        .collect()
+/// A select box for a setting with a few fixed `(value, label)` options.
+fn select(
+    key: &'static str,
+    options: Vec<(SharedString, SharedString)>,
+    current: impl Fn(&App) -> SharedString + 'static,
+    set: impl Fn(SharedString, &mut App) + Clone + 'static,
+) -> SettingField<SharedString> {
+    SettingField::render(move |field, window, cx| {
+        let set = set.clone();
+        let combobox = picker(
+            key,
+            false,
+            (options.clone(), current(cx)),
+            |(options, current)| (SearchableVec::new(choices(options)), vec![current.clone()]),
+            move |next, cx| {
+                if let Some(value) = next.first() {
+                    set(value.clone(), cx);
+                }
+                next.to_vec()
+            },
+            window,
+            cx,
+        );
+        div().w_56().child(
+            Combobox::new(&combobox)
+                .with_size(field.size())
+                .disabled(field.is_disabled())
+                .cleanable(false)
+                .menu_max_h(px(260.))
+                .search_placeholder("Search…")
+                .highlight_matches(true),
+        )
+    })
 }
 
 fn languages_picker(
@@ -1187,20 +1166,25 @@ fn languages_picker(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Div {
-    let saved = cx.global::<Config>().languages.clone();
-    let combobox = language_combobox(
-        LanguagePickerSpec {
-            key: "speech-languages",
-            multiple: true,
+    let config = cx.global::<Config>();
+    let source = (config.languages.clone(), config.recent_languages.clone());
+    let combobox = picker(
+        "speech-languages",
+        true,
+        source,
+        |(languages, recent)| {
+            let all = languages::dictation_choices(languages);
+            (
+                SearchableVec::new(recent_first(&all, recent)),
+                language_values(languages),
+            )
         },
-        saved,
-        |s| language_options(s),
-        |s| selected_combobox_values(s),
         |next, cx| {
-            let previous = cx.global::<Config>().languages.clone();
-            let resolved = resolve_language_selection(&previous, next);
-            config::update(cx, |c| c.languages.clone_from(&resolved));
-            resolved
+            let previous = &cx.global::<Config>().languages;
+            let resolved = resolve_language_selection(previous, next);
+            let ticked = language_values(&resolved);
+            config::update(cx, |c| c.set_languages(resolved));
+            ticked
         },
         window,
         cx,
@@ -1215,57 +1199,38 @@ fn languages_picker(
     )
 }
 
-fn translate_options(saved: Option<&str>) -> Vec<LanguageOption> {
-    let mut items = Vec::with_capacity(1 + languages::TRANSLATE_TARGETS.len() + 1);
-    items.push(LanguageOption {
-        code: SharedString::new_static(""),
-        name: SharedString::new_static("Off (original language)"),
-    });
-    for lang in languages::TRANSLATE_TARGETS {
-        items.push(LanguageOption {
-            code: SharedString::new_static(lang.code),
-            name: SharedString::new_static(lang.name),
-        });
-    }
-    if let Some(code) = saved
-        && !code.is_empty()
-        && languages::translate_name(code).is_none()
-    {
-        items.push(LanguageOption {
-            code: SharedString::from(code.to_owned()),
-            name: SharedString::from(code.to_owned()),
-        });
-    }
-    items
-}
-
 fn translate_picker(
     size: gpui_kit::component::Size,
     disabled: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Div {
-    let saved = cx.global::<Config>().captions_translate_to.clone();
-    let combobox = language_combobox(
-        LanguagePickerSpec {
-            key: "captions-translate-to",
-            multiple: false,
+    let config = cx.global::<Config>();
+    let source = (
+        config.captions_translate_to.clone(),
+        config.recent_translations.clone(),
+    );
+    let combobox = picker(
+        "captions-translate-to",
+        false,
+        source,
+        |(current, recent)| {
+            let all = languages::translate_choices(current.as_deref());
+            let ticked = SharedString::from(current.clone().unwrap_or_default());
+            (SearchableVec::new(recent_first(&all, recent)), vec![ticked])
         },
-        saved,
-        |s| translate_options(s.as_deref()),
-        |s| vec![SharedString::from(s.clone().unwrap_or_default())],
         |next, cx| {
-            let resolved = next
+            let to = next
                 .first()
                 .filter(|v| !v.is_empty())
                 .map(ToString::to_string);
-            config::update(cx, |c| c.captions_translate_to.clone_from(&resolved));
-            resolved
+            config::update(cx, |c| c.set_translate_to(to));
+            next.to_vec()
         },
         window,
         cx,
     );
-    div().w_64().child(
+    div().w_56().child(
         Combobox::new(&combobox)
             .with_size(size)
             .disabled(disabled)
@@ -1279,54 +1244,13 @@ fn translate_picker(
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::SharedString;
     use keytap::Key;
 
     use super::{
-        HotkeyTarget, language_options, resolve_language_selection, should_reset_captions_ack,
-        should_reset_free_tier, validate_shortcut,
+        HotkeyTarget, should_reset_captions_ack, should_reset_free_tier, validate_shortcut,
     };
     use crate::config::Config;
     use crate::hotkeys::{self, Shortcut};
-
-    #[test]
-    fn auto_detect_is_mutually_exclusive_with_concrete_languages() {
-        let s = |v: &'static str| SharedString::new_static(v);
-        // Picking a language while Auto-detect is active drops Auto-detect.
-        assert_eq!(
-            resolve_language_selection(&[], &[s(""), s("bn-BD")]),
-            ["bn-BD"]
-        );
-        // Picking a second language keeps both.
-        assert_eq!(
-            resolve_language_selection(&["bn-BD".into()], &[s("bn-BD"), s("en-US")]),
-            ["bn-BD", "en-US"]
-        );
-        // Clicking Auto-detect while concrete languages are active clears all others.
-        assert_eq!(
-            resolve_language_selection(
-                &["bn-BD".into(), "en-US".into()],
-                &[s("bn-BD"), s("en-US"), s("")]
-            ),
-            Vec::<String>::new()
-        );
-        // Unselecting the last language returns to Auto-detect (`[]`), never `[""]`.
-        assert_eq!(
-            resolve_language_selection(&["bn-BD".into()], &[]),
-            Vec::<String>::new()
-        );
-        assert_eq!(resolve_language_selection(&[], &[]), Vec::<String>::new());
-    }
-
-    #[test]
-    fn unknown_legacy_language_codes_stay_visible_in_options() {
-        let options = language_options(&["en".into(), "bn-BD".into()]);
-        assert_eq!(options[0].code, "");
-        assert_eq!(options[0].name, "Auto-detect");
-        assert!(options.iter().any(|o| o.code == "en"));
-        // Known catalog codes aren't duplicated.
-        assert_eq!(options.iter().filter(|o| o.code == "bn-BD").count(), 1);
-    }
 
     #[test]
     fn duplicate_shortcut_is_rejected_across_all_three_fields() {
