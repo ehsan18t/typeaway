@@ -48,11 +48,7 @@ static MODELS: &[Model] = &[
     model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", false),
     model("gemini-3.6-flash", "Gemini 3.6 Flash (slow)", false),
     model("gemini-3.8-flash", "Gemini 3.8 Flash (slow)", false),
-    model(
-        LIVE_MODEL,
-        "Gemini 3.5 Transcribe Live (text as you speak)",
-        true,
-    ),
+    model(LIVE_MODEL, "Gemini 3.5 Transcribe Live", true),
 ];
 
 const fn model(id: &'static str, name: &'static str, live: bool) -> Model {

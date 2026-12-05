@@ -33,7 +33,7 @@ use crate::history::{self, History, Retention, SaveAudio};
 use crate::hotkeys::{self, Recording, Shortcut};
 use crate::keys::{self, ApiKey};
 use crate::logging;
-use crate::provider::{self, Provider};
+use crate::provider;
 
 /// Google's terms (effective 2026-03-23) let it use unpaid-tier content to improve its products.
 const FREE_TIER_NOTICE: &str = "Google may use what you dictate to improve its products. Turn \
@@ -81,13 +81,14 @@ fn pages(props: Props, cx: &App) -> [SettingPage; 4] {
     let config = cx.global::<Config>();
     [
         general_page(config, props.autostart, props.view),
-        speech_page(config.provider(), props.key_saver),
+        speech_page(config, props.key_saver),
         input_page(props.recorder, props.microphones),
         history_page(config.keep_history),
     ]
 }
 
-fn speech_page(provider: &dyn Provider, key_saver: Entity<KeySaver>) -> SettingPage {
+fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
+    let provider = config.provider();
     let providers = provider::ALL
         .iter()
         .map(|p| (p.id().into(), p.name().into()))
@@ -98,6 +99,22 @@ fn speech_page(provider: &dyn Provider, key_saver: Entity<KeySaver>) -> SettingP
         .map(|m| (m.id.into(), m.name.into()))
         .collect();
     let provider_saver = key_saver.clone();
+    let model_item = SettingItem::new(
+        "Model",
+        SettingField::dropdown(
+            models,
+            |cx| {
+                let config = cx.global::<Config>();
+                config.provider().model(&config.model).id.into()
+            },
+            |value, cx| config::update(cx, |c| c.model = value.into()),
+        ),
+    );
+    // Only a model that differs from the rest in a way its name doesn't say has a note.
+    let model_item = match provider.model(&config.model).note() {
+        Some(note) => model_item.description(note),
+        None => model_item,
+    };
     let service = [
         SettingItem::new(
             "Provider",
@@ -107,17 +124,7 @@ fn speech_page(provider: &dyn Provider, key_saver: Entity<KeySaver>) -> SettingP
                 move |value, cx| set_provider(&value, &provider_saver, cx),
             ),
         ),
-        SettingItem::new(
-            "Model",
-            SettingField::dropdown(
-                models,
-                |cx| {
-                    let config = cx.global::<Config>();
-                    config.provider().model(&config.model).id.into()
-                },
-                |value, cx| config::update(cx, |c| c.model = value.into()),
-            ),
-        ),
+        model_item,
         SettingItem::new(
             "API key",
             SettingField::render(move |_, window, cx| api_key_input(&key_saver, window, cx)),

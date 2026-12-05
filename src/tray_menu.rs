@@ -5,6 +5,7 @@
 use std::iter;
 
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -284,6 +285,9 @@ impl TrayMenu {
                             id == current,
                             cx,
                         )
+                        .when_some(model.note(), |this, note| {
+                            this.tooltip(move |window, cx| Tooltip::new(note).build(window, cx))
+                        })
                         .on_click(closing(move |cx| {
                             config::update(cx, |c| c.model = id.into());
                         }))

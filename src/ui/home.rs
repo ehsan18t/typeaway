@@ -235,7 +235,7 @@ pub(super) fn footer(state: &MainView, cx: &App) -> impl IntoElement {
             || SharedString::from("System default"),
             |(_, name)| name.clone(),
         );
-    let model = config.provider().model(&config.model).name;
+    let model = config.provider().model(&config.model);
     let select = |id: &'static str, icon: Icon, label: SharedString| {
         Button::new(id)
             .icon(icon)
@@ -274,8 +274,15 @@ pub(super) fn footer(state: &MainView, cx: &App) -> impl IntoElement {
                         }),
                 )
                 .child(
-                    select("footer-model", Icon::new(Lucide::AudioLines), model.into())
-                        .dropdown_menu_with_anchor(Anchor::BottomLeft, |menu, _, cx| {
+                    select(
+                        "footer-model",
+                        Icon::new(Lucide::AudioLines),
+                        model.name.into(),
+                    )
+                    .when_some(model.note(), Button::tooltip)
+                    .dropdown_menu_with_anchor(
+                        Anchor::BottomLeft,
+                        |menu, _, cx| {
                             let config = cx.global::<Config>();
                             let provider = config.provider();
                             let current = provider.model(&config.model).id;
@@ -289,7 +296,8 @@ pub(super) fn footer(state: &MainView, cx: &App) -> impl IntoElement {
                                         }),
                                 )
                             })
-                        }),
+                        },
+                    ),
                 ),
         )
         .child(
