@@ -97,6 +97,20 @@ impl Error {
             Self::Device { source, .. } if source.kind() == cpal::ErrorKind::StreamInvalidated
         )
     }
+
+    /// Whether the output device is missing or was removed, rather than present but failing to
+    /// open (e.g. busy, unsupported config/format, or backend error).
+    pub fn is_device_missing(&self) -> bool {
+        matches!(self, Self::NoOutputDevice)
+            || matches!(
+                self,
+                Self::Device { source, .. }
+                    if matches!(
+                        source.kind(),
+                        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+                    )
+            )
+    }
 }
 
 /// Input devices as `(id, name)` pairs, for the settings picker.

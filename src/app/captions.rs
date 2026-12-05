@@ -66,16 +66,33 @@ enum FailurePlan {
         generation: u64,
         pause_on_error: bool,
     },
-    PauseDisconnected,
+    PauseWithIssue,
     StopWithError,
 }
 
-/// Tracks the active captions output device, monotonic recorder generation, and pinned-device loss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceIssue {
+    Disconnected,
+    CaptureError(String),
+}
+
+impl DeviceIssue {
+    fn from_error(err: &audio::Error) -> Self {
+        if err.is_device_missing() {
+            Self::Disconnected
+        } else {
+            Self::CaptureError(err.to_string())
+        }
+    }
+}
+
+/// Tracks the active captions output device, monotonic recorder generation, and pinned-device
+/// failures.
 struct DeviceTracker {
     output_device_id: String,
     device_name: String,
     recorder_gen: u64,
-    disconnected: bool,
+    issue: Option<DeviceIssue>,
     loopback_retries: u8,
 }
 
@@ -85,18 +102,23 @@ impl DeviceTracker {
             output_device_id,
             device_name,
             recorder_gen,
-            disconnected: false,
+            issue: None,
             loopback_retries: 0,
         }
     }
 
-    fn disconnected(output_device_id: String, saved_name: &str, recorder_gen: u64) -> Self {
+    fn paused(
+        output_device_id: String,
+        saved_name: &str,
+        recorder_gen: u64,
+        issue: DeviceIssue,
+    ) -> Self {
         let device_name = pinned_device_label(&output_device_id, saved_name);
         Self {
             output_device_id,
             device_name,
             recorder_gen,
-            disconnected: true,
+            issue: Some(issue),
             loopback_retries: 0,
         }
     }
@@ -105,15 +127,26 @@ impl DeviceTracker {
         !self.output_device_id.is_empty()
     }
 
-    fn accepts_audio(&self, generation: u64) -> bool {
-        self.recorder_gen == generation && !self.disconnected
+    fn is_paused(&self) -> bool {
+        self.issue.is_some()
     }
 
-    fn on_failure(&mut self, generation: u64, is_stream_invalidated: bool) -> FailurePlan {
-        if generation != self.recorder_gen || self.disconnected {
+    fn banner_message(&self) -> Option<String> {
+        match self.issue.as_ref()? {
+            DeviceIssue::Disconnected => Some(format!("{} disconnected", self.device_name)),
+            DeviceIssue::CaptureError(err) => Some(format!("{}: {err}", self.device_name)),
+        }
+    }
+
+    fn accepts_audio(&self, generation: u64) -> bool {
+        self.recorder_gen == generation && self.issue.is_none()
+    }
+
+    fn on_failure(&mut self, generation: u64, err: &audio::Error) -> FailurePlan {
+        if generation != self.recorder_gen || self.issue.is_some() {
             return FailurePlan::Ignore;
         }
-        if is_stream_invalidated && self.loopback_retries < MAX_LOOPBACK_RETRIES {
+        if err.is_stream_invalidated() && self.loopback_retries < MAX_LOOPBACK_RETRIES {
             self.loopback_retries += 1;
             self.recorder_gen += 1;
             return FailurePlan::Reopen {
@@ -123,8 +156,8 @@ impl DeviceTracker {
         }
         if self.is_pinned() {
             self.recorder_gen += 1;
-            self.disconnected = true;
-            FailurePlan::PauseDisconnected
+            self.issue = Some(DeviceIssue::from_error(err));
+            FailurePlan::PauseWithIssue
         } else {
             FailurePlan::StopWithError
         }
@@ -132,11 +165,11 @@ impl DeviceTracker {
 
     fn on_reopen_ok(&mut self, device_name: String) {
         self.device_name = device_name;
-        self.disconnected = false;
+        self.issue = None;
     }
 
-    fn on_reopen_err(&mut self) {
-        self.disconnected = true;
+    fn on_reopen_err(&mut self, err: &audio::Error) {
+        self.issue = Some(DeviceIssue::from_error(err));
     }
 
     fn begin_switch(&mut self, new_device_id: String, saved_name: &str) -> u64 {
@@ -149,10 +182,10 @@ impl DeviceTracker {
         self.recorder_gen
     }
 
-    fn on_switch_err(&mut self, saved_name: &str) -> bool {
+    fn on_switch_err(&mut self, saved_name: &str, err: &audio::Error) -> bool {
         if self.is_pinned() {
             self.device_name = pinned_device_label(&self.output_device_id, saved_name);
-            self.disconnected = true;
+            self.issue = Some(DeviceIssue::from_error(err));
             true
         } else {
             false
@@ -476,7 +509,7 @@ impl Controller {
             translating = active_config.translate_to.is_some(),
             device = %opened.device.device_name,
             pinned = opened.device.is_pinned(),
-            disconnected = opened.device.disconnected,
+            paused = opened.device.is_paused(),
             "live captions started"
         );
         let session = CaptionsSession {
@@ -528,18 +561,21 @@ impl Controller {
                 if !output_device_id.is_empty()
                     && !matches!(err, audio::Error::PipeWireUnavailable) =>
             {
+                let issue = DeviceIssue::from_error(&err);
                 tracing::warn!(
                     captions_id = id,
                     error = %err,
-                    "pinned captions output device unavailable at startup; starting paused"
+                    disconnected = matches!(issue, DeviceIssue::Disconnected),
+                    "pinned captions output device failed to open at startup; starting paused"
                 );
                 Ok(OpenedLoopback {
                     recorder: None,
                     relay_task: None,
-                    device: DeviceTracker::disconnected(
+                    device: DeviceTracker::paused(
                         output_device_id,
                         &saved_device_name,
                         initial_gen,
+                        issue,
                     ),
                 })
             }
@@ -795,9 +831,7 @@ impl Controller {
             else {
                 return;
             };
-            let plan = session
-                .device
-                .on_failure(generation, err.is_stream_invalidated());
+            let plan = session.device.on_failure(generation, err);
             if matches!(plan, FailurePlan::Ignore) {
                 return;
             }
@@ -841,10 +875,11 @@ impl Controller {
                             tracing::warn!(
                                 captions_id = id,
                                 error = %reopen_err,
-                                "pinned captions output device lost; pausing capture"
+                                disconnected = reopen_err.is_device_missing(),
+                                "pinned captions output device reopen failed; pausing capture"
                             );
                             if let Some(session) = self.captions.as_mut().filter(|s| s.id == id) {
-                                session.device.on_reopen_err();
+                                session.device.on_reopen_err(&reopen_err);
                             }
                             self.refresh_captions_window(cx);
                             return;
@@ -862,11 +897,12 @@ impl Controller {
                 }
                 self.stop_captions_after_error(id, err.to_string(), cx);
             }
-            FailurePlan::PauseDisconnected => {
+            FailurePlan::PauseWithIssue => {
                 tracing::warn!(
                     captions_id = id,
                     error = %err,
-                    "pinned captions output device disconnected; pausing capture"
+                    disconnected = err.is_device_missing(),
+                    "pinned captions output device capture failed; pausing capture"
                 );
                 self.refresh_captions_window(cx);
             }
@@ -881,7 +917,7 @@ impl Controller {
         let Some((device_id, saved_name)) = self
             .captions
             .as_ref()
-            .filter(|s| s.stopping.is_none() && s.device.disconnected)
+            .filter(|s| s.stopping.is_none() && s.device.is_paused())
             .map(|s| {
                 (
                     s.device.output_device_id.clone(),
@@ -941,12 +977,13 @@ impl Controller {
                         .captions
                         .as_mut()
                         .filter(|s| s.id == id)
-                        .is_some_and(|s| s.device.on_switch_err(saved_name));
+                        .is_some_and(|s| s.device.on_switch_err(saved_name, &err));
                 if paused {
                     tracing::warn!(
                         captions_id = id,
                         error = %err,
-                        "pinned captions output device still unavailable"
+                        disconnected = err.is_device_missing(),
+                        "pinned captions output device failed to open"
                     );
                     self.refresh_captions_window(cx);
                 } else {
@@ -1131,16 +1168,13 @@ fn captions_view(session: &CaptionsSession, config: &Config, now: Instant) -> ca
             .to_owned()
             .into()
     });
-    // Device-loss and connection notices take priority over ordinary waiting/quiet capture status.
-    let disconnected_device = session
-        .device
-        .disconnected
-        .then(|| session.device.device_name.clone().into());
+    // Device issues and connection notices take priority over ordinary waiting/quiet capture status.
+    let device_issue = session.device.banner_message().map(Into::into);
     let has_connection_notice = session
         .notice
         .as_deref()
         .is_some_and(|notice| notice != WARNING_NOTICE);
-    let capture_status = if disconnected_device.is_some() || has_connection_notice {
+    let capture_status = if device_issue.is_some() || has_connection_notice {
         None
     } else {
         session
@@ -1157,7 +1191,7 @@ fn captions_view(session: &CaptionsSession, config: &Config, now: Instant) -> ca
         warning_soon: session.warning_soon,
         notice: session.notice.clone().map(Into::into),
         capture_status,
-        disconnected_device,
+        device_issue,
         stop_hint: config
             .captions_keys
             .as_ref()
@@ -1216,10 +1250,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        ActiveCaptionConfig, CaptionsStopReason, CaptureMonitor, CaptureStatus, DeviceTracker,
-        FailurePlan, GuardrailAction, WARNING_NOTICE, eval_guardrails, format_capture_status,
-        format_elapsed, is_caption_progress, join_transcript, upgrade_stop_reason,
+        ActiveCaptionConfig, CaptionsStopReason, CaptureMonitor, CaptureStatus, DeviceIssue,
+        DeviceTracker, FailurePlan, GuardrailAction, WARNING_NOTICE, eval_guardrails,
+        format_capture_status, format_elapsed, is_caption_progress, join_transcript,
+        upgrade_stop_reason,
     };
+    use crate::audio;
     use crate::config::{CaptionsMaxDuration, Config, SilenceTimeout};
 
     #[test]
@@ -1580,15 +1616,25 @@ mod tests {
         }
     }
 
+    fn device_error(kind: cpal::ErrorKind, message: &'static str) -> audio::Error {
+        audio::Error::Device {
+            kind: audio::Source::SystemAudio,
+            source: cpal::Error::with_message(kind, message),
+        }
+    }
+
     #[test]
     fn default_follow_reopens_on_route_change_and_ignores_stale_generations() {
         let mut tracker = DeviceTracker::connected(String::new(), "Speakers".into(), 1);
         assert!(!tracker.is_pinned());
         assert!(tracker.accepts_audio(1));
 
+        let invalidated = device_error(cpal::ErrorKind::StreamInvalidated, "route changed");
+        let busy = device_error(cpal::ErrorKind::DeviceBusy, "device busy");
+
         // Route change invalidates gen 1 -> reopen default on gen 2 without pausing on error.
         assert_eq!(
-            tracker.on_failure(1, true),
+            tracker.on_failure(1, &invalidated),
             FailurePlan::Reopen {
                 generation: 2,
                 pause_on_error: false,
@@ -1596,75 +1642,120 @@ mod tests {
         );
         tracker.on_reopen_ok("Headphones".into());
         assert_eq!(tracker.device_name, "Headphones");
-        assert!(!tracker.disconnected);
+        assert!(!tracker.is_paused());
         assert!(!tracker.accepts_audio(1));
         assert!(tracker.accepts_audio(2));
 
         // A late error from gen 1 cannot disturb gen 2.
-        assert_eq!(tracker.on_failure(1, false), FailurePlan::Ignore);
-        assert!(!tracker.disconnected);
+        assert_eq!(tracker.on_failure(1, &busy), FailurePlan::Ignore);
+        assert!(!tracker.is_paused());
 
         // A non-invalidated fatal error on Follow system default stops with error.
-        assert_eq!(tracker.on_failure(2, false), FailurePlan::StopWithError);
+        assert_eq!(tracker.on_failure(2, &busy), FailurePlan::StopWithError);
     }
 
     #[test]
     fn pinned_device_loss_at_startup_during_playback_retry_and_live_switch() {
-        // Missing at startup: paused immediately, names the missing device, rejects audio.
-        let mut startup_missing = DeviceTracker::disconnected("dev-1".into(), "Headphones", 1);
+        let missing = audio::Error::NoOutputDevice;
+        let invalidated = device_error(cpal::ErrorKind::StreamInvalidated, "unplugged");
+        let removed = device_error(cpal::ErrorKind::DeviceNotAvailable, "removed");
+        let busy = device_error(cpal::ErrorKind::DeviceBusy, "exclusive mode");
+        let bad_format = audio::Error::Format {
+            kind: audio::Source::SystemAudio,
+            format: cpal::SampleFormat::U8,
+        };
+
+        // Missing at startup: paused as disconnected, names the missing device, rejects audio.
+        let mut startup_missing = DeviceTracker::paused(
+            "dev-1".into(),
+            "Headphones",
+            1,
+            DeviceIssue::from_error(&missing),
+        );
         assert!(startup_missing.is_pinned());
-        assert!(startup_missing.disconnected);
-        assert_eq!(startup_missing.device_name, "Headphones");
+        assert!(startup_missing.is_paused());
+        assert_eq!(
+            startup_missing.banner_message().as_deref(),
+            Some("Headphones disconnected")
+        );
         assert!(!startup_missing.accepts_audio(1));
 
         // Retry after plugging back in bumps generation and resumes on success.
         let retry_gen = startup_missing.begin_switch("dev-1".into(), "Headphones");
         assert_eq!(retry_gen, 2);
         startup_missing.on_reopen_ok("Headphones".into());
-        assert!(!startup_missing.disconnected);
+        assert!(!startup_missing.is_paused());
+        assert_eq!(startup_missing.banner_message(), None);
         assert!(startup_missing.accepts_audio(2));
 
         // Unplugging during playback (StreamInvalidated): attempts reopening the pinned device
-        // with `pause_on_error = true`, and pauses cleanly if unavailable.
+        // with `pause_on_error = true`, and pauses as disconnected when the device is gone.
         assert_eq!(
-            startup_missing.on_failure(2, true),
+            startup_missing.on_failure(2, &invalidated),
             FailurePlan::Reopen {
                 generation: 3,
                 pause_on_error: true,
             }
         );
-        startup_missing.on_reopen_err();
-        assert!(startup_missing.disconnected);
+        startup_missing.on_reopen_err(&missing);
+        assert_eq!(
+            startup_missing.banner_message().as_deref(),
+            Some("Headphones disconnected")
+        );
         assert!(!startup_missing.accepts_audio(3));
 
-        // Non-invalidated device removal on a pinned device also pauses instead of terminating.
+        // Non-invalidated device removal on a pinned device also reports disconnected.
         let mut mid_play = DeviceTracker::connected("dev-1".into(), "Headphones".into(), 1);
         assert_eq!(
-            mid_play.on_failure(1, false),
-            FailurePlan::PauseDisconnected
+            mid_play.on_failure(1, &removed),
+            FailurePlan::PauseWithIssue
         );
-        assert!(mid_play.disconnected);
-        assert_eq!(mid_play.on_failure(1, false), FailurePlan::Ignore);
+        assert_eq!(
+            mid_play.banner_message().as_deref(),
+            Some("Headphones disconnected")
+        );
+        assert_eq!(mid_play.on_failure(1, &removed), FailurePlan::Ignore);
 
         // Deliberate switch while captioning bumps generation so late events from the old
         // recorder cannot affect the new one.
         let switch_gen = mid_play.begin_switch("dev-2".into(), "USB DAC");
         assert!(switch_gen > 2);
-        assert_eq!(mid_play.on_failure(1, false), FailurePlan::Ignore);
-        assert_eq!(mid_play.on_failure(2, true), FailurePlan::Ignore);
+        assert_eq!(mid_play.on_failure(1, &removed), FailurePlan::Ignore);
+        assert_eq!(mid_play.on_failure(2, &invalidated), FailurePlan::Ignore);
         mid_play.on_reopen_ok("USB DAC".into());
-        assert!(!mid_play.disconnected);
+        assert!(!mid_play.is_paused());
         assert_eq!(mid_play.device_name, "USB DAC");
         assert!(mid_play.accepts_audio(switch_gen));
 
-        // Switching to an unavailable pinned device pauses cleanly; switching to default that
-        // fails is fatal (`on_switch_err` returns false).
-        let _ = mid_play.begin_switch("dev-missing".into(), "Studio Monitor");
-        assert!(mid_play.on_switch_err("Studio Monitor"));
-        assert!(mid_play.disconnected);
-        assert_eq!(mid_play.device_name, "Studio Monitor");
+        // Present pinned device whose stream fails to open (busy / unsupported format): keeps the
+        // pin, surfaces the real capture error instead of "disconnected", and allows Retry.
+        let startup_busy = DeviceTracker::paused(
+            "dev-busy".into(),
+            "Studio Monitor",
+            1,
+            DeviceIssue::from_error(&busy),
+        );
+        assert!(startup_busy.is_pinned());
+        assert!(startup_busy.is_paused());
+        let busy_banner = startup_busy.banner_message().expect("capture error banner");
+        assert!(busy_banner.starts_with("Studio Monitor: "), "{busy_banner}");
+        assert!(busy_banner.contains("exclusive mode"), "{busy_banner}");
+        assert!(!busy_banner.contains("disconnected"), "{busy_banner}");
 
+        let _ = mid_play.begin_switch("dev-bad-fmt".into(), "Studio Monitor");
+        assert!(mid_play.on_switch_err("Studio Monitor", &bad_format));
+        let fmt_banner = mid_play.banner_message().expect("format error banner");
+        assert!(fmt_banner.starts_with("Studio Monitor: "), "{fmt_banner}");
+        assert!(fmt_banner.contains("sample format"), "{fmt_banner}");
+        assert!(!fmt_banner.contains("disconnected"), "{fmt_banner}");
+        // Retry after the issue resolves clears the error and resumes capture.
+        let recovered_gen = mid_play.begin_switch("dev-bad-fmt".into(), "Studio Monitor");
+        mid_play.on_reopen_ok("Studio Monitor".into());
+        assert!(!mid_play.is_paused());
+        assert!(mid_play.accepts_audio(recovered_gen));
+
+        // Switching to default that fails is fatal (`on_switch_err` returns false).
         let _ = mid_play.begin_switch(String::new(), "");
-        assert!(!mid_play.on_switch_err(""));
+        assert!(!mid_play.on_switch_err("", &missing));
     }
 }

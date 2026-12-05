@@ -53,16 +53,16 @@ pub struct ViewState {
     pub warning_soon: bool,
     pub notice: Option<SharedString>,
     pub capture_status: Option<SharedString>,
-    /// Name of a pinned output device that is currently unavailable; pauses capture and offers
-    /// Retry / Use default output buttons (temporarily suspending click-through so they work).
-    pub disconnected_device: Option<SharedString>,
+    /// Banner shown when a pinned output device is disconnected or fails to open; pauses capture
+    /// and offers Retry / Use default output buttons (temporarily suspending click-through).
+    pub device_issue: Option<SharedString>,
     pub stop_hint: Option<SharedString>,
     /// Clicks pass through to the app underneath, and the background fades.
     pub click_through: bool,
 }
 
 fn effective_click_through(state: &ViewState) -> bool {
-    os_window::CLICK_THROUGH_SUPPORTED && state.click_through && state.disconnected_device.is_none()
+    os_window::CLICK_THROUGH_SUPPORTED && state.click_through && state.device_issue.is_none()
 }
 
 pub struct Captions {
@@ -79,7 +79,7 @@ impl Render for Captions {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let has_text = !self.state.committed.is_empty() || !self.state.interim.is_empty();
         let click_through = effective_click_through(&self.state);
-        let disconnected = self.state.disconnected_device.clone();
+        let device_issue = self.state.device_issue.clone();
 
         // `flex_none().w_full()` inside a `justify_end().overflow_hidden()` viewport keeps Taffy
         // from shrinking the text block, pinning the newest 2-3 lines at the bottom.
@@ -95,7 +95,7 @@ impl Render for Captions {
                     .gap_0p5()
                     .text_size(px(14.))
                     .line_height(px(20.))
-                    .when(!has_text && disconnected.is_none(), |this| {
+                    .when(!has_text && device_issue.is_none(), |this| {
                         let empty_label = self
                             .state
                             .capture_status
@@ -139,25 +139,22 @@ impl Render for Captions {
             .window_control_area(WindowControlArea::Drag)
             .child(self.header(click_through))
             .child(body)
-            .when_some(disconnected, |this, device| {
-                this.child(disconnected_bar(&device))
+            .when_some(device_issue, |this, message| {
+                this.child(device_issue_bar(&message))
             })
-            .when(
-                has_text && self.state.disconnected_device.is_none(),
-                |this| {
-                    this.when_some(self.state.capture_status.clone(), |this, status| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .w_full()
-                                .pt_0p5()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(status),
-                        )
-                    })
-                },
-            );
+            .when(has_text && self.state.device_issue.is_none(), |this| {
+                this.when_some(self.state.capture_status.clone(), |this, status| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .pt_0p5()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(status),
+                    )
+                })
+            });
 
         div().size_full().p(px(4.)).child(card)
     }
@@ -309,7 +306,7 @@ fn action_button(id: &'static str, label: &'static str) -> gpui_kit::Stateful<gp
         .child(label)
 }
 
-fn disconnected_bar(device: &SharedString) -> impl IntoElement {
+fn device_issue_bar(message: &SharedString) -> impl IntoElement {
     h_flex()
         .flex_none()
         .w_full()
@@ -324,7 +321,7 @@ fn disconnected_bar(device: &SharedString) -> impl IntoElement {
                 .text_xs()
                 .font_medium()
                 .text_color(rgb(ACCENT))
-                .child(format!("{device} disconnected")),
+                .child(message.clone()),
         )
         .child(
             h_flex()
