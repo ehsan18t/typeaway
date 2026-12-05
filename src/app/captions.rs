@@ -15,7 +15,9 @@ use crate::provider::{self, CaptionAudio, CaptionMode, CaptionRequest, CaptionUp
 
 const CAPTIONS_TICK: Duration = Duration::from_secs(1);
 const CAPTIONS_WARNING_BEFORE: Duration = Duration::from_secs(60);
-const CAPTIONS_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Exceeds the provider's max 3 s drain (`1 s` base + `2 s` delayed-final window) so a valid final
+/// isn't aborted mid-drain on Stop.
+const CAPTIONS_DRAIN_TIMEOUT: Duration = Duration::from_secs(4);
 /// Pre-gain dBFS at or below which real frames count as effectively silent for overlay status.
 const RAW_SILENT_DBFS: f32 = -80.0;
 /// Pre-gain dBFS at or above which real frames reset inactivity and mark audio audible for the

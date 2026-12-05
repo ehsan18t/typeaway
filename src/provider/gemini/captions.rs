@@ -13,7 +13,7 @@ use crate::provider::{CaptionAudio, CaptionMode, CaptionRequest, CaptionUpdate, 
 const CAPTION_ROLLOVER: Duration = Duration::from_mins(9);
 const CAPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const ROLLOVER_MAX_WAIT: Duration = Duration::from_secs(30);
-const ROLLOVER_DRAIN_RESERVE: Duration = Duration::from_secs(2);
+const ROLLOVER_DRAIN_RESERVE: Duration = Duration::from_secs(3);
 const TRANSLATE_SILENCE_BOUNDARY: Duration = Duration::from_millis(700);
 /// At least 200 ms (two 100 ms chunks) of real audible input authorizes a final-only SMART reply.
 const MIN_AUDIBLE_CHUNKS_FOR_FINAL: u32 = 2;
@@ -230,6 +230,13 @@ impl CaptionState {
 
     fn is_transcribe_ending_pending(&self, now: tokio::time::Instant) -> bool {
         matches!(&self.mode, StreamMode::Transcribe(ev) if ev.has_ending_evidence(now))
+    }
+
+    fn transcribe_ending_deadline(&self) -> Option<tokio::time::Instant> {
+        match &self.mode {
+            StreamMode::Transcribe(ev) => ev.ending_evidence_until,
+            StreamMode::Translate { .. } => None,
+        }
     }
 
     fn observe_audio(&mut self, chunk: &CaptionAudio) {
@@ -878,10 +885,16 @@ async fn drain_captions_socket(
         }
         return Err(err);
     }
-    let now = tokio::time::Instant::now();
-    let deadline = now + drain_timeout;
-    let mut saw_turn_end = state.is_transcribe_ending_pending(now);
+    let drain_start = tokio::time::Instant::now();
+    let base_deadline = drain_start + drain_timeout;
+    let max_deadline = base_deadline + ENDING_UTTERANCE_EVIDENCE_WINDOW;
+    let mut saw_turn_end = state.is_transcribe_ending_pending(drain_start);
     loop {
+        let deadline = state
+            .transcribe_ending_deadline()
+            .map_or(base_deadline, |until| {
+                base_deadline.max(until).min(max_deadline)
+            });
         tokio::select! {
             chunk = audio.recv(), if !*audio_closed => match chunk {
                 Some(chunk) if !chunk.pcm.is_empty() => pending.push(chunk, on_update),
@@ -2144,9 +2157,10 @@ mod tests {
             let _a1 = recv_json(&mut ws).await;
             let _a2 = recv_json(&mut ws).await;
             assert!(is_audio_stream_end(&recv_json(&mut ws).await));
-            // End-of-speech arrives BEFORE the final on stop; client must keep draining for it.
+            // End-of-speech arrives BEFORE the final on stop, and the final arrives 1.3 s later
+            // (past the 1 s base drain timeout, within the 2 s evidence window).
             ws.send(Message::text(END)).await.expect("end before final");
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_millis(1_300)).await;
             ws.send(Message::text(final_text("Final-only utterance at stop.")))
                 .await
                 .expect("delayed final");
@@ -2166,8 +2180,8 @@ mod tests {
             &req,
             rx,
             &move |u| updates_cb.lock().expect("lock").push(u),
-            Duration::from_secs(60),
-            Duration::from_secs(1),
+            super::CAPTION_ROLLOVER,
+            super::CAPTION_DRAIN_TIMEOUT,
         )
         .await
         .expect("stop drain ok");
@@ -2183,6 +2197,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn captions_transcribe_stop_finishes_promptly_when_pending_final_never_arrives() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        tx.send(steady_audible_chunk(1)).expect("a1");
+        tx.send(steady_audible_chunk(2)).expect("a2");
+        drop(tx);
+
+        let server = tokio::spawn(async move {
+            let (mut ws, _) = accept_ws(&listener).await;
+            let _a1 = recv_json(&mut ws).await;
+            let _a2 = recv_json(&mut ws).await;
+            assert!(is_audio_stream_end(&recv_json(&mut ws).await));
+            ws.send(Message::text(END))
+                .await
+                .expect("end without final");
+            // Hold the socket open without sending a final; client must exit once the evidence
+            // window expires.
+            let _ = ws.next().await;
+        });
+
+        let req = CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Transcribe {
+                languages: Vec::new(),
+                vocabulary: Vec::new(),
+            },
+        };
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &|_| {},
+                super::CAPTION_ROLLOVER,
+                super::CAPTION_DRAIN_TIMEOUT,
+            ),
+        )
+        .await
+        .expect("missing final timed out cleanly")
+        .expect("stop drain ok");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1_800) && elapsed < Duration::from_millis(3_500),
+            "expected bounded evidence-window wait (~2 s), got {elapsed:?}"
+        );
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
     async fn captions_transcribe_rollover_mid_utterance_drains_final_and_resets_evidence() {
         install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -2195,7 +2263,7 @@ mod tests {
             let _a1 = recv_json(&mut ws1).await;
             let _a2 = recv_json(&mut ws1).await;
             // Trigger immediate rollover mid-utterance (before any interim or final arrived).
-            ws1.send(Message::text(r#"{"goAway":{"timeLeft":"2.05s"}}"#))
+            ws1.send(Message::text(r#"{"goAway":{"timeLeft":"3.05s"}}"#))
                 .await
                 .expect("goAway");
             while let Some(Ok(Message::Text(text))) = ws1.next().await {
@@ -2204,9 +2272,9 @@ mod tests {
                     break;
                 }
             }
-            // Send ACTIVITY_END first, then the delayed final on rollover drain.
+            // Send ACTIVITY_END first, then a 1.3 s delayed final on rollover drain.
             ws1.send(Message::text(END)).await.expect("end 1");
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_millis(1_300)).await;
             ws1.send(Message::text(final_text("Mid-utterance rollover final.")))
                 .await
                 .expect("delayed rollover final");
@@ -2239,13 +2307,13 @@ mod tests {
                 &req,
                 rx,
                 &move |u| updates_cb.lock().expect("lock").push(u),
-                Duration::from_secs(600),
-                Duration::from_secs(1),
+                super::CAPTION_ROLLOVER,
+                super::CAPTION_DRAIN_TIMEOUT,
             )
             .await
         });
 
-        tokio::time::timeout(Duration::from_secs(3), ws2_ready_rx)
+        tokio::time::timeout(Duration::from_secs(5), ws2_ready_rx)
             .await
             .expect("rollover reached socket 2")
             .expect("ws2 ready");
@@ -2253,7 +2321,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(tx);
 
-        tokio::time::timeout(Duration::from_secs(3), client)
+        tokio::time::timeout(Duration::from_secs(5), client)
             .await
             .expect("finished promptly")
             .expect("join")
