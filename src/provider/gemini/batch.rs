@@ -45,6 +45,12 @@ async fn check_key_at(base_url: &str, key: ApiKey) -> Result<(), Error> {
     if status.is_success() {
         return Ok(());
     }
+    let retry_after = header_retry_after(
+        response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+    );
     let body = response
         .bytes()
         .await
@@ -53,7 +59,7 @@ async fn check_key_at(base_url: &str, key: ApiKey) -> Result<(), Error> {
         "check",
         status.as_u16(),
         &status.to_string(),
-        None,
+        retry_after,
         &body,
     ))
 }
@@ -71,29 +77,38 @@ async fn batch_at(
     request: &Request,
     mut audio: UnboundedReceiver<Chunk>,
 ) -> Result<String, Error> {
-    let mut pcm = Vec::new();
-    while let Some(chunk) = audio.recv().await {
-        pcm.extend_from_slice(&chunk);
-    }
-    if pcm.is_empty() {
-        return Ok(String::new());
-    }
-    let api_key = api_key_header(&request.key)?;
-    let wav = audio::wav(&pcm);
-    let wav_bytes = wav.len();
-    let payload = batch_body(request, &wav);
-    tracing::debug!(
-        model = request.model,
-        audio_bytes = pcm.len(),
-        wav_bytes,
-        "sending Gemini batch request"
-    );
+    // Drop PCM, WAV, and JSON Value before awaiting network I/O.
+    let req = {
+        let mut pcm = Vec::new();
+        while let Some(chunk) = audio.recv().await {
+            pcm.extend_from_slice(&chunk);
+        }
+        if pcm.is_empty() {
+            return Ok(String::new());
+        }
+        let api_key = api_key_header(&request.key)?;
+        let audio_bytes = pcm.len();
+        let wav = audio::wav(&pcm);
+        drop(pcm);
+        let wav_bytes = wav.len();
+        let payload = batch_body(request, &wav);
+        drop(wav);
+        tracing::debug!(
+            model = request.model,
+            audio_bytes,
+            wav_bytes,
+            "sending Gemini batch request"
+        );
+        CLIENT
+            .post(format!("{base_url}/{}:generateContent", request.model))
+            .header("x-goog-api-key", api_key)
+            .json(&payload)
+            .build()
+            .map_err(|err| reqwest_network_error("request", err))?
+    };
     let start = Instant::now();
     let response = CLIENT
-        .post(format!("{base_url}/{}:generateContent", request.model))
-        .header("x-goog-api-key", api_key)
-        .json(&payload)
-        .send()
+        .execute(req)
         .await
         .map_err(|err| reqwest_network_error("request", err))?;
     let status = response.status();
@@ -181,7 +196,7 @@ fn prompt(request: &Request) -> String {
     }
     if !request.vocabulary.is_empty() {
         let terms = request.vocabulary.join(", ");
-        prompt += &[" These names and terms may come up: ", &terms, "."].concat();
+        let _ = write!(prompt, " These names and terms may come up: {terms}.");
     }
     prompt
 }
