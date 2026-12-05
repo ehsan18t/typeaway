@@ -217,18 +217,16 @@ impl Hotkeys {
                         return;
                     }
                     match event {
-                        Ok(event) => {
-                            if let Some(matched) = matcher.process(event.kind) {
-                                if !matches!(matched, HotkeyEvent::Dictation(Input::Cancel)) {
-                                    tracing::debug!(?matched, "hotkey matched");
-                                }
-                                if matcher.fired_with_win(matched) {
-                                    mask_start_menu();
-                                }
-                                on_event(matched);
+                        Ok(event) if let Some(matched) = matcher.process(event.kind) => {
+                            if !matches!(matched, HotkeyEvent::Dictation(Input::Cancel)) {
+                                tracing::debug!(?matched, "hotkey matched");
                             }
+                            if matcher.fired_with_win(matched) {
+                                mask_start_menu();
+                            }
+                            on_event(matched);
                         }
-                        Err(RecvTimeoutError::Timeout) => {}
+                        Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {
                             tracing::warn!("keyboard tap disconnected unexpectedly");
                             return;

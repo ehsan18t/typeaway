@@ -551,17 +551,15 @@ impl Controller {
             Some(CaptionsStopReason::KeyCleared) => {
                 self.captions_message("Live captions stopped — API key removed".into(), cx);
             }
-            Some(CaptionsStopReason::User | CaptionsStopReason::Restart) => {}
-            None => {
-                if let Some(Err(err)) = result {
-                    tracing::warn!(
-                        captions_id = id,
-                        category = err.category(),
-                        "live captions stream failed"
-                    );
-                    self.captions_message(format!("Live captions stopped: {err}"), cx);
-                }
+            None if let Some(Err(err)) = result => {
+                tracing::warn!(
+                    captions_id = id,
+                    category = err.category(),
+                    "live captions stream failed"
+                );
+                self.captions_message(format!("Live captions stopped: {err}"), cx);
             }
+            Some(CaptionsStopReason::User | CaptionsStopReason::Restart) | None => {}
         }
     }
 

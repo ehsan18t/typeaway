@@ -281,12 +281,12 @@ mod tests {
                 language.name
             );
         }
-        for pair in list.windows(2) {
+        for [a, b] in list.array_windows() {
             assert!(
-                pair[0].name < pair[1].name,
+                a.name < b.name,
                 "languages out of order: {:?} before {:?}",
-                pair[0].name,
-                pair[1].name
+                a.name,
+                b.name
             );
         }
     }

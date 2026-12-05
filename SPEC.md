@@ -87,7 +87,7 @@ Things to know:
 - **Pin the version.** `gpui-kit` pins an exact GPUI snapshot (`gpui-pre =0.3.15`). Don't add the
   crates.io `gpui` 0.2.2 crate; it's a different, older line. Add only `gpui-kit = "=0.12.0"` and
   upgrade on purpose.
-- **Build requirements:** Rust 1.92+.
+- **Build requirements:** Rust 1.95+.
   - Windows: Visual Studio 2022 Build Tools (C++), the MSVC toolchain and CMake.
   - Linux: dev packages for fontconfig, wayland, xkbcommon-x11, x11-xcb, vulkan.
 - **GPU requirement:**

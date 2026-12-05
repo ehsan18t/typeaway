@@ -176,35 +176,36 @@ impl CaptionState {
                     boundary = MessageBoundary::TurnEnd;
                 }
             }
-            StreamMode::Translate { turn_boundary } => {
-                if let Some(content) = message.server_content {
-                    if let Some(output) = content.output_transcription
-                        && !output.text.is_empty()
-                    {
-                        if *turn_boundary {
-                            if !self.socket_final.is_empty()
-                                && !self
-                                    .socket_final
-                                    .chars()
-                                    .last()
-                                    .is_some_and(char::is_whitespace)
-                                && !output.text.chars().next().is_some_and(char::is_whitespace)
-                            {
-                                self.socket_final.push(' ');
-                            }
-                            *turn_boundary = false;
+            StreamMode::Translate { turn_boundary }
+                if let Some(content) = message.server_content =>
+            {
+                if let Some(output) = content.output_transcription
+                    && !output.text.is_empty()
+                {
+                    if *turn_boundary {
+                        if !self.socket_final.is_empty()
+                            && !self
+                                .socket_final
+                                .chars()
+                                .last()
+                                .is_some_and(char::is_whitespace)
+                            && !output.text.chars().next().is_some_and(char::is_whitespace)
+                        {
+                            self.socket_final.push(' ');
                         }
-                        self.socket_final.push_str(&output.text);
+                        *turn_boundary = false;
                     }
-                    if content.turn_complete == Some(true) {
-                        *turn_boundary = true;
-                        boundary = MessageBoundary::TurnEnd;
-                    } else if content.generation_complete == Some(true) {
-                        *turn_boundary = true;
-                        boundary = MessageBoundary::GenerationEnd;
-                    }
+                    self.socket_final.push_str(&output.text);
+                }
+                if content.turn_complete == Some(true) {
+                    *turn_boundary = true;
+                    boundary = MessageBoundary::TurnEnd;
+                } else if content.generation_complete == Some(true) {
+                    *turn_boundary = true;
+                    boundary = MessageBoundary::GenerationEnd;
                 }
             }
+            StreamMode::Translate { .. } => {}
         }
         self.emit_text(on_update);
         boundary

@@ -405,11 +405,10 @@ fn run_converter(
                     "ignoring non-fatal audio stream notice"
                 );
             }
-            RawEvent::Error(source) => {
-                if let Some(cb) = on_error.take() {
-                    cb(Error::Device { kind, source });
-                }
+            RawEvent::Error(source) if let Some(cb) = on_error.take() => {
+                cb(Error::Device { kind, source });
             }
+            RawEvent::Error(_) => {}
         }
     }
     converter.finish();

@@ -151,7 +151,7 @@ On Linux, <kbd>Win</kbd> is your <kbd>Super</kbd> key. Shortcuts and microphone 
 - **Linux:** Requires a running Secret Service keyring (GNOME Keyring or KWallet) for API key storage. On GNOME Wayland, the floating overlay pill is unavailable because GNOME does not expose layer-shell; the tray icon and audio cues still show dictation state.
 
 <details>
-<summary><strong>Build from source</strong> (requires stable Rust 1.92 or newer)</summary>
+<summary><strong>Build from source</strong> (requires stable Rust 1.95 or newer)</summary>
 
 **Windows:** Install [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload (includes the Windows SDK), plus CMake, and use the MSVC Rust toolchain.
 

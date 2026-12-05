@@ -39,7 +39,7 @@ place. If a crate or a framework feature already does it, we use it.
 
 ## 3. Rust practices
 
-- **Edition 2024**, `rust-version = "1.92"`. Stable toolchain only.
+- **Edition 2024**, `rust-version = "1.95"`. Stable toolchain only.
 - **Errors:**
   - Each module that can fail exposes one `thiserror` enum with variants the caller acts on
     (they map to the user-facing errors in SPEC.md §8).
@@ -104,7 +104,7 @@ Use this in `Cargo.toml` when the crate is created:
 ```toml
 [package]
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 
 [lints.rust]
 unsafe_code = "deny"
