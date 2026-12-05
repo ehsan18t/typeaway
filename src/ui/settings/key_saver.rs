@@ -8,6 +8,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, SharedString, Styled as _, Task, Window,
 };
 
+use crate::app::{self, KeyStoreError};
 use crate::config::{self, Config};
 use crate::keys::{self, ApiKey};
 
@@ -82,6 +83,7 @@ impl KeySaver {
         }
         if let Err(err) = keys::save(&pending.provider_id, &pending.value) {
             tracing::error!("saving the API key failed: {err}");
+            cx.set_global(KeyStoreError(Some(app::key_store_setup_message(&err))));
             notify_error(
                 window,
                 self.window,
@@ -89,6 +91,9 @@ impl KeySaver {
                 cx,
             );
             return;
+        }
+        if cx.global::<KeyStoreError>().0.is_some() {
+            cx.set_global(KeyStoreError(None));
         }
         let is_current_provider = cx.global::<Config>().provider == pending.provider_id;
         let committed_non_empty = !pending.value.is_empty();
@@ -169,10 +174,19 @@ pub(in crate::ui) fn api_key_input(
 /// Switches provider, with that provider's stored key and default model.
 pub(super) fn set_provider(id: &str, key_saver: &Entity<KeySaver>, cx: &mut App) {
     key_saver.update(cx, |saver, cx| saver.flush(None, cx));
-    let key = keys::load(id).unwrap_or_else(|err| {
-        tracing::error!("loading the API key failed: {err}");
-        None
-    });
+    let key = match keys::load(id) {
+        Ok(key) => {
+            if cx.global::<KeyStoreError>().0.is_some() {
+                cx.set_global(KeyStoreError(None));
+            }
+            key
+        }
+        Err(err) => {
+            tracing::error!("loading the API key failed: {err}");
+            cx.set_global(KeyStoreError(Some(app::key_store_setup_message(&err))));
+            None
+        }
+    };
     let committed = key
         .as_ref()
         .map(|k| k.expose().trim().to_owned())

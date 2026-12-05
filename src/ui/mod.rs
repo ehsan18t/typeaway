@@ -25,7 +25,7 @@ use gpui_kit::{
     WindowBounds, WindowOptions, actions, div, img, px, size, transparent_black,
 };
 
-use crate::app::{Activity, CaptionsActive, Tokio};
+use crate::app::{Activity, CaptionsActive, KeyStoreError, Tokio};
 use crate::config::{Config, LIVE_CAPTIONS_SUPPORTED};
 use crate::history::History;
 use crate::{APP_ICON, audio, os_window};
@@ -214,6 +214,7 @@ impl MainView {
                 cx.notify();
             }),
             cx.observe_global::<History>(|_, cx| cx.notify()),
+            cx.observe_global::<KeyStoreError>(|_, cx| cx.notify()),
             cx.observe_global::<Activity>(|this, cx| {
                 let holding = matches!(cx.global::<Activity>(), Activity::Holding(_));
                 let holding_changed = holding != this.last_holding;

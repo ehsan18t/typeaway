@@ -15,7 +15,7 @@ use gpui_kit::{
 use super::home::keycap;
 use super::settings::api_key_input;
 use super::{MainView, SettingsPage};
-use crate::app::Activity;
+use crate::app::{Activity, KeyStoreError};
 use crate::config::Config;
 use crate::keys::ApiKey;
 use crate::provider::KeySource;
@@ -153,6 +153,7 @@ fn key_step(
         ),
         _ => None,
     };
+    let key_store_error = cx.global::<KeyStoreError>().0.clone();
     v_flex()
         .gap_1()
         .child(title(format!("Connect your {} key", provider.name())))
@@ -163,6 +164,22 @@ fn key_step(
             ),
             cx,
         ))
+        .when_some(key_store_error, |this, message| {
+            this.child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .mt_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme.danger.opacity(0.12))
+                    .text_sm()
+                    .text_color(theme.danger)
+                    .child(Icon::new(IconName::TriangleAlert).small().mt_0p5())
+                    .child(div().flex_1().min_w_0().child(message)),
+            )
+        })
         .child(key_source(provider.key_source(), cx))
         .child(
             h_flex()

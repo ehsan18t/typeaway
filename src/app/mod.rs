@@ -102,6 +102,27 @@ pub struct CaptionsActive(pub bool);
 
 impl Global for CaptionsActive {}
 
+/// Error from the OS credential store (e.g. no Secret Service daemon on Linux), shown in Setup
+/// until a key save or load succeeds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyStoreError(pub Option<String>);
+
+impl Global for KeyStoreError {}
+
+pub fn key_store_setup_message(err: &keyring_core::Error) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "Couldn't reach your system keychain ({err}). Start a Secret Service daemon (such as \
+             GNOME Keyring or KWallet) so Typeaway can store your API key securely."
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!("Couldn't access Windows Credential Manager ({err}).")
+    }
+}
+
 /// The controller's async runtime, for window work that needs one, like checking a key.
 pub struct Tokio(pub tokio::runtime::Handle);
 
@@ -140,10 +161,26 @@ fn forward_events(events: &Events, instance: Listener, cx: &mut App) {
 
 /// `instance` is this copy's claim from [`instance::claim`]; a later launch opens the window.
 pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
-    keys::init()?;
+    let mut key_store_error = None;
+    let store_ready = match keys::init() {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(error = %err, "credential store unavailable at startup");
+            key_store_error = Some(key_store_setup_message(&err));
+            false
+        }
+    };
     let (mut config, config_warning) = Config::load_or_recover()?;
     crate::logging::set_debug(config.debug_logging);
-    config.key = keys::load(config.provider().id())?;
+    if store_ready {
+        match keys::load(config.provider().id()) {
+            Ok(key) => config.key = key,
+            Err(err) => {
+                tracing::warn!(error = %err, "loading saved API key failed at startup");
+                key_store_error = Some(key_store_setup_message(&err));
+            }
+        }
+    }
     let needs_key = config.key.is_none();
     let (mut history, history_warning) = History::load_or_recover()?;
     history.prune_and_save(config.history_retention)?;
@@ -151,6 +188,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     cx.set_global(history);
     cx.set_global(Activity::Idle);
     cx.set_global(CaptionsActive(false));
+    cx.set_global(KeyStoreError(key_store_error));
 
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let events = Events(sender);
