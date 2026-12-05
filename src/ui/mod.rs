@@ -157,12 +157,13 @@ struct MainView {
     microphones: Vec<(SharedString, SharedString)>,
     /// Tracks `Config::microphone` so unrelated config edits don't re-enumerate devices.
     last_microphone: String,
-    /// `(id, name)` playback outputs, refreshed when opening the window, Settings, or Captions.
+    /// `(id, name)` playback outputs, refreshed off the UI thread when opening Settings/Captions.
     output_devices: Vec<(SharedString, SharedString)>,
     /// Actionable message when the captions capture backend (e.g. `PipeWire` on Linux) is absent.
     captions_unavailable: Option<SharedString>,
     /// Tracks `Config::captions_output_device` so unrelated config edits don't re-enumerate outputs.
     last_output_device: String,
+    output_devices_task: Option<Task<()>>,
     /// Cached OS start-up setting, refreshed when the window opens or reopens.
     autostart: bool,
     recorder: Entity<ShortcutRecorder>,
@@ -201,12 +202,11 @@ impl MainView {
                 }
             }),
             cx.observe_global::<Config>(|this, cx| {
-                let config = cx.global::<Config>();
                 // Without a key nothing works, so setup comes back, starting at the key.
-                if config.key.is_none() {
+                if cx.global::<Config>().key.is_none() {
                     this.setup = Some(setup::Step::Key);
                 }
-                this.sync_devices_from_config(config);
+                this.sync_devices_from_config(cx);
                 cx.notify();
             }),
             cx.observe_global::<History>(|_, cx| cx.notify()),
@@ -231,9 +231,8 @@ impl MainView {
                     if page == SettingsPage::Input.index() {
                         this.microphones = list_microphones();
                         cx.notify();
-                    } else if LIVE_CAPTIONS_SUPPORTED && page == SettingsPage::Captions.index() {
-                        (this.output_devices, this.captions_unavailable) = list_output_devices();
-                        cx.notify();
+                    } else if page == SettingsPage::Captions.index() {
+                        this.refresh_output_devices(cx);
                     }
                     this.recorder.update(cx, ShortcutRecorder::cancel);
                 }
@@ -249,17 +248,17 @@ impl MainView {
                 }
             }),
         ];
-        let (output_devices, captions_unavailable) = list_output_devices();
-        Self {
+        let mut view = Self {
             screen: Screen::Home,
             settings,
             settings_page,
             search,
             microphones: list_microphones(),
             last_microphone: cx.global::<Config>().microphone.clone(),
-            output_devices,
-            captions_unavailable,
+            output_devices: vec![(SharedString::default(), "Follow system default".into())],
+            captions_unavailable: None,
             last_output_device: cx.global::<Config>().captions_output_device.clone(),
+            output_devices_task: None,
             autostart: settings::read_autostart(),
             recorder,
             key_saver,
@@ -278,12 +277,39 @@ impl MainView {
             visible: true,
             last_holding: matches!(cx.global::<Activity>(), Activity::Holding(_)),
             _subscriptions: subscriptions,
-        }
+        };
+        view.refresh_output_devices(cx);
+        view
     }
 
-    fn sync_devices_from_config(&mut self, config: &Config) {
-        if config.microphone != self.last_microphone {
-            self.last_microphone.clone_from(&config.microphone);
+    fn refresh_output_devices(&mut self, cx: &mut Context<Self>) {
+        if !LIVE_CAPTIONS_SUPPORTED {
+            return;
+        }
+        let scan = cx.global::<Tokio>().0.spawn_blocking(list_output_devices);
+        self.output_devices_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok((devices, unavailable)) = scan.await {
+                let _ = this.update(cx, |main, cx| {
+                    main.output_devices = devices;
+                    main.captions_unavailable = unavailable;
+                    main.output_devices_task = None;
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    fn sync_devices_from_config(&mut self, cx: &mut Context<Self>) {
+        let (mic_changed, out_changed) = {
+            let config = cx.global::<Config>();
+            let mic =
+                (config.microphone != self.last_microphone).then(|| config.microphone.clone());
+            let out = (config.captions_output_device != self.last_output_device)
+                .then(|| config.captions_output_device.clone());
+            (mic, out)
+        };
+        if let Some(mic) = mic_changed {
+            self.last_microphone = mic;
             if !self.last_microphone.is_empty()
                 && !self
                     .microphones
@@ -293,16 +319,15 @@ impl MainView {
                 self.microphones = list_microphones();
             }
         }
-        if config.captions_output_device != self.last_output_device {
-            self.last_output_device
-                .clone_from(&config.captions_output_device);
+        if let Some(out) = out_changed {
+            self.last_output_device = out;
             if !self.last_output_device.is_empty()
                 && !self
                     .output_devices
                     .iter()
                     .any(|(id, _)| id.as_ref() == self.last_output_device.as_str())
             {
-                (self.output_devices, self.captions_unavailable) = list_output_devices();
+                self.refresh_output_devices(cx);
             }
         }
     }
@@ -310,7 +335,7 @@ impl MainView {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.visible = true;
         self.microphones = list_microphones();
-        (self.output_devices, self.captions_unavailable) = list_output_devices();
+        self.refresh_output_devices(cx);
         self.autostart = settings::read_autostart();
         cx.notify();
     }
@@ -342,7 +367,7 @@ impl MainView {
         self.screen = screen;
         if screen == Screen::Settings {
             self.microphones = list_microphones();
-            (self.output_devices, self.captions_unavailable) = list_output_devices();
+            self.refresh_output_devices(cx);
         }
         self.recorder.update(cx, ShortcutRecorder::cancel);
         cx.notify();
