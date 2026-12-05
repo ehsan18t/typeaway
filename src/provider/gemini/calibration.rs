@@ -17,21 +17,11 @@ use super::captions::{DeliveryStats, stream_captions_with_stats};
 use super::test_support::install_crypto_provider;
 use super::{TRANSLATE_MODEL, ws};
 use crate::audio::{
-    self, CHUNK_BYTES, convert_loopback_for_test, float_to_pcm_for_test,
-    resample_to_16k_mono_for_test,
+    self, CHUNK_BYTES, LevelerStats, convert_loopback_for_test, float_to_pcm_for_test,
 };
 use crate::keys::{self, ApiKey};
 use crate::provider::{CaptionAudio, CaptionMode, CaptionRequest, CaptionUpdate};
 
-const TARGET_DBFS: f32 = -20.0;
-const MIN_GAIN_DB: f32 = -12.0;
-const MAX_GAIN_DB: f32 = 30.0;
-const GATE_DBFS: f32 = -60.0;
-const ATTACK_SECS: f32 = 0.1;
-const RELEASE_SECS: f32 = 1.5;
-const GATE_TRANSITION_SECS: f32 = 0.2;
-const LIMITER_CEILING: f32 = 0.9;
-const WINDOW_SAMPLES: usize = CHUNK_BYTES / 2;
 const RAW_AUDIBLE_DBFS: f32 = -47.5;
 
 #[derive(Debug, Clone)]
@@ -170,122 +160,6 @@ fn read_wav(path: &Path) -> Result<WavAudio, String> {
     })
 }
 
-#[derive(Debug, Clone, Copy)]
-struct LevelerStats {
-    min_gain_db: f32,
-    max_gain_db: f32,
-    limited_samples: u64,
-}
-
-/// Phase 2 prototype leveler matching the Phase 3 starting specification:
-/// - 100 ms RMS windows on 16 kHz mono float before i16 quantization
-/// - -20 dBFS target, -12 to +30 dB gain, ~100 ms attack / 1.5 s release
-/// - Below -60 dBFS raw: hold gain estimate and smoothly move applied gain toward unity
-/// - Soft peak limiter with 0.9 ceiling
-struct PrototypeLeveler {
-    held_gain_db: f32,
-    gate_blend: f32,
-    applied_gain_db: f32,
-    min_gain_db: f32,
-    max_gain_db: f32,
-    limited_samples: u64,
-}
-
-impl PrototypeLeveler {
-    fn new() -> Self {
-        Self {
-            held_gain_db: 0.0,
-            gate_blend: 0.0,
-            applied_gain_db: 0.0,
-            min_gain_db: f32::INFINITY,
-            max_gain_db: f32::NEG_INFINITY,
-            limited_samples: 0,
-        }
-    }
-
-    fn process_block(&mut self, samples: &mut [f32]) {
-        if samples.is_empty() {
-            return;
-        }
-        #[allow(clippy::cast_precision_loss, reason = "block length <= 1600 samples")]
-        let dt = samples.len() as f32 / 16_000.0;
-        let sum_sq: f64 = samples
-            .iter()
-            .map(|&s| {
-                let d = f64::from(s);
-                d * d
-            })
-            .sum();
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            reason = "block length fits f64 and dBFS fits f32"
-        )]
-        let raw_dbfs = if sum_sq <= 0.0 {
-            f32::NEG_INFINITY
-        } else {
-            (10.0 * (sum_sq / samples.len() as f64).log10()) as f32
-        };
-
-        let gate_alpha = 1.0 - (-dt / GATE_TRANSITION_SECS).exp();
-        if raw_dbfs >= GATE_DBFS {
-            let desired_db = (TARGET_DBFS - raw_dbfs).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
-            let tau = if desired_db < self.held_gain_db {
-                ATTACK_SECS
-            } else {
-                RELEASE_SECS
-            };
-            let alpha = 1.0 - (-dt / tau).exp();
-            self.held_gain_db += alpha * (desired_db - self.held_gain_db);
-            self.gate_blend += gate_alpha * (1.0 - self.gate_blend);
-        } else {
-            // Below -60 dBFS: hold the gain estimate and smoothly blend applied gain to unity.
-            self.gate_blend += gate_alpha * (0.0 - self.gate_blend);
-        }
-
-        let start_gain_db = self.applied_gain_db;
-        let end_gain_db = self.held_gain_db * self.gate_blend;
-        self.applied_gain_db = end_gain_db;
-
-        self.min_gain_db = self.min_gain_db.min(end_gain_db);
-        self.max_gain_db = self.max_gain_db.max(end_gain_db);
-
-        let start_lin = db_to_linear(start_gain_db);
-        let end_lin = db_to_linear(end_gain_db);
-        let len = samples.len();
-        for (idx, sample) in samples.iter_mut().enumerate() {
-            #[allow(clippy::cast_precision_loss, reason = "sample index <= 1600")]
-            let frac = (idx + 1) as f32 / len as f32;
-            let gain = start_lin + (end_lin - start_lin) * frac;
-            let boosted = *sample * gain;
-            if boosted.abs() > LIMITER_CEILING {
-                self.limited_samples += 1;
-                let headroom = 1.0 - LIMITER_CEILING;
-                let excess = (boosted.abs() - LIMITER_CEILING) / headroom;
-                *sample = boosted.signum() * (LIMITER_CEILING + headroom * excess.tanh());
-            } else {
-                *sample = boosted;
-            }
-        }
-    }
-
-    fn stats(&self) -> LevelerStats {
-        if self.min_gain_db.is_infinite() {
-            LevelerStats {
-                min_gain_db: 0.0,
-                max_gain_db: 0.0,
-                limited_samples: self.limited_samples,
-            }
-        } else {
-            LevelerStats {
-                min_gain_db: self.min_gain_db,
-                max_gain_db: self.max_gain_db,
-                limited_samples: self.limited_samples,
-            }
-        }
-    }
-}
-
 fn db_to_linear(db: f32) -> f32 {
     10_f32.powf(db / 20.0)
 }
@@ -293,31 +167,32 @@ fn db_to_linear(db: f32) -> f32 {
 fn build_raw_and_leveled_streams(
     audio: &WavAudio,
 ) -> (Vec<CaptionAudio>, Vec<CaptionAudio>, LevelerStats) {
-    let raw_chunks =
-        convert_loopback_for_test(audio.sample_rate as usize, audio.channels, &audio.samples);
-    let raw_stream: Vec<CaptionAudio> = raw_chunks
-        .iter()
-        .map(|chunk| CaptionAudio {
-            pcm: chunk.pcm.clone(),
-            audible: chunk.has_real_audio && chunk.raw_dbfs >= RAW_AUDIBLE_DBFS,
-        })
-        .collect();
-
-    let mut mono_16k =
-        resample_to_16k_mono_for_test(audio.sample_rate as usize, audio.channels, &audio.samples);
-    let mut leveler = PrototypeLeveler::new();
-    let mut leveled_stream = Vec::with_capacity(raw_chunks.len());
-    for (idx, block) in mono_16k.chunks_mut(WINDOW_SAMPLES).enumerate() {
-        leveler.process_block(block);
-        let audible = raw_chunks
-            .get(idx)
-            .is_some_and(|c| c.has_real_audio && c.raw_dbfs >= RAW_AUDIBLE_DBFS);
-        leveled_stream.push(CaptionAudio {
-            pcm: float_to_pcm_for_test(block),
-            audible,
-        });
-    }
-    (raw_stream, leveled_stream, leveler.stats())
+    let (raw_chunks, _) = convert_loopback_for_test(
+        audio.sample_rate as usize,
+        audio.channels,
+        &audio.samples,
+        false,
+    );
+    let (leveled_chunks, stats) = convert_loopback_for_test(
+        audio.sample_rate as usize,
+        audio.channels,
+        &audio.samples,
+        true,
+    );
+    let to_caption_audio = |chunks: Vec<audio::LoopbackChunk>| {
+        chunks
+            .into_iter()
+            .map(|chunk| CaptionAudio {
+                pcm: chunk.pcm,
+                audible: chunk.has_real_audio && chunk.raw_dbfs >= RAW_AUDIBLE_DBFS,
+            })
+            .collect()
+    };
+    (
+        to_caption_audio(raw_chunks),
+        to_caption_audio(leveled_chunks),
+        stats.expect("leveled conversion returns stats"),
+    )
 }
 
 fn generate_hiss(rate: u32, channels: u16, secs: usize, target_dbfs: f32) -> WavAudio {
@@ -535,76 +410,6 @@ fn wav_float32_and_pcm16_round_trip() {
     assert!((loaded_pcm.samples[1] - 0.5).abs() < 1e-3);
 
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn prototype_leveler_handles_quiet_speech_hiss_silence_peaks_and_cutoff_crossing() {
-    // Digital silence stays exact zero at unity.
-    let mut silence = vec![0.0_f32; WINDOW_SAMPLES * 5];
-    let mut leveler = PrototypeLeveler::new();
-    for block in silence.chunks_mut(WINDOW_SAMPLES) {
-        leveler.process_block(block);
-    }
-    assert!(silence.iter().all(|&s| s == 0.0));
-    assert_eq!(leveler.stats().limited_samples, 0);
-
-    // -45 dBFS speech is raised smoothly toward -20 dBFS without clipping.
-    let quiet_wav = generate_hiss(16_000, 1, 5, -45.0);
-    let mut quiet = quiet_wav.samples;
-    let mut leveler = PrototypeLeveler::new();
-    for block in quiet.chunks_mut(WINDOW_SAMPLES) {
-        leveler.process_block(block);
-    }
-    let tail = &quiet[quiet.len() - WINDOW_SAMPLES..];
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        reason = "test RMS check"
-    )]
-    let tail_db = (10.0
-        * (tail
-            .iter()
-            .map(|&s| f64::from(s) * f64::from(s))
-            .sum::<f64>()
-            / tail.len() as f64)
-            .log10()) as f32;
-    assert!(
-        (-24.0..=-18.0).contains(&tail_db),
-        "expected leveled -45 dBFS tail near -20 dBFS, got {tail_db}"
-    );
-    assert!(leveler.stats().max_gain_db > 20.0);
-
-    // -70 dBFS noise stays below -60 dBFS gate at unity (no gain boost).
-    let sub_gate_wav = generate_hiss(16_000, 1, 3, -70.0);
-    let mut sub_gate = sub_gate_wav.samples;
-    let mut leveler = PrototypeLeveler::new();
-    for block in sub_gate.chunks_mut(WINDOW_SAMPLES) {
-        leveler.process_block(block);
-    }
-    assert!(leveler.stats().max_gain_db.abs() < 1e-4);
-
-    // Peaks above 1.0 are softly limited below 1.0 and counted.
-    let mut loud = vec![1.5_f32; WINDOW_SAMPLES];
-    let mut leveler = PrototypeLeveler::new();
-    leveler.process_block(&mut loud);
-    assert!(loud.iter().all(|&s| s.abs() < 1.0));
-    assert!(leveler.stats().limited_samples > 0);
-
-    // Smooth crossing across -60 dBFS has no abrupt block-boundary jump.
-    let crossing = generate_crossing_ramp(16_000, 1, 4);
-    let mut ramped = crossing.samples;
-    let mut leveler = PrototypeLeveler::new();
-    for block in ramped.chunks_mut(WINDOW_SAMPLES) {
-        leveler.process_block(block);
-    }
-    let max_step = ramped
-        .windows(2)
-        .map(|w| (w[1] - w[0]).abs())
-        .fold(0.0_f32, f32::max);
-    assert!(
-        max_step < 0.08,
-        "expected smooth transition across -60 dBFS cutoff, got max_step={max_step}"
-    );
 }
 
 #[test]
