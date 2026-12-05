@@ -272,7 +272,7 @@ impl History {
     }
 
     fn count(&mut self, entry: &Entry) {
-        if entry.kind != EntryKind::Dictation {
+        if entry.kind != EntryKind::Dictation || !matches!(entry.transcript, Transcript::Text(_)) {
             return;
         }
         let today = ZonedDateTime::now().date();
@@ -350,7 +350,7 @@ impl History {
     }
 
     /// Drops entries older than `retention`, with their recordings.
-    pub fn prune(&mut self, retention: Retention) -> io::Result<()> {
+    fn prune(&mut self, retention: Retention) -> io::Result<()> {
         self.prune_changed(retention).map(|_| ())
     }
 
@@ -418,6 +418,9 @@ pub fn record(cx: &mut App, transcript: Transcript, pcm: &[u8], seconds: f64) ->
         config.save_audio,
         config.history_retention,
     );
+    if !keep && matches!(transcript, Transcript::Failed(_)) {
+        return None;
+    }
     let now = Timestamp::now();
     let entry = Entry {
         id: u64::try_from(now.as_millisecond()).unwrap_or_default(),
@@ -429,9 +432,7 @@ pub fn record(cx: &mut App, transcript: Transcript, pcm: &[u8], seconds: f64) ->
     };
     let mut kept = None;
     update(cx, |history| {
-        if matches!(entry.transcript, Transcript::Text(_)) {
-            history.count(&entry);
-        }
+        history.count(&entry);
         if keep {
             kept = Some(history.add(entry, pcm, save_audio)?);
             history.prune(retention)?;
@@ -606,13 +607,16 @@ mod tests {
     #[test]
     fn totals_count_successes_only() {
         let mut history = history("totals");
-        for transcript in [text("one two three"), failed()] {
-            let entry = entry(1, transcript, 0);
-            if matches!(entry.transcript, Transcript::Text(_)) {
-                history.count(&entry);
-            }
-        }
+        history.count(&entry(1, failed(), 0));
+        assert_eq!(history.total.dictations, 0);
+        assert_eq!(history.total.words, 0);
+        assert_eq!(history.today().dictations, 0);
+        assert_eq!(history.today().words, 0);
+
+        history.count(&entry(2, text("one two three"), 0));
         assert_eq!(history.total.dictations, 1);
+        assert_eq!(history.total.words, 3);
+        assert_eq!(history.today().dictations, 1);
         assert_eq!(history.today().words, 3);
     }
 
