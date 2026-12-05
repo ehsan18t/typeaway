@@ -178,6 +178,8 @@ struct MainView {
     key_check_task: Option<Task<()>>,
     /// Setup's box to dictate into.
     try_it: Entity<InputState>,
+    visible: bool,
+    last_holding: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -220,7 +222,18 @@ impl MainView {
                 cx.notify();
             }),
             cx.observe_global::<History>(|_, cx| cx.notify()),
-            cx.observe_global::<Activity>(|_, cx| cx.notify()),
+            cx.observe_global::<Activity>(|this, cx| {
+                let holding = matches!(cx.global::<Activity>(), Activity::Holding(_));
+                let holding_changed = holding != this.last_holding;
+                this.last_holding = holding;
+                if this.visible
+                    && this.screen == Screen::Home
+                    && (this.setup.is_none()
+                        || (this.setup == Some(setup::Step::Shortcut) && holding_changed))
+                {
+                    cx.notify();
+                }
+            }),
             cx.observe(&recorder, |_, _, cx| cx.notify()),
             cx.observe(&settings, |this, settings, cx| {
                 let page = settings.read(cx).selected_index().page_ix;
@@ -266,11 +279,14 @@ impl MainView {
             key_check: None,
             key_check_task: None,
             try_it,
+            visible: true,
+            last_holding: matches!(cx.global::<Activity>(), Activity::Holding(_)),
             _subscriptions: subscriptions,
         }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.visible = true;
         self.microphones = list_microphones();
         self.autostart = settings::read_autostart();
         cx.notify();
@@ -282,6 +298,7 @@ impl MainView {
     }
 
     fn prepare_hide(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.visible = false;
         self.recorder.update(cx, ShortcutRecorder::cancel);
         self.key_saver
             .update(cx, |saver, cx| saver.flush(window, cx));

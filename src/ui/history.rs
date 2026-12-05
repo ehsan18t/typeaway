@@ -103,8 +103,35 @@ fn search_row(search: &Entity<InputState>, cx: &App) -> impl IntoElement {
 
 fn matches(entry: &Entry, query: &str) -> bool {
     match &entry.transcript {
-        Transcript::Text(text) | Transcript::Failed(text) => text.to_lowercase().contains(query),
+        Transcript::Text(text) | Transcript::Failed(text) => contains_ignore_case(text, query),
     }
+}
+
+/// Case-insensitive substring check against an already-lowercased needle without allocating a
+/// lowercased copy of `haystack`.
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        return haystack
+            .as_bytes()
+            .windows(needle_lower.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_lower.as_bytes()));
+    }
+    let Some(first) = needle_lower.chars().next() else {
+        return true;
+    };
+    for (idx, ch) in haystack.char_indices() {
+        if ch.to_lowercase().next() != Some(first) {
+            continue;
+        }
+        let mut hay = haystack[idx..].chars().flat_map(char::to_lowercase);
+        if needle_lower.chars().all(|n| hay.next() == Some(n)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The newest dictation, when it failed and its banner wasn't dismissed.
@@ -607,7 +634,7 @@ pub(super) fn minutes(seconds: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{grouped, length, minutes};
+    use super::{contains_ignore_case, grouped, length, minutes};
 
     #[test]
     fn numbers_read_naturally() {
@@ -620,5 +647,17 @@ mod tests {
         assert_eq!(minutes(90.), "2 min");
         assert_eq!(minutes(3600.), "1 h");
         assert_eq!(minutes(3900.), "1 h 5 min");
+    }
+
+    #[test]
+    fn case_insensitive_search_handles_ascii_and_unicode() {
+        assert!(contains_ignore_case("Hello World", ""));
+        assert!(contains_ignore_case("Hello World", "world"));
+        assert!(contains_ignore_case("café — HELLO!", "hello"));
+        assert!(!contains_ignore_case("hi", "hello"));
+        assert!(contains_ignore_case("Un CAFÉ s'il vous plaît", "café"));
+        assert!(contains_ignore_case("Привет мир", "привет"));
+        assert!(contains_ignore_case("আমি বাংলায় গান গাই", "বাংলা"));
+        assert!(!contains_ignore_case("Un café", "thé"));
     }
 }
