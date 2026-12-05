@@ -16,8 +16,8 @@
    (Google AI Studio) is the first and default provider. Others can be added later without
    touching the rest of the app.
 3. **No silent failures.** Every failure (no key, bad key, rate limit, network, microphone, paste)
-   shows a clear message. A failed dictation is never lost: the last recording and last text stay
-   in memory so the user can retry or paste again.
+   shows a clear message. A failed dictation is never lost: its recording is kept in History (when
+   History saves recordings) so the user can retry it.
 4. **Privacy.** Keys live only in the OS credential store. Transcripts and recordings are written
    only to the local history folder, as History settings allow: "Save transcripts" (default on),
    "Save recordings" (never / only when transcription fails (default) / always), kept 30 days by
@@ -363,6 +363,11 @@ its provider's list.
 - **Hotkey conflicts are real:** `Ctrl+Alt+Space` was already registered by another app on the test
   machine. Registration failure must be shown to the user with a way to pick another hotkey.
 - Idle memory (debug build): ~53 MB with no windows; ~73 MB after the pill has been shown once.
+- Memory (release build, 2026-12-05): 47 MB working set idle; the window adds about 20 MB that
+  GPUI keeps while it's hidden (it can't free a window's graphics memory short of destroying it,
+  which leaks more). So the app hands idle pages back to Windows (`EmptyWorkingSet`) when the
+  window closes, and 30 s after starting in the tray or after a dictation; idle, it then shows a few MB in Task Manager.
+  Repeated opening, the tray menu, the live pill and the microphone kept memory flat.
 - Debug builds log `0x887A002D` (DirectX debug layer not installed). Harmless.
 
 ### Still to run

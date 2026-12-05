@@ -9,6 +9,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient,
 };
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, IsIconic, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync,
@@ -110,6 +112,15 @@ pub fn place_menu(window: &Window, size: Size<Pixels>) {
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
+}
+
+/// Hands the memory the app isn't touching back to Windows. A tray app spends most of its time
+/// idle, and Windows otherwise keeps the hidden windows' pages counted against it; the few that
+/// are needed again come back on their own.
+pub fn release_idle_memory() {
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing. Failing only leaves
+    // the memory where it was.
+    let _ = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
 }
 
 pub fn is_minimized(window: &Window) -> bool {

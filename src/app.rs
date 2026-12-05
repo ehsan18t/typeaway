@@ -22,10 +22,12 @@ use crate::provider::{self, Outcome, Provider};
 use crate::session::{Command, Input, Session};
 use crate::tray::{Action, Tray};
 use crate::tray_menu::{self, TrayMenu};
-use crate::{instance, keys, paste, ui};
+use crate::{instance, keys, os_window, paste, ui};
 
 /// How long a message such as an error stays on screen.
 const MESSAGE_DURATION: Duration = Duration::from_secs(4);
+/// How long after starting or a dictation the app counts as idle.
+const IDLE_AFTER: Duration = Duration::from_secs(30);
 /// Maximum length of a single recording session, matching the Gemini Live API cap.
 const SESSION_LIMIT: Duration = Duration::from_mins(10);
 
@@ -46,6 +48,8 @@ pub enum Event {
     Pasted(u64, Result<(), paste::Error>),
     HideMessage(u64),
     HistoryChanged,
+    /// The pill has been hidden this long, unless a newer pill state is set, see `message_id`.
+    Idle(u64),
     ConfigChanged,
     /// The tray icon was right-clicked.
     TrayMenu,
@@ -178,6 +182,9 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     }
     if needs_key {
         controller.open_window(cx);
+    } else {
+        // Starting up touches far more memory than waiting in the tray needs.
+        controller.release_when_idle(cx);
     }
     let warnings: Vec<String> = [config_warning, history_warning]
         .into_iter()
@@ -260,17 +267,7 @@ impl Controller {
             Event::Hotkey(input) => self.input(input, cx),
             Event::OpenWindow => self.open_window(cx),
             Event::RetryEntry(id) => self.retry_entry(id, cx),
-            Event::Menu(id) => match self.tray.action(&id) {
-                Some(Action::Open) => self.open_window(cx),
-                Some(Action::Quit) => {
-                    tracing::info!("quit requested");
-                    cx.quit();
-                }
-                Some(Action::Microphone(id)) => config::update(cx, |c| c.microphone = id),
-                Some(Action::Model(id)) => config::update(cx, |c| c.model = id.into()),
-                Some(Action::FreeTier) => config::update(cx, |c| c.free_tier = !c.free_tier),
-                None => {}
-            },
+            Event::Menu(id) => self.menu_action(&id, cx),
             Event::RecordingShortcut(true) => {
                 tracing::debug!("recording a shortcut; hotkeys paused");
                 self.hotkeys = None;
@@ -350,6 +347,11 @@ impl Controller {
                 }
             }
             Event::HistoryChanged => self.mark_waiting(cx),
+            Event::Idle(id) => {
+                if id == self.message_id && self.session.is_idle() {
+                    os_window::release_idle_memory();
+                }
+            }
             Event::ConfigChanged => self.show_choices(false, cx),
             Event::TrayMenu => self.show_menu(cx),
         }
@@ -696,6 +698,19 @@ impl Controller {
         {
             self.pill = None;
         }
+        self.release_when_idle(cx);
+    }
+
+    /// Once the app has been idle for a while, hands the memory it used back to Windows. Waiting
+    /// keeps a quick next dictation from paying to bring it back.
+    fn release_when_idle(&self, cx: &mut App) {
+        let id = self.message_id;
+        let events = self.events.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(IDLE_AFTER).await;
+            events.send(Event::Idle(id));
+        })
+        .detach();
     }
 
     /// Shows the current microphone, model and tier in the tray, listing microphones afresh when
@@ -712,6 +727,20 @@ impl Controller {
             .show_choices(cx.global::<Config>(), &self.microphones)
         {
             tracing::warn!(error = %err, "can't update the tray menu");
+        }
+    }
+
+    fn menu_action(&mut self, id: &MenuId, cx: &mut App) {
+        match self.tray.action(id) {
+            Some(Action::Open) => self.open_window(cx),
+            Some(Action::Quit) => {
+                tracing::info!("quit requested");
+                cx.quit();
+            }
+            Some(Action::Microphone(id)) => config::update(cx, |c| c.microphone = id),
+            Some(Action::Model(id)) => config::update(cx, |c| c.model = id.into()),
+            Some(Action::FreeTier) => config::update(cx, |c| c.free_tier = !c.free_tier),
+            None => {}
         }
     }
 

@@ -79,6 +79,7 @@ fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak.update(cx, |view, cx| view.prepare_hide(Some(window), cx));
             os_window::hide(window);
+            os_window::release_idle_memory();
             false
         });
         view
@@ -156,6 +157,7 @@ impl MainView {
                 if os_window::is_minimized(window) {
                     this.prepare_hide(Some(window), cx);
                     os_window::hide(window);
+                    os_window::release_idle_memory();
                 }
             }),
             cx.observe_global::<Config>(|this, cx| {
