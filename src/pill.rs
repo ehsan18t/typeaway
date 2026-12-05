@@ -221,7 +221,7 @@ pub fn open(
                 visible: true,
                 default_origin,
             };
-            place(&mut pill, window, captions_rect);
+            place(&mut pill, window, captions_rect, false, cx);
             pill
         })
     })
@@ -246,8 +246,7 @@ pub fn set(
         pill.state = state;
         pill.visible = true;
         if !was_visible {
-            place(pill, window, captions_rect);
-            os_window::show_inactive(window);
+            place(pill, window, captions_rect, true, cx);
         }
         cx.notify();
     }) {
@@ -261,15 +260,24 @@ pub fn set(
 
 /// Repositions the pill if it is currently visible (called when captions open, hide or move).
 pub fn reposition(handle: WindowHandle<Pill>, captions_rect: Option<PhysicalRect>, cx: &mut App) {
-    let _ = handle.update(cx, |pill, window, _| {
+    let _ = handle.update(cx, |pill, window, cx| {
         if pill.visible {
-            place(pill, window, captions_rect);
+            place(pill, window, captions_rect, false, cx);
         }
     });
 }
 
-fn place(pill: &mut Pill, window: &Window, captions_rect: Option<PhysicalRect>) {
+fn place(
+    pill: &mut Pill,
+    window: &Window,
+    captions_rect: Option<PhysicalRect>,
+    show: bool,
+    cx: &App,
+) {
     let Some(current) = os_window::rect(window) else {
+        if show {
+            os_window::show_inactive(window);
+        }
         return;
     };
     let (default_x, default_y) = *pill
@@ -292,8 +300,12 @@ fn place(pill: &mut Pill, window: &Window, captions_rect: Option<PhysicalRect>) 
         }
         _ => (default_x, default_y),
     };
-    if current.left != target_x || current.top != target_y {
-        os_window::move_to(window, target_x, target_y);
+    let needs_move = current.left != target_x || current.top != target_y;
+    match (needs_move, show) {
+        (true, true) => os_window::move_to_and_show_inactive(window, target_x, target_y, cx),
+        (true, false) => os_window::move_to(window, target_x, target_y, cx),
+        (false, true) => os_window::show_inactive(window),
+        (false, false) => {}
     }
 }
 

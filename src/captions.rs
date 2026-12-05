@@ -334,7 +334,9 @@ pub fn open(
         os_window::no_activate(window);
         os_window::resizable(window);
         let initial = os_window::rect(window);
-        restore_placement(window, cx);
+        if let Some((x, y, width, height)) = saved_rect(window, cx) {
+            os_window::move_resize(window, x, y, width, height, cx);
+        }
         let click_through = state.click_through;
         os_window::set_click_through(window, click_through);
         cx.new(|cx| {
@@ -366,19 +368,17 @@ pub fn open(
     })
 }
 
-/// Puts the window back where, and as big as, it was last left.
-fn restore_placement(window: &Window, cx: &App) {
+/// Saved position and size to restore, falling back to the window's current bounds per axis.
+fn saved_rect(window: &Window, cx: &App) -> Option<(i32, i32, i32, i32)> {
     let config = cx.global::<Config>();
     let (saved_pos, saved_size) = (config.captions_position, config.captions_size);
     if saved_pos.is_none() && saved_size.is_none() {
-        return;
+        return None;
     }
-    let Some(current) = os_window::rect(window) else {
-        return;
-    };
+    let current = os_window::rect(window)?;
     let (x, y) = saved_pos.unwrap_or((current.left, current.top));
     let (width, height) = saved_size.unwrap_or((current.width(), current.height()));
-    os_window::move_resize(window, x, y, width, height);
+    Some((x, y, width, height))
 }
 
 /// Remembers a moved or resized window, but not the default placement it opened with.
@@ -411,9 +411,12 @@ pub fn show(handle: WindowHandle<Captions>, state: ViewState, cx: &mut App) -> b
     match handle.update(cx, |captions, window, cx| {
         captions.state = state;
         captions.levels = [0.; BARS];
-        restore_placement(window, cx);
         apply_click_through(captions, window);
-        os_window::show_inactive(window);
+        if let Some((x, y, width, height)) = saved_rect(window, cx) {
+            os_window::move_resize_and_show_inactive(window, x, y, width, height, cx);
+        } else {
+            os_window::show_inactive(window);
+        }
         cx.notify();
     }) {
         Ok(()) => true,

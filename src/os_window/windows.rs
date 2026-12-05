@@ -1,24 +1,28 @@
 #![allow(unsafe_code)]
 
-use gpui_kit::{Pixels, Size, Window};
+use std::cell::RefCell;
+
+use gpui_kit::{App, Pixels, Size, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    ScreenToClient,
 };
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindow,
     LWA_ALPHA, MA_NOACTIVATE, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETCURSOR, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETCURSOR, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TRANSPARENT,
 };
 
@@ -29,6 +33,11 @@ const RESIZE_SUBCLASS_ID: usize = 2;
 /// Width of the invisible grab band along each edge, in physical pixels.
 const RESIZE_BORDER: i32 = 8;
 
+thread_local! {
+    /// Per-HWND visibility sequence so a deferred show task never reveals a window hidden since.
+    static VISIBILITY_SEQ: RefCell<Vec<(isize, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Hides the window and its taskbar button.
 pub fn hide(window: &Window) {
     set(window, SW_HIDE);
@@ -36,14 +45,18 @@ pub fn hide(window: &Window) {
 
 pub fn show(window: &Window) {
     set(window, SW_SHOW);
+    sync_pointer(hwnd(window));
+}
+
+fn sync_pointer(handle: HWND) {
     // GPUI learns where the pointer is only from mouse messages. A window hidden by a click on its
     // close button would come back with that button still hovered, so tell it where it really is.
     let mut pointer = POINT::default();
-    // SAFETY: the handle belongs to a live GPUI window and `pointer` is a valid in-out pointer.
+    // SAFETY: `handle` belongs to a live GPUI window and `pointer` is a valid in-out pointer.
     // If either call fails, the window just keeps its old idea of the pointer.
     unsafe {
         if GetCursorPos(&raw mut pointer).is_ok()
-            && ScreenToClient(hwnd(window), &raw mut pointer).as_bool()
+            && ScreenToClient(handle, &raw mut pointer).as_bool()
         {
             #[allow(
                 clippy::cast_sign_loss,
@@ -54,7 +67,7 @@ pub fn show(window: &Window) {
             let position = LPARAM(
                 ((u32::from(pointer.y as u16) << 16) | u32::from(pointer.x as u16)) as isize,
             );
-            let _ = PostMessageW(Some(hwnd(window)), WM_MOUSEMOVE, WPARAM(0), position);
+            let _ = PostMessageW(Some(handle), WM_MOUSEMOVE, WPARAM(0), position);
         }
     }
 }
@@ -148,75 +161,160 @@ pub fn rect(window: &Window) -> Option<PhysicalRect> {
 }
 
 /// Moves the window to `(x, y)` in physical pixels, clamped to the nearest monitor's work area.
-pub fn move_to(window: &Window, x: i32, y: i32) {
+pub fn move_to(window: &Window, x: i32, y: i32, cx: &App) {
     if let Some(current) = rect(window) {
-        move_resize(window, x, y, current.width(), current.height());
+        move_resize_impl(window, x, y, current.width(), current.height(), false, cx);
+    }
+}
+
+/// Moves the window to `(x, y)` and shows it without activating, in one deferred foreground step
+/// so `SetWindowPos` never re-enters an `AppCell` borrow and the window never flashes before moving.
+pub fn move_to_and_show_inactive(window: &Window, x: i32, y: i32, cx: &App) {
+    if let Some(current) = rect(window) {
+        move_resize_impl(window, x, y, current.width(), current.height(), true, cx);
+    } else {
+        show_inactive(window);
     }
 }
 
 /// Moves and sizes the window in physical pixels, kept inside the nearest monitor's work area.
-pub fn move_resize(window: &Window, x: i32, y: i32, width: i32, height: i32) {
+pub fn move_resize(window: &Window, x: i32, y: i32, width: i32, height: i32, cx: &App) {
+    move_resize_impl(window, x, y, width, height, false, cx);
+}
+
+/// Moves, resizes, and shows the window without activating, in one deferred foreground step.
+pub fn move_resize_and_show_inactive(
+    window: &Window,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    cx: &App,
+) {
+    move_resize_impl(window, x, y, width, height, true, cx);
+}
+
+fn move_resize_impl(
+    window: &Window,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    show_inactive_after: bool,
+    cx: &App,
+) {
     let center = POINT {
         x: x.saturating_add(width / 2),
         y: y.saturating_add(height / 2),
     };
-    let Some(area) = work_area(center) else {
+    let Some((_, area)) = monitor_work_area(center) else {
+        if show_inactive_after {
+            show_inactive(window);
+        }
         return;
     };
     let width = width.min(area.right - area.left);
     let height = height.min(area.bottom - area.top);
     let x = x.clamp(area.left, area.right - width);
     let y = y.clamp(area.top, area.bottom - height);
-    // Async for the same reason as `set`. SAFETY: the handle belongs to a live GPUI window; a
-    // failed move only leaves the window where it was.
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd(window),
-            None,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        )
+    let target = PhysicalRect {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + height,
     };
-}
-
-/// Places a menu window, `size` big, at the mouse pointer: it starts at the pointer and rises from
-/// it, moved left or up only as far as it takes to stay in the screen's work area.
-pub fn place_menu(window: &Window, size: Size<Pixels>) {
-    let mut cursor = POINT::default();
-    // SAFETY: `cursor` is a valid out pointer for the call.
-    if unsafe { GetCursorPos(&raw mut cursor) }.is_err() {
+    if rect(window) == Some(target) {
+        if show_inactive_after {
+            show_inactive(window);
+        }
         return;
     }
-    let Some(area) = work_area(cursor) else {
-        return;
+    let handle = hwnd(window);
+    let raw = handle.0 as isize;
+    let seq = show_inactive_after.then(|| bump_visibility_seq(handle));
+    cx.foreground_executor()
+        .spawn(async move {
+            let handle = HWND(raw as *mut _);
+            // SAFETY: `raw` came from a live GPUI window and `IsWindow` confirms it still exists.
+            // Dispatching on the foreground executor runs outside any `AppCell` borrow so Win32's
+            // synchronous window messages do not re-enter GPUI, and keeps move-before-show atomic.
+            unsafe {
+                if !IsWindow(Some(handle)).as_bool() {
+                    return;
+                }
+                let _ = SetWindowPos(
+                    handle,
+                    None,
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if let Some(expected) = seq
+                    && is_current_visibility_seq(handle, expected)
+                {
+                    let _ = ShowWindow(handle, SW_SHOWNOACTIVATE);
+                }
+            }
+        })
+        .detach();
+}
+
+/// Places a menu window, `size` big, at the mouse pointer and shows and activates it in one
+/// deferred foreground step: it starts at the pointer and rises from it, moved left or up only as
+/// far as it takes to stay in the screen's work area.
+pub fn place_menu_and_show(window: &Window, size: Size<Pixels>, cx: &App) {
+    let mut cursor = POINT::default();
+    // SAFETY: `cursor` is a valid out pointer for the call.
+    let placement = if unsafe { GetCursorPos(&raw mut cursor) }.is_ok()
+        && let Some((monitor, area)) = monitor_work_area(cursor)
+    {
+        let scale = monitor_scale(monitor, window.scale_factor());
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a window is a few hundred pixels across"
+        )]
+        let physical = |length: Pixels| (f32::from(length) * scale).round() as i32;
+        let (width, height) = (physical(size.width), physical(size.height));
+        let x = cursor
+            .x
+            .clamp(area.left, (area.right - width).max(area.left));
+        let y = (cursor.y - height).clamp(area.top, (area.bottom - height).max(area.top));
+        Some((x, y))
+    } else {
+        None
     };
-    let scale = window.scale_factor();
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "a window is a few hundred pixels across"
-    )]
-    let physical = |length: Pixels| (f32::from(length) * scale).round() as i32;
-    let (width, height) = (physical(size.width), physical(size.height));
-    let x = cursor
-        .x
-        .clamp(area.left, (area.right - width).max(area.left));
-    let y = (cursor.y - height).clamp(area.top, (area.bottom - height).max(area.top));
-    // Async for the same reason as `set`. SAFETY: the handle belongs to a live GPUI window; a
-    // failed move only leaves the window where it was.
-    let _ = unsafe {
-        SetWindowPos(
-            hwnd(window),
-            None,
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        )
-    };
+    let handle = hwnd(window);
+    let raw = handle.0 as isize;
+    let seq = bump_visibility_seq(handle);
+    cx.foreground_executor()
+        .spawn(async move {
+            let handle = HWND(raw as *mut _);
+            // SAFETY: `raw` came from a live GPUI window and `IsWindow` confirms it still exists.
+            // Dispatching on the foreground executor avoids `SetWindowPos`/`ShowWindow` re-entrancy
+            // while GPUI holds an `AppCell` borrow, and keeps move-before-show atomic.
+            unsafe {
+                if !IsWindow(Some(handle)).as_bool() || !is_current_visibility_seq(handle, seq) {
+                    return;
+                }
+                if let Some((x, y)) = placement {
+                    let _ = SetWindowPos(
+                        handle,
+                        None,
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                let _ = ShowWindow(handle, SW_SHOW);
+                let _ = SetForegroundWindow(handle);
+            }
+            sync_pointer(handle);
+        })
+        .detach();
 }
 
 /// Hands the memory the app isn't touching back to Windows. A tray app spends most of its time
@@ -234,14 +332,39 @@ pub fn is_minimized(window: &Window) -> bool {
 }
 
 fn set(window: &Window, command: SHOW_WINDOW_CMD) {
+    let handle = hwnd(window);
+    bump_visibility_seq(handle);
     // Async, because we're called while GPUI holds the app: a synchronous ShowWindow would run
     // the window's message handler inside that, and GPUI would drop the messages and frames.
     // SAFETY: the handle belongs to a live GPUI window. The return value is the previous
     // visibility, not an error.
-    let _ = unsafe { ShowWindowAsync(hwnd(window), command) };
+    let _ = unsafe { ShowWindowAsync(handle, command) };
 }
 
-fn work_area(point: POINT) -> Option<RECT> {
+fn bump_visibility_seq(handle: HWND) -> u64 {
+    let key = handle.0 as isize;
+    VISIBILITY_SEQ.with_borrow_mut(|entries| {
+        if let Some((_, seq)) = entries.iter_mut().find(|(k, _)| *k == key) {
+            *seq += 1;
+            *seq
+        } else {
+            entries.push((key, 1));
+            1
+        }
+    })
+}
+
+fn is_current_visibility_seq(handle: HWND, expected: u64) -> bool {
+    let key = handle.0 as isize;
+    VISIBILITY_SEQ.with_borrow(|entries| {
+        entries
+            .iter()
+            .find(|(k, _)| *k == key)
+            .is_some_and(|(_, seq)| *seq == expected)
+    })
+}
+
+fn monitor_work_area(point: POINT) -> Option<(HMONITOR, RECT)> {
     // SAFETY: MonitorFromPoint takes a point by value and always returns a monitor with this flag.
     let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
@@ -251,7 +374,26 @@ fn work_area(point: POINT) -> Option<RECT> {
     // SAFETY: `info` is a valid MONITORINFO with its size set, as the call requires.
     unsafe { GetMonitorInfoW(monitor, &raw mut info) }
         .as_bool()
-        .then_some(info.rcWork)
+        .then_some((monitor, info.rcWork))
+}
+
+fn monitor_scale(monitor: HMONITOR, fallback: f32) -> f32 {
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    // SAFETY: `monitor` came from `MonitorFromPoint` and both out pointers are valid.
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y) }
+        .is_ok()
+        && dpi_x > 0
+    {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "display DPI is a small integer (e.g. 96..480)"
+        )]
+        let scale = dpi_x as f32 / 96.;
+        scale
+    } else {
+        fallback
+    }
 }
 
 unsafe extern "system" fn no_activate_proc(

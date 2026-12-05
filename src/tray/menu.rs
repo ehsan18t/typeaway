@@ -108,7 +108,7 @@ pub fn show(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(0.), px(0.)),
-            size(MENU_WIDTH, menu_height()),
+            area(),
         ))),
         titlebar: None,
         kind: WindowKind::PopUp,
@@ -147,26 +147,8 @@ pub fn show(
 impl TrayMenu {
     fn reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_open(None, window, cx);
-        let area = self.area(cx);
-        // Resizing moves the window while GPUI is busy, which it can't handle, so only when needed.
-        if window.bounds().size != area {
-            window.resize(area);
-        }
-        os_window::place_menu(window, area);
-        os_window::show(window);
-        window.activate_window();
+        os_window::place_menu_and_show(window, area(), cx);
         self.focus.focus(window, cx);
-    }
-
-    /// Room for the menu at the bottom left and the taller list on its right.
-    fn area(&self, cx: &App) -> Size<Pixels> {
-        let tallest = list_height(self.microphones.len())
-            .max(list_height(models(cx)))
-            .max(searchable_height());
-        size(
-            LIST_MAX_WIDTH + GAP + MENU_WIDTH,
-            menu_height().max(tallest),
-        )
     }
 
     /// Opens `open` beside the menu, a language list with an empty search box to type into.
@@ -340,6 +322,14 @@ impl ListDelegate for LanguageList {
         _: &mut Context<ListState<Self>>,
     ) {
     }
+}
+
+/// Room for the menu at the bottom left and the tallest list on its right.
+fn area() -> Size<Pixels> {
+    size(
+        MENU_WIDTH + GAP + LIST_MAX_WIDTH,
+        menu_height().max(searchable_height()),
+    )
 }
 
 /// Open, (Live captions, Click-through captions), Microphone, Model, Language, (Translate), Free

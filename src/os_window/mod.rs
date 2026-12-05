@@ -7,8 +7,9 @@
 mod platform;
 
 pub use platform::{
-    frameless, hide, is_minimized, move_resize, move_to, no_activate, place_menu, rect,
-    release_idle_memory, resizable, set_click_through, show, show_inactive,
+    frameless, hide, is_minimized, move_resize, move_resize_and_show_inactive, move_to,
+    move_to_and_show_inactive, no_activate, place_menu_and_show, rect, release_idle_memory,
+    resizable, set_click_through, show, show_inactive,
 };
 
 /// A screen rectangle in physical pixels, matching Win32's half-open `[left, right) x [top, bottom)`

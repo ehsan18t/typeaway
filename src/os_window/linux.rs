@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use gpui_kit::{Pixels, Size, Window};
+use gpui_kit::{App, Pixels, Size, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use x11rb::connection::Connection as _;
 use x11rb::errors::ReplyError;
@@ -126,9 +126,17 @@ pub fn rect(_: &Window) -> Option<PhysicalRect> {
     None
 }
 
-pub fn move_to(_: &Window, _: i32, _: i32) {}
+pub fn move_to(_: &Window, _: i32, _: i32, _: &App) {}
 
-pub fn move_resize(_: &Window, _: i32, _: i32, _: i32, _: i32) {}
+pub fn move_to_and_show_inactive(window: &Window, _: i32, _: i32, _: &App) {
+    show_inactive(window);
+}
+
+pub fn move_resize(_: &Window, _: i32, _: i32, _: i32, _: i32, _: &App) {}
+
+pub fn move_resize_and_show_inactive(window: &Window, _: i32, _: i32, _: i32, _: i32, _: &App) {
+    show_inactive(window);
+}
 
 pub fn resizable(_: &Window) {}
 
@@ -141,4 +149,6 @@ pub fn is_minimized(_: &Window) -> bool {
 }
 
 // The tray reports no clicks on Linux, so its own menu, which this places, never opens there.
-pub fn place_menu(_: &Window, _: Size<Pixels>) {}
+pub fn place_menu_and_show(window: &Window, _: Size<Pixels>, _: &App) {
+    show(window);
+}
