@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
+use cpal::traits::{DeviceTrait as _, StreamTrait as _};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use tokio::sync::mpsc;
 
@@ -18,6 +18,7 @@ use super::test_support::install_crypto_provider;
 use super::{TRANSLATE_MODEL, ws};
 use crate::audio::{
     self, CHUNK_BYTES, LevelerStats, convert_loopback_for_test, float_to_pcm_for_test,
+    open_loopback_device_for_test,
 };
 use crate::keys::{self, ApiKey};
 use crate::provider::{CaptionAudio, CaptionMode, CaptionRequest, CaptionUpdate};
@@ -458,19 +459,8 @@ fn phase2_record_loopback_fixture() {
         .unwrap_or(15);
     let output_id = std::env::var("TYPEAWAY_OUTPUT_DEVICE").unwrap_or_default();
 
-    let host = cpal::default_host();
-    let device = if output_id.is_empty() {
-        host.default_output_device()
-    } else {
-        output_id.parse().ok().and_then(|id| host.device_by_id(&id))
-    }
-    .expect("output device found");
-    let device_name = device
-        .description()
-        .map_or_else(|_| "unknown".into(), |d| d.name().to_owned());
-    let supported = device
-        .default_output_config()
-        .expect("default output config");
+    let (device, supported, device_name) =
+        open_loopback_device_for_test(&output_id).expect("open loopback output device");
     let config = supported.config();
     let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
     let stream = match supported.sample_format() {

@@ -995,6 +995,13 @@ pub(crate) fn float_to_pcm_for_test(samples: &[f32]) -> Chunk {
 }
 
 #[cfg(test)]
+pub(crate) fn open_loopback_device_for_test(
+    output_device: &str,
+) -> Result<(cpal::Device, cpal::SupportedStreamConfig, String), Error> {
+    host::open_loopback_device(output_device)
+}
+
+#[cfg(test)]
 fn to_pcm(samples: &[f32]) -> Chunk {
     samples
         .iter()
