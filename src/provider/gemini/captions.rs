@@ -15,6 +15,17 @@ const CAPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const ROLLOVER_MAX_WAIT: Duration = Duration::from_secs(30);
 const ROLLOVER_DRAIN_RESERVE: Duration = Duration::from_secs(3);
 const TRANSLATE_SILENCE_BOUNDARY: Duration = Duration::from_millis(700);
+/// Non-silent 100 ms chunks (~10 s) in Translate mode without any `outputTranscription` before
+/// silently refreshing the WebSocket (recovers `gemini-4-live-translate` after instrumental
+/// intros). Counting delivered chunks instead of wall-clock time keeps paused loopback streams
+/// from ever triggering a refresh.
+const TRANSLATE_STALL_CHUNKS: u32 = 100;
+/// Consecutive silent chunks (~1.2 s) or wall-clock audio gap that resets the stall counter.
+const TRANSLATE_STALL_SILENT_RESET_CHUNKS: u32 = 12;
+const TRANSLATE_STALL_GAP_RESET: Duration = Duration::from_secs(2);
+/// Recent untranslated audio (~3 s at 100 ms/chunk) replayed on a stall rollover so lyrics that
+/// started just before the refresh aren't clipped.
+const TRANSLATE_STALL_PREROLL_CHUNKS: usize = 30;
 /// At least 200 ms (two 100 ms chunks) of real audible input authorizes a final-only SMART reply.
 const MIN_AUDIBLE_CHUNKS_FOR_FINAL: u32 = 2;
 /// How long an ending utterance's evidence stays valid after `ACTIVITY_END` for a delayed final.
@@ -79,11 +90,13 @@ fn captions_setup(mode: &CaptionMode) -> Value {
 struct CaptionTimings {
     rollover: Duration,
     drain: Duration,
+    translate_stall_chunks: u32,
 }
 
 enum SocketExit {
     AudioClosed,
     Rollover,
+    StallRollover,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,9 +192,78 @@ impl TranscribeEvidence {
     }
 }
 
+#[derive(Default)]
+struct TranslateStallWatch {
+    audible_chunks: u32,
+    silent_chunks: u32,
+    last_audible_at: Option<tokio::time::Instant>,
+    pre_roll: VecDeque<CaptionAudio>,
+}
+
+impl TranslateStallWatch {
+    fn on_audio(&mut self, chunk: &CaptionAudio, now: tokio::time::Instant, count_for_stall: bool) {
+        if has_wakeup_sound(chunk) {
+            if self.last_audible_at.is_some_and(|last| {
+                now.saturating_duration_since(last) >= TRANSLATE_STALL_GAP_RESET
+            }) {
+                self.reset();
+            }
+            self.silent_chunks = 0;
+            self.last_audible_at = Some(now);
+            if count_for_stall {
+                self.audible_chunks = self.audible_chunks.saturating_add(1);
+            }
+            self.push_pre_roll(chunk);
+        } else if self.audible_chunks > 0 {
+            self.silent_chunks = self.silent_chunks.saturating_add(1);
+            if self.silent_chunks >= TRANSLATE_STALL_SILENT_RESET_CHUNKS
+                || self.last_audible_at.is_some_and(|last| {
+                    now.saturating_duration_since(last) >= TRANSLATE_STALL_GAP_RESET
+                })
+            {
+                self.reset();
+            } else {
+                self.push_pre_roll(chunk);
+            }
+        }
+    }
+
+    fn push_pre_roll(&mut self, chunk: &CaptionAudio) {
+        if self.pre_roll.len() >= TRANSLATE_STALL_PREROLL_CHUNKS {
+            self.pre_roll.pop_front();
+        }
+        self.pre_roll.push_back(chunk.clone());
+    }
+
+    fn on_output(&mut self) {
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.audible_chunks = 0;
+        self.silent_chunks = 0;
+        self.last_audible_at = None;
+        self.pre_roll.clear();
+    }
+
+    fn is_stalled(&self, threshold_chunks: u32) -> bool {
+        threshold_chunks > 0 && self.audible_chunks >= threshold_chunks
+    }
+
+    fn take_pre_roll(&mut self) -> VecDeque<CaptionAudio> {
+        self.audible_chunks = 0;
+        self.silent_chunks = 0;
+        self.last_audible_at = None;
+        std::mem::take(&mut self.pre_roll)
+    }
+}
+
 enum StreamMode {
     Transcribe(TranscribeEvidence),
-    Translate { turn_boundary: bool },
+    Translate {
+        turn_boundary: bool,
+        stall: TranslateStallWatch,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -209,6 +291,7 @@ impl CaptionState {
             CaptionMode::Transcribe { .. } => StreamMode::Transcribe(TranscribeEvidence::default()),
             CaptionMode::Translate { .. } => StreamMode::Translate {
                 turn_boundary: false,
+                stall: TranslateStallWatch::default(),
             },
         };
         Self {
@@ -239,12 +322,33 @@ impl CaptionState {
         }
     }
 
-    fn observe_audio(&mut self, chunk: &CaptionAudio) {
-        if chunk.audible {
-            self.last_audible = tokio::time::Instant::now();
+    fn is_translate_stalled(&self, threshold_chunks: u32) -> bool {
+        matches!(&self.mode, StreamMode::Translate { stall, .. } if stall.is_stalled(threshold_chunks))
+    }
+
+    fn take_translate_pre_roll(&mut self) -> VecDeque<CaptionAudio> {
+        match &mut self.mode {
+            StreamMode::Translate { stall, .. } => stall.take_pre_roll(),
+            StreamMode::Transcribe(_) => VecDeque::new(),
         }
-        if let StreamMode::Transcribe(ev) = &mut self.mode {
-            ev.on_audio(chunk.audible);
+    }
+
+    fn observe_audio(&mut self, chunk: &CaptionAudio) {
+        self.record_audio(chunk, true);
+    }
+
+    fn observe_replayed_audio(&mut self, chunk: &CaptionAudio) {
+        self.record_audio(chunk, false);
+    }
+
+    fn record_audio(&mut self, chunk: &CaptionAudio, count_for_stall: bool) {
+        let now = tokio::time::Instant::now();
+        if chunk.audible {
+            self.last_audible = now;
+        }
+        match &mut self.mode {
+            StreamMode::Transcribe(ev) => ev.on_audio(chunk.audible),
+            StreamMode::Translate { stall, .. } => stall.on_audio(chunk, now, count_for_stall),
         }
     }
 
@@ -320,14 +424,16 @@ impl CaptionState {
                     boundary = MessageBoundary::TurnEnd;
                 }
             }
-            StreamMode::Translate { turn_boundary }
-                if let Some(content) = message.server_content =>
-            {
+            StreamMode::Translate {
+                turn_boundary,
+                stall,
+            } if let Some(content) = message.server_content => {
                 if let Some(output) = content.output_transcription
                     && !output.text.is_empty()
                 {
                     if !output.text.trim().is_empty() {
                         metrics.translation_events += 1;
+                        stall.on_output();
                     }
                     if *turn_boundary {
                         if !self.socket_final.is_empty()
@@ -379,7 +485,13 @@ impl CaptionState {
         // authorize an unrelated silence reply on the new socket.
         match &mut self.mode {
             StreamMode::Transcribe(ev) => *ev = TranscribeEvidence::default(),
-            StreamMode::Translate { turn_boundary } => *turn_boundary = false,
+            StreamMode::Translate {
+                turn_boundary,
+                stall,
+            } => {
+                *turn_boundary = false;
+                stall.reset();
+            }
         }
         if !finished.is_empty() {
             on_update(CaptionUpdate::SegmentDone(finished));
@@ -488,6 +600,7 @@ pub(super) async fn stream_captions_with_stats(
         CaptionTimings {
             rollover,
             drain: drain_timeout,
+            translate_stall_chunks: TRANSLATE_STALL_CHUNKS,
         },
         &mut metrics,
     )
@@ -565,7 +678,7 @@ async fn stream_captions_loop(
 
         match outcome {
             Ok(SocketExit::AudioClosed) => return Ok(()),
-            Ok(SocketExit::Rollover) => {
+            Ok(SocketExit::Rollover | SocketExit::StallRollover) => {
                 connect_failures = 0;
                 state.archive_socket(on_update);
             }
@@ -755,7 +868,7 @@ async fn run_captions_socket(
 
     while let Some(chunk) = pending.chunks.front() {
         if !chunk.pcm.is_empty() {
-            state.observe_audio(chunk);
+            state.observe_replayed_audio(chunk);
             if let Err(err) = send_audio(&mut socket, &chunk.pcm, "captions_stream").await {
                 return Err(fail(err, made_progress));
             }
@@ -773,13 +886,21 @@ async fn run_captions_socket(
             audio,
             audio_closed,
             &mut made_progress,
-            timings.rollover,
+            timings,
             metrics,
             on_update,
         )
         .await
         .map_err(|err| fail(err, made_progress))?
     };
+
+    if matches!(exit_reason, SocketExit::StallRollover) {
+        // Stalled translate session had no output for `translate_stall`; skip draining and replay
+        // the recent untranslated audio onto a fresh socket.
+        pending.chunks = state.take_translate_pre_roll();
+        socket.close(None).await.ok();
+        return Ok(SocketExit::StallRollover);
+    }
 
     drain_captions_socket(
         &mut socket,
@@ -813,11 +934,11 @@ async fn stream_until_boundary(
     audio: &mut UnboundedReceiver<CaptionAudio>,
     audio_closed: &mut bool,
     made_progress: &mut bool,
-    rollover: Duration,
+    timings: CaptionTimings,
     metrics: &mut DeliveryStats,
     on_update: &impl Fn(CaptionUpdate),
 ) -> Result<SocketExit, Error> {
-    let rollover_at = tokio::time::Instant::now() + rollover;
+    let rollover_at = tokio::time::Instant::now() + timings.rollover;
     let mut rollover_deadline: Option<tokio::time::Instant> = None;
     let is_translate = state.is_translate();
 
@@ -830,6 +951,15 @@ async fn stream_until_boundary(
                     state.observe_audio(&chunk);
                     send_audio(socket, &chunk.pcm, "captions_stream").await?;
                     metrics.ws_bytes_sent += chunk.pcm.len();
+                    if rollover_deadline.is_none()
+                        && state.is_translate_stalled(timings.translate_stall_chunks)
+                    {
+                        tracing::debug!(
+                            chunks = timings.translate_stall_chunks,
+                            "Gemini live translate stalled without output; refreshing session"
+                        );
+                        return Ok(SocketExit::StallRollover);
+                    }
                 }
                 Some(_) => {}
                 None => {
@@ -2463,6 +2593,164 @@ mod tests {
                 CaptionUpdate::Live { committed, .. } if committed.contains("Spurious")
             )),
             "spurious silence reply must be dropped after rollover: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn translate_stall_watch_resets_on_silence_gap_and_output() {
+        let mut watch = super::TranslateStallWatch::default();
+        let t0 = tokio::time::Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Pre-roll replay (`count_for_stall = false`) does not count toward the stall threshold.
+        for i in 1..=30_u16 {
+            watch.on_audio(&audible_chunk(i), t0, false);
+        }
+        assert!(!watch.is_stalled(1));
+
+        // 50 live audible chunks followed by WASAPI pause padding (12 silent chunks) resets state.
+        for i in 1..=50_u16 {
+            watch.on_audio(&audible_chunk(i), at(u64::from(i) * 100), true);
+        }
+        assert!(!watch.is_stalled(super::TRANSLATE_STALL_CHUNKS));
+        for i in 1..=super::TRANSLATE_STALL_SILENT_RESET_CHUNKS {
+            watch.on_audio(&silent_chunk(), at(5_000 + u64::from(i) * 100), true);
+        }
+        assert_eq!(watch.take_pre_roll().len(), 0);
+
+        // Reaching the threshold stalls and keeps only the most recent pre-roll chunks.
+        for i in 1..=super::TRANSLATE_STALL_CHUNKS {
+            let tag = u16::try_from(i).expect("tag fits u16");
+            watch.on_audio(&audible_chunk(tag), at(10_000 + u64::from(i) * 100), true);
+        }
+        assert!(watch.is_stalled(super::TRANSLATE_STALL_CHUNKS));
+        let pre_roll = watch.take_pre_roll();
+        assert_eq!(pre_roll.len(), super::TRANSLATE_STALL_PREROLL_CHUNKS);
+        assert!(!watch.is_stalled(super::TRANSLATE_STALL_CHUNKS));
+
+        // Receiving a translation clears any accumulated stall count and pre-roll.
+        for i in 1..=80_u16 {
+            watch.on_audio(&audible_chunk(i), at(30_000 + u64::from(i) * 100), true);
+        }
+        watch.on_output();
+        assert_eq!(watch.take_pre_roll().len(), 0);
+
+        // A >= 2 s gap between chunks resets the counter before counting the resumed audio.
+        for i in 1..=99_u16 {
+            watch.on_audio(&audible_chunk(i), at(50_000 + u64::from(i) * 100), true);
+        }
+        watch.on_audio(&audible_chunk(100), at(65_000), true);
+        assert!(!watch.is_stalled(super::TRANSLATE_STALL_CHUNKS));
+    }
+
+    #[tokio::test]
+    async fn captions_translate_stalled_audio_refreshes_socket_and_replays_pre_roll() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ws1_ready_tx, ws1_ready_rx) = tokio::sync::oneshot::channel();
+        let (ws2_ready_tx, ws2_ready_rx) = tokio::sync::oneshot::channel();
+        let ws2_tags = Arc::new(Mutex::new(Vec::new()));
+        let ws2_tags_srv = Arc::clone(&ws2_tags);
+
+        let server = tokio::spawn(async move {
+            let (mut ws1, _) = accept_ws(&listener).await;
+            let first = recv_json(&mut ws1).await;
+            assert_eq!(chunk_tag(&first), Some(0));
+            // Simulate gemini-4-live-translate emitting silent modelTurn audio with no text.
+            ws1.send(Message::text(
+                r#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAA"}}]}}}"#,
+            ))
+            .await
+            .expect("send silent modelTurn");
+            ws1_ready_tx.send(()).expect("ws1 ready");
+            let mut ws1_chunks = 0u32;
+            while let Some(Ok(msg)) = ws1.next().await {
+                let Message::Text(text) = msg else {
+                    break;
+                };
+                let json: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+                assert!(
+                    !is_audio_stream_end(&json),
+                    "stall rollover should close immediately without a 1 s drain"
+                );
+                if chunk_tag(&json).is_some() {
+                    ws1_chunks += 1;
+                }
+            }
+            assert!(
+                ws1_chunks >= super::TRANSLATE_STALL_CHUNKS - 1,
+                "expected stall after ~{} chunks, got {ws1_chunks}",
+                super::TRANSLATE_STALL_CHUNKS
+            );
+
+            let (mut ws2, _) = accept_ws(&listener).await;
+            ws2_ready_tx.send(()).expect("ws2 ready");
+            read_audio_until_end(&mut ws2, &ws2_tags_srv, None).await;
+            ws2.send(Message::text(
+                r#"{"serverContent":{"outputTranscription":{"text":"Lyrics started."},"turnComplete":true}}"#,
+            ))
+            .await
+            .expect("send translation");
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = translate_request();
+        tx.send(audible_chunk(0)).expect("send handshake chunk");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                super::CAPTION_ROLLOVER,
+                super::CAPTION_DRAIN_TIMEOUT,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), ws1_ready_rx)
+            .await
+            .expect("ws1 ready timeout")
+            .expect("ws1 ready");
+        for i in 1..=super::TRANSLATE_STALL_CHUNKS {
+            tx.send(audible_chunk(u16::try_from(i).expect("fits")))
+                .expect("send stalled audio");
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), ws2_ready_rx)
+            .await
+            .expect("ws2 ready timeout")
+            .expect("ws2 ready");
+        let post_tag = u16::try_from(super::TRANSLATE_STALL_CHUNKS + 1).expect("fits");
+        tx.send(audible_chunk(post_tag)).expect("send post chunk");
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("finished")
+            .expect("join")
+            .expect("stall rollover ok");
+        server.await.expect("server");
+
+        let first_replayed = u16::try_from(
+            super::TRANSLATE_STALL_CHUNKS as usize - super::TRANSLATE_STALL_PREROLL_CHUNKS + 1,
+        )
+        .expect("fits");
+        let expected_tags: Vec<u16> = (first_replayed..=post_tag).collect();
+        assert_eq!(*ws2_tags.lock().expect("lock"), expected_tags);
+
+        let recorded = updates.lock().expect("lock").clone();
+        assert!(recorded.contains(&CaptionUpdate::Live {
+            committed: "Lyrics started.".into(),
+            interim: String::new(),
+        }));
+        assert!(
+            !recorded
+                .iter()
+                .any(|u| matches!(u, CaptionUpdate::Notice(_)))
         );
     }
 }
