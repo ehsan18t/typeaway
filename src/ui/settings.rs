@@ -4,23 +4,25 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings, SettingsState,
 };
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
     WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Axis, Context, Entity, IntoElement, ParentElement as _,
-    SharedString, StyleRefinement, Styled as _, Task, WeakEntity, Window, div, px,
+    SharedString, StyleRefinement, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
     transparent_black,
 };
 use keytap::{EventKind, Key, Tap, TryRecvError};
@@ -32,6 +34,7 @@ use crate::config::{self, Config, Overlay};
 use crate::history::{self, History, Retention, SaveAudio};
 use crate::hotkeys::{self, Recording, Shortcut};
 use crate::keys::{self, ApiKey};
+use crate::languages;
 use crate::logging;
 use crate::provider;
 
@@ -162,13 +165,15 @@ fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
                     "Removes filler words, handles self-corrections and formats punctuation.",
                 ),
                 SettingItem::new(
-                    "Language",
-                    SettingField::input(
-                        |cx| cx.global::<Config>().language.clone().into(),
-                        |value, cx| config::update(cx, |c| c.language = value.trim().into()),
-                    ),
+                    "Languages",
+                    SettingField::render(|options, window, cx| {
+                        languages_picker(options.size(), options.is_disabled(), window, cx)
+                    }),
                 )
-                .description("Leave empty to detect automatically, or enter a code like en-US.")
+                .description(
+                    "Auto-detect works across 85+ languages. Pick specific languages to improve \
+                     mixed-language dictation.",
+                )
                 .layout(Axis::Vertical),
                 SettingItem::new(
                     "Vocabulary",
@@ -850,13 +855,197 @@ fn finish(
     done || updated.is_err()
 }
 
+/// Item for the searchable multi-select Languages combobox. `code == ""` represents Auto-detect.
+#[derive(Clone, PartialEq, Eq)]
+struct LanguageOption {
+    code: SharedString,
+    name: SharedString,
+}
+
+impl SearchableListItem for LanguageOption {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        self.name.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.code
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let q = query.to_lowercase();
+        self.name.to_lowercase().contains(&q) || self.code.to_lowercase().contains(&q)
+    }
+}
+
+struct LanguagesPickerState {
+    combobox: Entity<ComboboxState<SearchableVec<LanguageOption>>>,
+    last_synced: Vec<String>,
+    _subscription: Subscription,
+}
+
+fn language_options(saved: &[String]) -> Vec<LanguageOption> {
+    let mut items = Vec::with_capacity(1 + languages::ALL.len() + saved.len());
+    items.push(LanguageOption {
+        code: SharedString::new_static(""),
+        name: SharedString::new_static("Auto-detect"),
+    });
+    for lang in languages::ALL {
+        items.push(LanguageOption {
+            code: SharedString::new_static(lang.code),
+            name: SharedString::new_static(lang.name),
+        });
+    }
+    // Keep any custom/legacy code (e.g. "en" from an older config) visible so it isn't dropped.
+    for code in saved {
+        if !code.is_empty() && languages::name(code).is_none() {
+            items.push(LanguageOption {
+                code: SharedString::from(code.clone()),
+                name: SharedString::from(code.clone()),
+            });
+        }
+    }
+    items
+}
+
+fn selected_combobox_values(languages: &[String]) -> Vec<SharedString> {
+    if languages.is_empty() {
+        vec![SharedString::new_static("")]
+    } else {
+        languages.iter().cloned().map(SharedString::from).collect()
+    }
+}
+
+/// Keeps `""` ("Auto-detect") mutually exclusive with concrete language codes: selecting any
+/// language drops Auto-detect, and selecting Auto-detect (or unselecting the last language)
+/// returns `[]`.
+fn resolve_language_selection(previous: &[String], next: &[SharedString]) -> Vec<String> {
+    let was_auto = previous.is_empty();
+    let auto_selected = next.iter().any(|v| v.is_empty());
+    if auto_selected && !was_auto {
+        return Vec::new();
+    }
+    next.iter()
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn languages_picker(
+    size: gpui_kit::component::Size,
+    disabled: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Div {
+    let saved = cx.global::<Config>().languages.clone();
+    let state = window.use_keyed_state("speech-languages", cx, |window, cx| {
+        let items = language_options(&saved);
+        let initial_values = selected_combobox_values(&saved);
+        let selected_indices: Vec<IndexPath> = initial_values
+            .iter()
+            .filter_map(|v| items.iter().position(|item| &item.code == v))
+            .map(IndexPath::new)
+            .collect();
+        let combobox = cx.new(|cx| {
+            ComboboxState::new(SearchableVec::new(items), selected_indices, window, cx)
+                .multiple(true)
+                .searchable(true)
+        });
+        let subscription = cx.subscribe_in(
+            &combobox,
+            window,
+            |picker: &mut LanguagesPickerState, combobox, event, window, cx| {
+                let ComboboxEvent::Change(next) = event else {
+                    return;
+                };
+                let previous = cx.global::<Config>().languages.clone();
+                let resolved = resolve_language_selection(&previous, next);
+                let display_values = selected_combobox_values(&resolved);
+                if display_values != *next {
+                    combobox.update(cx, |cb, cx| {
+                        cb.set_selected_values(&display_values, window, cx);
+                    });
+                }
+                picker.last_synced.clone_from(&resolved);
+                config::update(cx, |c| c.languages = resolved);
+            },
+        );
+        LanguagesPickerState {
+            combobox,
+            last_synced: saved.clone(),
+            _subscription: subscription,
+        }
+    });
+
+    if state.read(cx).last_synced != saved {
+        let values = selected_combobox_values(&saved);
+        let combobox = state.read(cx).combobox.clone();
+        combobox.update(cx, |cb, cx| cb.set_selected_values(&values, window, cx));
+        state.update(cx, |s, _| s.last_synced = saved);
+    }
+
+    let combobox = state.read(cx).combobox.clone();
+    div().w_full().child(
+        Combobox::new(&combobox)
+            .with_size(size)
+            .disabled(disabled)
+            .menu_max_h(px(260.))
+            .search_placeholder("Search languages…")
+            .highlight_matches(true),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use gpui_kit::SharedString;
     use keytap::Key;
 
-    use super::{HotkeyTarget, should_reset_free_tier, validate_shortcut};
+    use super::{
+        HotkeyTarget, language_options, resolve_language_selection, should_reset_free_tier,
+        validate_shortcut,
+    };
     use crate::config::Config;
     use crate::hotkeys::{self, Shortcut};
+
+    #[test]
+    fn auto_detect_is_mutually_exclusive_with_concrete_languages() {
+        let s = |v: &'static str| SharedString::new_static(v);
+        // Picking a language while Auto-detect is active drops Auto-detect.
+        assert_eq!(
+            resolve_language_selection(&[], &[s(""), s("bn-BD")]),
+            ["bn-BD"]
+        );
+        // Picking a second language keeps both.
+        assert_eq!(
+            resolve_language_selection(&["bn-BD".into()], &[s("bn-BD"), s("en-US")]),
+            ["bn-BD", "en-US"]
+        );
+        // Clicking Auto-detect while concrete languages are active clears all others.
+        assert_eq!(
+            resolve_language_selection(
+                &["bn-BD".into(), "en-US".into()],
+                &[s("bn-BD"), s("en-US"), s("")]
+            ),
+            Vec::<String>::new()
+        );
+        // Unselecting the last language returns to Auto-detect (`[]`), never `[""]`.
+        assert_eq!(
+            resolve_language_selection(&["bn-BD".into()], &[]),
+            Vec::<String>::new()
+        );
+        assert_eq!(resolve_language_selection(&[], &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn unknown_legacy_language_codes_stay_visible_in_options() {
+        let options = language_options(&["en".into(), "bn-BD".into()]);
+        assert_eq!(options[0].code, "");
+        assert_eq!(options[0].name, "Auto-detect");
+        assert!(options.iter().any(|o| o.code == "en"));
+        // Known catalog codes aren't duplicated.
+        assert_eq!(options.iter().filter(|o| o.code == "bn-BD").count(), 1);
+    }
 
     #[test]
     fn duplicate_shortcut_is_rejected_for_both_fields() {

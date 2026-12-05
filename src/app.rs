@@ -540,7 +540,7 @@ impl Controller {
             key,
             model: provider.model(&config.model).id,
             smart: config.smart,
-            language: (!config.language.is_empty()).then(|| config.language.clone()),
+            languages: config.languages.clone(),
             vocabulary: config.vocabulary(),
         };
         Some((provider, request))

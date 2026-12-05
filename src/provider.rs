@@ -72,7 +72,7 @@ pub struct Request {
     pub model: &'static str,
     /// Clean up filler words and format the text, where the provider supports it.
     pub smart: bool,
-    pub language: Option<String>,
+    pub languages: Vec<String>,
     pub vocabulary: Vec<String>,
 }
 
@@ -226,7 +226,7 @@ mod tests {
             key: ApiKey::new(String::new()),
             model: "",
             smart: false,
-            language: None,
+            languages: Vec::new(),
             vocabulary: Vec::new(),
         }
     }

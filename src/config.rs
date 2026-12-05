@@ -48,7 +48,7 @@ impl Overlay {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "RawConfig")]
 #[allow(clippy::struct_excessive_bools, reason = "flat TOML settings toggles")]
 pub struct Config {
     /// A `provider::Provider` id.
@@ -58,8 +58,8 @@ pub struct Config {
     pub hold_keys: Shortcut,
     pub toggle_keys: Shortcut,
     pub smart: bool,
-    /// BCP-47 code, or empty for automatic detection.
-    pub language: String,
+    /// BCP-47 language codes, or empty for automatic detection.
+    pub languages: Vec<String>,
     /// Comma-separated terms Gemini should recognise.
     pub vocabulary: String,
     pub free_tier: bool,
@@ -76,6 +76,83 @@ pub struct Config {
     pub key: Option<ApiKey>,
 }
 
+/// Deserialization helper so an explicit `languages = []` is distinguishable from a legacy config
+/// that only wrote `language = "..."`.
+#[derive(Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools, reason = "matches Config fields")]
+struct RawConfig {
+    provider: String,
+    model: String,
+    hold_keys: Shortcut,
+    toggle_keys: Shortcut,
+    smart: bool,
+    languages: Option<Vec<String>>,
+    language: Option<String>,
+    vocabulary: String,
+    free_tier: bool,
+    microphone: String,
+    overlay: Overlay,
+    keep_history: bool,
+    save_audio: SaveAudio,
+    history_retention: Retention,
+    debug_logging: bool,
+}
+
+impl Default for RawConfig {
+    fn default() -> Self {
+        let d = Config::default();
+        Self {
+            provider: d.provider,
+            model: d.model,
+            hold_keys: d.hold_keys,
+            toggle_keys: d.toggle_keys,
+            smart: d.smart,
+            languages: None,
+            language: None,
+            vocabulary: d.vocabulary,
+            free_tier: d.free_tier,
+            microphone: d.microphone,
+            overlay: d.overlay,
+            keep_history: d.keep_history,
+            save_audio: d.save_audio,
+            history_retention: d.history_retention,
+            debug_logging: d.debug_logging,
+        }
+    }
+}
+
+impl From<RawConfig> for Config {
+    fn from(raw: RawConfig) -> Self {
+        let languages = match raw.languages {
+            Some(list) => list,
+            None => raw
+                .language
+                .map(|code| code.trim().to_owned())
+                .filter(|code| !code.is_empty())
+                .into_iter()
+                .collect(),
+        };
+        Self {
+            provider: raw.provider,
+            model: raw.model,
+            hold_keys: raw.hold_keys,
+            toggle_keys: raw.toggle_keys,
+            smart: raw.smart,
+            languages,
+            vocabulary: raw.vocabulary,
+            free_tier: raw.free_tier,
+            microphone: raw.microphone,
+            overlay: raw.overlay,
+            keep_history: raw.keep_history,
+            save_audio: raw.save_audio,
+            history_retention: raw.history_retention,
+            debug_logging: raw.debug_logging,
+            key: None,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -86,7 +163,7 @@ impl Default for Config {
             toggle_keys: Shortcut::new([Key::ControlLeft, Key::AltLeft, Key::J])
                 .expect("Ctrl+Alt+J is a valid shortcut"),
             smart: true,
-            language: String::new(),
+            languages: Vec::new(),
             vocabulary: String::new(),
             free_tier: true,
             microphone: String::new(),
@@ -215,25 +292,48 @@ mod tests {
         let path = dir.join("config.toml");
         let first = Config {
             smart: false,
-            language: "en".into(),
+            languages: vec!["en-US".into(), "bn-BD".into()],
             ..Config::default()
         };
         first.save_to(&path).expect("first save");
         assert!(!path.with_added_extension("tmp").exists());
         let loaded = Config::load_from(&path).expect("loads saved");
         assert!(!loaded.smart);
-        assert_eq!(loaded.language, "en");
+        assert_eq!(loaded.languages, ["en-US", "bn-BD"]);
 
         let second = Config {
-            language: "fr".into(),
+            languages: vec!["fr-FR".into()],
             ..loaded
         };
         second.save_to(&path).expect("second save");
         assert!(!path.with_added_extension("tmp").exists());
         assert_eq!(
-            Config::load_from(&path).expect("loads updated").language,
-            "fr"
+            Config::load_from(&path).expect("loads updated").languages,
+            ["fr-FR"]
         );
+    }
+
+    #[test]
+    fn legacy_language_migrates_verbatim_only_when_languages_absent() {
+        let empty: Config = toml::from_str("language = \"\"\n").expect("parses empty legacy");
+        assert_eq!(empty.languages, Vec::<String>::new());
+
+        let bare: Config = toml::from_str("language = \" en \"\n").expect("parses bare legacy");
+        assert_eq!(bare.languages, ["en"]);
+
+        let regional: Config =
+            toml::from_str("language = \"bn-BD\"\n").expect("parses regional legacy");
+        assert_eq!(regional.languages, ["bn-BD"]);
+
+        // Explicit Auto-detect (`languages = []`) must not be overridden by a stale `language` key.
+        let explicit_auto: Config =
+            toml::from_str("languages = []\nlanguage = \"en\"\n").expect("parses explicit auto");
+        assert_eq!(explicit_auto.languages, Vec::<String>::new());
+
+        // Saving drops the legacy `language` key.
+        let encoded = toml::to_string(&bare).expect("serializes");
+        assert!(encoded.contains("languages = [\"en\"]"));
+        assert!(!encoded.contains("\nlanguage ="));
     }
 
     #[test]

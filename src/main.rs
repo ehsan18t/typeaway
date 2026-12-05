@@ -8,6 +8,7 @@ mod history;
 mod hotkeys;
 mod instance;
 mod keys;
+mod languages;
 mod logging;
 mod os_window;
 mod paste;

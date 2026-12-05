@@ -25,6 +25,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use super::{Error, KeySource, Model, OnInterim, Provider, Request};
 use crate::audio::{self, Chunk};
 use crate::keys::ApiKey;
+use crate::languages;
 
 const LIVE_MODEL: &str = "gemini-3.5-transcribe-live";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -365,7 +366,7 @@ fn batch_body(request: &Request, wav: &[u8]) -> Value {
 fn transcription_config(request: &Request) -> Value {
     json!({
         "mode": if request.smart { "SMART" } else { "VERBATIM" },
-        "languageCodes": request.language.as_slice(),
+        "languageCodes": request.languages,
         "customVocabulary": request.vocabulary,
     })
 }
@@ -379,8 +380,23 @@ fn prompt(request: &Request) -> String {
     } else {
         " Keep every word as spoken, including filler words."
     });
-    if let Some(language) = &request.language {
-        prompt += &[" The speech is in ", language, "."].concat();
+    match request.languages.as_slice() {
+        [] => {}
+        [single] => {
+            let name = languages::name(single).unwrap_or(single);
+            let _ = write!(prompt, " The speech is in {name}.");
+        }
+        many => {
+            let names: Vec<_> = many
+                .iter()
+                .map(|code| languages::name(code).unwrap_or(code.as_str()))
+                .collect();
+            let _ = write!(
+                prompt,
+                " The speech may mix these languages: {}. Transcribe each word in the language spoken.",
+                names.join(", ")
+            );
+        }
     }
     if !request.vocabulary.is_empty() {
         let terms = request.vocabulary.join(", ");
@@ -833,17 +849,27 @@ mod tests {
 
     #[test]
     fn prompt_carries_language_and_vocabulary() {
-        let request = Request {
+        let single = Request {
             key: ApiKey::new(String::new()),
             model: "gemini-3.8-flash",
             smart: false,
-            language: Some("de-DE".into()),
+            languages: vec!["de-DE".into()],
             vocabulary: vec!["Alice".into(), "GPUI".into()],
         };
-        let prompt = prompt(&request);
-        assert!(prompt.contains("including filler words"));
-        assert!(prompt.contains("The speech is in de-DE."));
-        assert!(prompt.contains("may come up: Alice, GPUI."));
+        let single_prompt = prompt(&single);
+        assert!(single_prompt.contains("including filler words"));
+        assert!(single_prompt.contains("The speech is in German."));
+        assert!(single_prompt.contains("may come up: Alice, GPUI."));
+
+        let mixed = Request {
+            languages: vec!["bn-BD".into(), "en-US".into()],
+            ..single
+        };
+        let mixed_prompt = prompt(&mixed);
+        assert!(mixed_prompt.contains(
+            "The speech may mix these languages: Bengali (Bangladesh), English (US). \
+             Transcribe each word in the language spoken."
+        ));
     }
 
     const INTERIM: &str = r#"{"serverContent":{"interimInputTranscription":{"text":"Hel"}}}"#;
@@ -944,7 +970,7 @@ mod tests {
             key: ApiKey::new(key.into()),
             model,
             smart,
-            language: None,
+            languages: Vec::new(),
             vocabulary: Vec::new(),
         }
     }
