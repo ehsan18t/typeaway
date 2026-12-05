@@ -1066,10 +1066,72 @@ impl SearchableListItem for LanguageOption {
     }
 }
 
-struct LanguagesPickerState {
+struct LanguagePickerState<T> {
     combobox: Entity<ComboboxState<SearchableVec<LanguageOption>>>,
-    last_synced: Vec<String>,
+    last_synced: T,
     _subscription: Subscription,
+}
+
+#[derive(Clone, Copy)]
+struct LanguagePickerSpec {
+    key: &'static str,
+    multiple: bool,
+}
+
+fn language_combobox<T: Clone + PartialEq + 'static>(
+    spec: LanguagePickerSpec,
+    saved: T,
+    build_items: impl FnOnce(&T) -> Vec<LanguageOption>,
+    to_values: impl Fn(&T) -> Vec<SharedString> + Copy + 'static,
+    on_change: impl Fn(&[SharedString], &mut App) -> T + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ComboboxState<SearchableVec<LanguageOption>>> {
+    let state = window.use_keyed_state(spec.key, cx, |window, cx| {
+        let items = build_items(&saved);
+        let initial_values = to_values(&saved);
+        let selected: Vec<IndexPath> = initial_values
+            .iter()
+            .filter_map(|v| items.iter().position(|item| &item.code == v))
+            .map(IndexPath::new)
+            .collect();
+        let combobox = cx.new(|cx| {
+            ComboboxState::new(SearchableVec::new(items), selected, window, cx)
+                .multiple(spec.multiple)
+                .searchable(true)
+        });
+        let subscription = cx.subscribe_in(
+            &combobox,
+            window,
+            move |picker: &mut LanguagePickerState<T>, combobox, event, window, cx| {
+                let ComboboxEvent::Change(next) = event else {
+                    return;
+                };
+                let resolved = on_change(next, cx);
+                let display_values = to_values(&resolved);
+                if display_values != *next {
+                    combobox.update(cx, |cb, cx| {
+                        cb.set_selected_values(&display_values, window, cx);
+                    });
+                }
+                picker.last_synced = resolved;
+            },
+        );
+        LanguagePickerState {
+            combobox,
+            last_synced: saved.clone(),
+            _subscription: subscription,
+        }
+    });
+
+    if state.read(cx).last_synced != saved {
+        let values = to_values(&saved);
+        let combobox = state.read(cx).combobox.clone();
+        combobox.update(cx, |cb, cx| cb.set_selected_values(&values, window, cx));
+        state.update(cx, |s, _| s.last_synced = saved);
+    }
+
+    state.read(cx).combobox.clone()
 }
 
 fn language_options(saved: &[String]) -> Vec<LanguageOption> {
@@ -1126,53 +1188,23 @@ fn languages_picker(
     cx: &mut App,
 ) -> gpui_kit::Div {
     let saved = cx.global::<Config>().languages.clone();
-    let state = window.use_keyed_state("speech-languages", cx, |window, cx| {
-        let items = language_options(&saved);
-        let initial_values = selected_combobox_values(&saved);
-        let selected_indices: Vec<IndexPath> = initial_values
-            .iter()
-            .filter_map(|v| items.iter().position(|item| &item.code == v))
-            .map(IndexPath::new)
-            .collect();
-        let combobox = cx.new(|cx| {
-            ComboboxState::new(SearchableVec::new(items), selected_indices, window, cx)
-                .multiple(true)
-                .searchable(true)
-        });
-        let subscription = cx.subscribe_in(
-            &combobox,
-            window,
-            |picker: &mut LanguagesPickerState, combobox, event, window, cx| {
-                let ComboboxEvent::Change(next) = event else {
-                    return;
-                };
-                let previous = cx.global::<Config>().languages.clone();
-                let resolved = resolve_language_selection(&previous, next);
-                let display_values = selected_combobox_values(&resolved);
-                if display_values != *next {
-                    combobox.update(cx, |cb, cx| {
-                        cb.set_selected_values(&display_values, window, cx);
-                    });
-                }
-                picker.last_synced.clone_from(&resolved);
-                config::update(cx, |c| c.languages = resolved);
-            },
-        );
-        LanguagesPickerState {
-            combobox,
-            last_synced: saved.clone(),
-            _subscription: subscription,
-        }
-    });
-
-    if state.read(cx).last_synced != saved {
-        let values = selected_combobox_values(&saved);
-        let combobox = state.read(cx).combobox.clone();
-        combobox.update(cx, |cb, cx| cb.set_selected_values(&values, window, cx));
-        state.update(cx, |s, _| s.last_synced = saved);
-    }
-
-    let combobox = state.read(cx).combobox.clone();
+    let combobox = language_combobox(
+        LanguagePickerSpec {
+            key: "speech-languages",
+            multiple: true,
+        },
+        saved,
+        |s| language_options(s),
+        |s| selected_combobox_values(s),
+        |next, cx| {
+            let previous = cx.global::<Config>().languages.clone();
+            let resolved = resolve_language_selection(&previous, next);
+            config::update(cx, |c| c.languages.clone_from(&resolved));
+            resolved
+        },
+        window,
+        cx,
+    );
     div().w_full().child(
         Combobox::new(&combobox)
             .with_size(size)
@@ -1181,12 +1213,6 @@ fn languages_picker(
             .search_placeholder("Search languages…")
             .highlight_matches(true),
     )
-}
-
-struct TranslatePickerState {
-    combobox: Entity<ComboboxState<SearchableVec<LanguageOption>>>,
-    last_synced: Option<String>,
-    _subscription: Subscription,
 }
 
 fn translate_options(saved: Option<&str>) -> Vec<LanguageOption> {
@@ -1220,47 +1246,25 @@ fn translate_picker(
     cx: &mut App,
 ) -> gpui_kit::Div {
     let saved = cx.global::<Config>().captions_translate_to.clone();
-    let state = window.use_keyed_state("captions-translate-to", cx, |window, cx| {
-        let items = translate_options(saved.as_deref());
-        let initial_code = saved.as_deref().unwrap_or("");
-        let selected = items
-            .iter()
-            .position(|item| item.code.as_ref() == initial_code)
-            .map(|idx| vec![IndexPath::new(idx)])
-            .unwrap_or_default();
-        let combobox = cx.new(|cx| {
-            ComboboxState::new(SearchableVec::new(items), selected, window, cx).searchable(true)
-        });
-        let subscription = cx.subscribe_in(
-            &combobox,
-            window,
-            |picker: &mut TranslatePickerState, _, event, _, cx| {
-                let ComboboxEvent::Change(next) = event else {
-                    return;
-                };
-                let resolved = next
-                    .first()
-                    .filter(|v| !v.is_empty())
-                    .map(ToString::to_string);
-                picker.last_synced.clone_from(&resolved);
-                config::update(cx, |c| c.captions_translate_to = resolved);
-            },
-        );
-        TranslatePickerState {
-            combobox,
-            last_synced: saved.clone(),
-            _subscription: subscription,
-        }
-    });
-
-    if state.read(cx).last_synced != saved {
-        let value = SharedString::from(saved.clone().unwrap_or_default());
-        let combobox = state.read(cx).combobox.clone();
-        combobox.update(cx, |cb, cx| cb.set_selected_values(&[value], window, cx));
-        state.update(cx, |s, _| s.last_synced = saved);
-    }
-
-    let combobox = state.read(cx).combobox.clone();
+    let combobox = language_combobox(
+        LanguagePickerSpec {
+            key: "captions-translate-to",
+            multiple: false,
+        },
+        saved,
+        |s| translate_options(s.as_deref()),
+        |s| vec![SharedString::from(s.clone().unwrap_or_default())],
+        |next, cx| {
+            let resolved = next
+                .first()
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string);
+            config::update(cx, |c| c.captions_translate_to.clone_from(&resolved));
+            resolved
+        },
+        window,
+        cx,
+    );
     div().w_64().child(
         Combobox::new(&combobox)
             .with_size(size)
