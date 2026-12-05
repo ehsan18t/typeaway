@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::setting::{
@@ -18,8 +18,7 @@ use gpui_kit::component::setting::{
 };
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -28,7 +27,6 @@ use gpui_kit::{
 };
 
 use super::MainView;
-use crate::app::{Event, Events};
 use crate::autostart;
 use crate::config::{
     self, CaptionsMaxDuration, Config, LIVE_CAPTIONS_SUPPORTED, Overlay, SilenceTimeout,
@@ -39,13 +37,6 @@ use crate::provider;
 use key_saver::set_provider;
 use pickers::{languages_picker, select, translate_picker};
 use shortcuts::{HotkeyTarget, hotkey_field};
-
-/// Google's terms (effective 2026-03-23) let it use unpaid-tier content to improve its products.
-const FREE_TIER_NOTICE: &str = "Google may use what you dictate to improve its products. Turn \
-                                this off if billing is enabled on the key's Google Cloud project.";
-const CAPTIONS_FREE_TIER_WARNING: &str = "Live captions stream all system audio — including other people's voices — to Google. On a \
-     free-tier key, Google may use that audio to improve its products. Turn off Free tier key \
-     under Speech if billing is enabled on this key.";
 
 pub(super) struct Props {
     pub(super) view: WeakEntity<MainView>,
@@ -145,11 +136,6 @@ fn captions_page(
                 .title("System audio capture unavailable")
         }));
     }
-    if config.free_tier {
-        main_items.push(captions_free_tier_item(
-            !config.captions_free_tier_acknowledged,
-        ));
-    }
     main_items.extend([
         SettingItem::new(
             "Audio output",
@@ -216,33 +202,6 @@ fn captions_page(
         .group(SettingGroup::new().items(main_items))
         .group(heading("Session limits", None))
         .group(captions_limits_group())
-}
-
-fn captions_free_tier_item(needs_confirm: bool) -> SettingItem {
-    SettingItem::render(move |_, _, _| {
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(
-                Alert::warning("captions-free-tier-warning", CAPTIONS_FREE_TIER_WARNING)
-                    .title("Free-tier key"),
-            )
-            .when(needs_confirm, |this| {
-                this.child(
-                    h_flex().child(
-                        Button::new("confirm-start-captions")
-                            .primary()
-                            .label("Start live captions")
-                            .on_click(|_, _, cx| {
-                                config::update(cx, |c| {
-                                    c.captions_free_tier_acknowledged = true;
-                                });
-                                cx.global::<Events>().send(Event::StartCaptionsConfirmed);
-                            }),
-                    ),
-                )
-            })
-    })
 }
 
 fn captions_limits_group() -> SettingGroup {
@@ -343,14 +302,6 @@ fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
             provider.key_hint()
         ))
         .layout(Axis::Vertical),
-        SettingItem::new(
-            "Free tier key",
-            SettingField::switch(
-                |cx| cx.global::<Config>().free_tier,
-                |on, cx| config::update(cx, |c| c.free_tier = on),
-            ),
-        )
-        .description(FREE_TIER_NOTICE),
     ];
     SettingPage::new("Speech")
         .icon(Icon::new(Lucide::AudioLines))

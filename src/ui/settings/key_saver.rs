@@ -191,6 +191,6 @@ pub(super) fn set_provider(id: &str, key_saver: &Entity<KeySaver>, cx: &mut App)
     config::update(cx, |c| {
         c.provider = id.into();
         c.model.clear();
-        c.replace_key(key);
+        c.key = key;
     });
 }

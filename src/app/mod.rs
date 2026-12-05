@@ -41,7 +41,6 @@ pub enum Event {
     OpenWindow,
     Quit,
     ToggleCaptions,
-    StartCaptionsConfirmed,
     /// Transcribe a saved recording from History again.
     RetryEntry(u64),
     /// A shortcut field started (true) or stopped recording. It needs the hotkeys' keys.
@@ -328,7 +327,6 @@ impl Controller {
             Event::Hotkey(HotkeyEvent::CaptionsToggle) | Event::ToggleCaptions => {
                 self.toggle_captions(cx);
             }
-            Event::StartCaptionsConfirmed => self.start_captions(None, cx),
             Event::OpenWindow => self.open_window(cx),
             Event::Quit => self.request_quit(cx),
             Event::RetryEntry(id) => self.retry_entry(id, cx),
@@ -511,7 +509,6 @@ impl Controller {
                 let languages = resolve_language_selection(&previous, &next);
                 config::update(cx, |c| c.set_languages(languages));
             }
-            Some(Action::FreeTier) => config::update(cx, |c| c.free_tier = !c.free_tier),
             None => {}
         }
     }
@@ -564,13 +561,6 @@ impl Controller {
         match ui::show(self.window, cx) {
             Ok(window) => self.window = Some(window),
             Err(err) => tracing::error!("can't open the window: {err:#}"),
-        }
-    }
-
-    fn open_settings_captions(&mut self, cx: &mut App) {
-        match ui::show_settings_captions(self.window, cx) {
-            Ok(window) => self.window = Some(window),
-            Err(err) => tracing::error!("can't open settings captions: {err:#}"),
         }
     }
 }

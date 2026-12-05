@@ -336,17 +336,17 @@ fn area() -> Size<Pixels> {
     )
 }
 
-/// Open, (Live captions, Click-through captions), Microphone, Model, Language, (Translate), Free
-/// tier and Quit, with two dividers.
+/// Open, (Live captions, Click-through captions), Microphone, Model, Language, (Translate), and
+/// Quit, with two dividers.
 fn menu_height() -> Pixels {
     let rows = if LIVE_CAPTIONS_SUPPORTED {
         if os_window::CLICK_THROUGH_SUPPORTED {
-            9.
-        } else {
             8.
+        } else {
+            7.
         }
     } else {
-        6.
+        5.
     };
     PADDING * 2. + ROW * rows + DIVIDER * 2.
 }
@@ -436,8 +436,6 @@ impl Render for TrayMenu {
 
 impl TrayMenu {
     fn menu(&self, view: &WeakEntity<Self>, cx: &App) -> Vec<AnyElement> {
-        let config = cx.global::<Config>();
-        let free_tier = config.free_tier;
         let opener = |id: &'static str, label: &'static str, list: Option<List>| {
             let hover = view.clone();
             let click = view.clone();
@@ -503,14 +501,6 @@ impl TrayMenu {
         if LIVE_CAPTIONS_SUPPORTED {
             rows.push(opener("translate", "Translate", Some(List::Translate)).into_any_element());
         }
-        rows.push(
-            opener("free-tier", "Free tier key", None)
-                .child(Switch::new("free-tier-switch").xsmall().checked(free_tier))
-                .on_click(closing(move |cx| {
-                    config::update(cx, |c| c.free_tier = !free_tier);
-                }))
-                .into_any_element(),
-        );
         rows.push(divider(cx).into_any_element());
         rows.push(
             opener("quit", "Quit Typeaway", None)

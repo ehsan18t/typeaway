@@ -137,12 +137,7 @@ fn key_step(
             h_flex()
                 .gap_2()
                 .child(Icon::new(IconName::Check).small().text_color(theme.success))
-                .child("Key works")
-                .when(config.free_tier, |this| {
-                    this.child(div().text_color(theme.muted_foreground).child(
-                        "· Free tier: Google may use what you dictate to improve its products.",
-                    ))
-                }),
+                .child("Key works"),
         ),
         Some(Some(Err(reason))) => Some(
             h_flex()

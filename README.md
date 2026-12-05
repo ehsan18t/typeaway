@@ -74,7 +74,7 @@
 - Searchable multi-select **Languages** picker (Auto-detect across 85+ languages, or pick multiple languages for mixed-language speech) and a custom vocabulary list for names, product terms, and technical jargon.
 
 <p align="center">
-  <img src="docs/screenshots/settings-speech.png" alt="Typeaway Speech settings showing provider, model, API key, and free-tier key switch." />
+  <img src="docs/screenshots/settings-speech.png" alt="Typeaway Speech settings showing provider, model, and API key." />
 </p>
 
 </details>
@@ -94,7 +94,7 @@
 
 - Native Rust application with a GPU-rendered interface (GPUI via `gpui-kit`), with no Electron or embedded browser.
 - Supports Windows 11 and Linux (X11 and Wayland, including GNOME and KDE).
-- Lives in the system tray. Right-click to switch microphones, change models, toggle the free-tier key setting, or open the window.
+- Lives in the system tray. Right-click to switch microphones, change models, pick languages, or open the window.
 - Closing or minimizing hides the window to the tray while keeping shortcuts active. On Windows, idle working-set memory is released back to the OS while sitting in the tray.
 - Single-instance behavior (launching a second copy opens the existing window) and optional start at login.
 
@@ -120,7 +120,6 @@ You can also connect any OpenAI-compatible speech endpoint in **Settings → Spe
 - API keys are stored in the system credential store (Windows Credential Manager on Windows, Secret Service keyring on Linux) and are never written to plain-text files.
 - Settings, transcripts, and recordings stay on your machine. By default, transcripts are kept for 30 days and audio is saved only when a transcription fails. Both can be changed or disabled in **Settings → History**.
 - Logs never record API keys, audio, or transcript text.
-- **Free tier vs. paid tier:** Under Google's [Gemini API terms](https://ai.google.dev/gemini-api/terms), content sent on the unpaid tier may be used by Google to improve its products, while paid usage (and usage in the EEA, Switzerland, and the UK) is excluded. Set **Free tier key** in Settings or the tray menu to match your key so Typeaway reminds you when it applies.
 
 ## Get Typeaway
 

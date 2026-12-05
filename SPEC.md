@@ -23,18 +23,12 @@
    "Save recordings" (never / only when transcription fails (default) / always), kept 30 days by
    default, clearable. Removing an entry deletes its recording. No telemetry. Logs never contain
    keys, audio or transcripts.
-5. **Free-tier honesty.** Under Google's current terms (effective 2026-03-23), content sent on the
-   unpaid tier is used by Google to improve its products. Paid use (a project with active
-   billing) is not. The user marks each key as free or paid when adding it. First run opens the
-   app window on **Home** (showing the provider, model, free/paid tier badge, and an **Add API
-   key** button), while Settings shows a warning banner at the top of the Speech service page
-   whenever a key is marked free.
-6. **Connected only while active.** The WebSocket opens when dictation or live captions start and
+5. **Connected only while active.** The WebSocket opens when dictation or live captions start and
    closes when they stop. Dictation sessions are capped at 10 minutes (the API's per-connection
    limit). Live captions roll over cleanly across the 10-minute WebSocket boundary and are bounded
    by a configurable max session duration (default 1 hour) and auto-stop after continuous silence
    (default 5 minutes).
-7. **Native UI only.** No WebView. The UI is drawn natively in Rust.
+6. **Native UI only.** No WebView. The UI is drawn natively in Rust.
 
 ---
 
@@ -284,11 +278,6 @@ for apps that hand a developer's key to clients, so we don't need them.
     time** since the last real pre-gain audible audio (`>= -47.5 dBFS`) or genuinely new nonempty
     caption text (ignoring repeated cumulative text, cleared interims, rollover archiving, and
     inserted silence padding).
-  - **Free-tier consent warning:** because live captions send *other people's* voices to Google,
-    starting live captions takes the current API key and checks free-tier consent once at start:
-    while `free_tier` is on and unacknowledged, it does not connect yet — it opens the app window
-    directly to **Settings → Captions** showing the free-tier notice and a **Start live captions**
-    confirmation button. Reset the acknowledgement whenever a new API key is committed.
   - **Platform availability:** live captions are enabled on both Windows (WASAPI loopback) and
     Linux (PipeWire sink monitors, keeping microphones on ALSA). The Linux binary links
     `libpipewire-0.3` dynamically (via `pipewire-sys`), so the PipeWire client library must be
@@ -320,7 +309,7 @@ Any failure goes to `Error`. The overlay shows the message, and the recording is
   room — the one in use ticked; a list longer than eight scrolls; Language › and Translate › list
   every language in the same searchable list as the Settings select box (search box focused,
   recent picks first, arrow keys and Enter); Language › ticks and unticks languages and stays open
-  like the Settings picker, while picking a translation closes the menu), a Free tier key switch, and Quit. The
+  like the Settings picker, while picking a translation closes the menu), and Quit. The
   menu and its list share one transparent window, because a second window would take focus and
   close the first; a click on the empty part closes it. It closes when anything else is clicked
   or on Esc. The microphones are listed afresh as it opens. Windows' own menus can only be grey
@@ -344,7 +333,7 @@ level).
   latest dictations on hairline-separated rows, with View all. A footer line holds a microphone
   dropdown and a model dropdown on the left; on the right, a dot and a few words on what
   dictation is doing (Ready to dictate, Listening, Writing it out, Last dictation failed, Add an
-  API key) and a Free tier switch.
+  API key).
 - **First-run setup** replaces Home's content until it's done, and comes back whenever there's no
   key. Three steps with a progress bar: connect the key (a link to get a free one, the masked key
   field, and Check key, which asks the provider whether it takes the key without sending audio),
@@ -356,8 +345,7 @@ level).
   hover; a failed one keeps its Retry visible. With history off it says so, with a switch to
   turn it on. Usage totals are kept even with history off, as numbers only.
 - **Settings:** a slim menu, General first (start with Windows, what shows while you talk;
-  diagnostics), then Speech (provider, model, key, free tier with a one-line note on what it
-  means; smart formatting, searchable multi-select languages, vocabulary), Captions (translate-to
+  diagnostics), then Speech (provider, model, key; smart formatting, searchable multi-select languages, vocabulary), Captions (translate-to
   language, translation model, max duration, silence timeout), Input (shortcuts, microphone),
   History (keep dictations, save recordings, how long, open folder, clear). Rows sit on soft
   panels, without outlines or a search box. Still to add: paste method.

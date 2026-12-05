@@ -414,10 +414,6 @@ impl LoopbackOpenGate {
     }
 }
 
-fn needs_free_tier_consent(config: &Config) -> bool {
-    config.free_tier && !config.captions_free_tier_acknowledged
-}
-
 fn resolve_initial_loopback(
     id: u64,
     initial_gen: u64,
@@ -680,20 +676,16 @@ impl Controller {
         cx: &mut App,
     ) -> bool {
         let config = cx.global::<Config>();
-        let consent_needed = needs_free_tier_consent(config);
         let key_missing = config.key.is_none();
-        if !key_missing && !consent_needed && pending.matches_config(config) {
+        if !key_missing && pending.matches_config(config) {
             return false;
         }
         if let Some(Ok(opened)) = result.take() {
             self.drop_recorder_async(opened.recorder);
         }
         let carry = pending.carry.take();
-        if key_missing || consent_needed {
+        if key_missing {
             self.abort_pending_start(carry, cx);
-            if consent_needed {
-                self.open_settings_captions(cx);
-            }
         } else {
             self.start_captions(carry, cx);
         }
@@ -818,11 +810,6 @@ impl Controller {
             );
             return None;
         };
-        if needs_free_tier_consent(config) {
-            tracing::info!("captions paused for first-time free-tier confirmation");
-            self.open_settings_captions(cx);
-            return None;
-        }
         let mode = match &config.captions_translate_to {
             Some(target) => {
                 let Some(model) = provider.translate_model(&config.translate_model) else {
@@ -1539,7 +1526,7 @@ mod tests {
         ActiveCaptionConfig, CaptionsStopReason, CaptureMonitor, CaptureStatus, DeviceIssue,
         DeviceTracker, FailurePlan, GuardrailAction, WARNING_NOTICE, eval_guardrails,
         format_capture_status, format_elapsed, is_caption_progress, join_transcript,
-        needs_free_tier_consent, upgrade_stop_reason,
+        upgrade_stop_reason,
     };
     use crate::audio;
     use crate::config::{CaptionsMaxDuration, Config, SilenceTimeout};
@@ -1549,12 +1536,10 @@ mod tests {
         let mut config = Config::default();
         let base = ActiveCaptionConfig::from_config(&config);
 
-        // Typing vocabulary, changing languages, toggling free tier, moving, resizing or clicking
-        // through the overlay, or editing translate_model while transcribing must NOT trigger a
-        // captions restart.
+        // Typing vocabulary, changing languages, moving, resizing or clicking through the overlay,
+        // or editing translate_model while transcribing must NOT trigger a captions restart.
         config.vocabulary = "Typeaway, GPUI".into();
         config.languages = vec!["bn-BD".into()];
-        config.free_tier = false;
         config.captions_position = Some((100, 200));
         config.captions_size = Some((900, 240));
         config.captions_click_through = true;
@@ -2047,24 +2032,6 @@ mod tests {
         // Switching to default that fails is fatal (`on_open_err` returns false).
         let _ = mid_play.begin_switch(String::new(), "");
         assert!(!mid_play.on_open_err(&missing));
-    }
-
-    #[test]
-    fn free_tier_consent_required_after_key_replacement_and_skipped_when_acknowledged_or_paid() {
-        let mut config = Config::default();
-        assert!(needs_free_tier_consent(&config));
-
-        config.captions_free_tier_acknowledged = true;
-        assert!(!needs_free_tier_consent(&config));
-
-        // Replacing a key resets free_tier = true and clears acknowledgement; restarts must re-check.
-        config.free_tier = true;
-        config.captions_free_tier_acknowledged = false;
-        assert!(needs_free_tier_consent(&config));
-
-        // Paid keys never need free-tier consent.
-        config.free_tier = false;
-        assert!(!needs_free_tier_consent(&config));
     }
 
     #[test]

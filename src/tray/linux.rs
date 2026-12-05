@@ -17,7 +17,6 @@ pub struct NativeMenu {
     languages: Submenu,
     /// The submenus' items, rebuilt with them.
     choices: Vec<(MenuId, Action)>,
-    free_tier: CheckMenuItem,
 }
 
 impl NativeMenu {
@@ -33,8 +32,6 @@ impl NativeMenu {
         let microphones = Submenu::new("Microphone", true);
         let models = Submenu::new("Model", true);
         let languages = Submenu::new("Language", true);
-        let free_tier = CheckMenuItem::new("Free tier key", true, false, None);
-        items.push((free_tier.id().clone(), Action::FreeTier));
         let quit = MenuItem::new("Quit", true, None);
         items.push((quit.id().clone(), Action::Quit));
         menu.append(&open)?;
@@ -43,7 +40,6 @@ impl NativeMenu {
         menu.append(&microphones)?;
         menu.append(&models)?;
         menu.append(&languages)?;
-        menu.append(&free_tier)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit)?;
 
@@ -60,7 +56,6 @@ impl NativeMenu {
                 models,
                 languages,
                 choices: Vec::new(),
-                free_tier,
             },
         ))
     }
@@ -128,7 +123,6 @@ impl NativeMenu {
             self.choices
                 .push((item.id().clone(), Action::Language(code.to_string())));
         }
-        self.free_tier.set_checked(config.free_tier);
         Ok(())
     }
 }

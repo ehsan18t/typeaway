@@ -6,9 +6,8 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Side, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -305,17 +304,7 @@ pub(super) fn footer(view: &WeakEntity<MainView>, state: &MainView, cx: &App) ->
                     ),
                 ),
         )
-        .child(
-            h_flex().flex_none().gap_5().child(status(state, cx)).child(
-                Switch::new("footer-free-tier")
-                    .label("Free tier")
-                    .label_side(Side::Left)
-                    .xsmall()
-                    .text_color(theme.muted_foreground)
-                    .checked(config.free_tier)
-                    .on_click(|&on, _, cx| config::update(cx, |c| c.free_tier = on)),
-            ),
-        )
+        .child(status(state, cx))
 }
 
 /// What dictation is doing, or what stops it, as a dot and a few words.

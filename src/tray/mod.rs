@@ -20,7 +20,6 @@ pub enum Action {
     Model(&'static str),
     /// Toggle a dictation language; empty selects Auto-detect.
     Language(String),
-    FreeTier,
 }
 
 pub struct Tray {

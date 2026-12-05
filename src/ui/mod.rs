@@ -63,24 +63,6 @@ pub fn show(window: Option<AnyWindowHandle>, cx: &mut App) -> anyhow::Result<Any
     open(cx)
 }
 
-/// Shows the window and opens Settings → Captions (for first-time free-tier confirmation).
-pub fn show_settings_captions(
-    window: Option<AnyWindowHandle>,
-    cx: &mut App,
-) -> anyhow::Result<AnyWindowHandle> {
-    let handle = show(window, cx)?;
-    let _ = handle.update(cx, |root, window, cx| {
-        if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
-            && let Ok(view) = root.read(cx).view().clone().downcast::<MainView>()
-        {
-            view.update(cx, |main, cx| {
-                main.open_settings(SettingsPage::Captions, window, cx);
-            });
-        }
-    });
-    Ok(handle)
-}
-
 fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

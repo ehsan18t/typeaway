@@ -187,7 +187,6 @@ pub struct Config {
     pub languages: Vec<String>,
     /// Comma-separated terms Gemini should recognise.
     pub vocabulary: String,
-    pub free_tier: bool,
     /// Target language code for translated live captions, or `None` for original language.
     pub captions_translate_to: Option<String>,
     /// The dictation languages picked lately, newest first; `""` is Auto-detect.
@@ -204,8 +203,6 @@ pub struct Config {
     pub captions_size: Option<(i32, i32)>,
     /// Whether clicks pass through the live captions window to the app underneath.
     pub captions_click_through: bool,
-    /// Whether the user confirmed sending meeting audio on a free-tier key.
-    pub captions_free_tier_acknowledged: bool,
     /// Output playback device id from `audio::output_devices`, or empty to follow the system default.
     pub captions_output_device: String,
     /// Last-known human-readable name for `captions_output_device`, used when disconnected.
@@ -236,7 +233,6 @@ impl Default for Config {
             smart: true,
             languages: Vec::new(),
             vocabulary: String::new(),
-            free_tier: true,
             captions_translate_to: None,
             recent_languages: Vec::new(),
             recent_translations: Vec::new(),
@@ -246,7 +242,6 @@ impl Default for Config {
             captions_position: None,
             captions_size: None,
             captions_click_through: false,
-            captions_free_tier_acknowledged: false,
             captions_output_device: String::new(),
             captions_output_device_name: String::new(),
             microphone: String::new(),
@@ -393,22 +388,6 @@ impl Config {
             .map(String::from)
             .collect()
     }
-
-    /// Replaces the in-memory API key and resets free-tier captions consent whenever a different
-    /// non-empty key becomes active. Returns `true` when persisted consent fields changed.
-    pub fn replace_key(&mut self, key: Option<ApiKey>) -> bool {
-        let changed = self.key.as_ref().map(ApiKey::expose) != key.as_ref().map(ApiKey::expose);
-        let reset_consent = changed && key.is_some();
-        self.key = key;
-        if reset_consent {
-            let persist = !self.free_tier || self.captions_free_tier_acknowledged;
-            self.free_tier = true;
-            self.captions_free_tier_acknowledged = false;
-            persist
-        } else {
-            false
-        }
-    }
 }
 
 /// How many recent picks the language lists show above the rest.
@@ -430,15 +409,10 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Config)) {
     });
 }
 
-/// Updates the in-memory API key, resetting and persisting free-tier consent whenever a different
-/// non-empty key becomes active.
+/// Updates the in-memory API key without writing `config.toml`.
 pub fn set_key(cx: &mut App, key: Option<ApiKey>) {
     cx.update_global::<Config, _>(|config, _| {
-        if config.replace_key(key)
-            && let Err(err) = config.save()
-        {
-            tracing::error!("saving settings failed: {err}");
-        }
+        config.key = key;
     });
 }
 
@@ -589,34 +563,14 @@ captions_translate_to = \"ar\"
             assert_eq!(reloaded.captions_keys, None);
         }
 
+        // Legacy configs with removed free-tier keys still load cleanly.
+        let legacy = Config::parse("free_tier = true\ncaptions_free_tier_acknowledged = true\n")
+            .expect("ignores removed free-tier keys");
+        assert!(legacy.smart);
+
         // An upgraded config whose dictation toggle already uses Ctrl+Alt+K must not break dictation.
         let clashing = Config::parse("toggle_keys = [\"ControlLeft\", \"AltLeft\", \"K\"]\n")
             .expect("loads clashing upgrade");
         assert_eq!(clashing.captions_keys, None);
-    }
-
-    #[test]
-    fn replace_key_invalidates_consent_immediately_only_when_a_new_key_becomes_active() {
-        let mut config = Config {
-            key: Some(crate::keys::ApiKey::new("key-a".into())),
-            free_tier: false,
-            captions_free_tier_acknowledged: true,
-            ..Config::default()
-        };
-
-        // Re-setting the exact same key preserves consent and avoids rewriting settings.
-        assert!(!config.replace_key(Some(crate::keys::ApiKey::new("key-a".into()))));
-        assert!(!config.free_tier);
-        assert!(config.captions_free_tier_acknowledged);
-
-        // Switching to a different key immediately resets consent and requests persistence.
-        assert!(config.replace_key(Some(crate::keys::ApiKey::new("key-b".into()))));
-        assert!(config.free_tier);
-        assert!(!config.captions_free_tier_acknowledged);
-
-        // Subsequent edits while already unacknowledged don't rewrite settings repeatedly.
-        assert!(!config.replace_key(Some(crate::keys::ApiKey::new("key-bc".into()))));
-        assert!(config.free_tier);
-        assert!(!config.captions_free_tier_acknowledged);
     }
 }
