@@ -46,7 +46,7 @@
 | M0 | **Spike** (1 week): GPUI tray app with overlay pill + global hotkey + paste on Windows, X11, GNOME Wayland, KDE Wayland | Each platform's hotkey, paste and overlay approach is confirmed or replaced |
 | M1 | **MVP on Windows + Linux X11**: push-to-talk and toggle, Gemini live transcription, key storage, tray, overlay, errors, retry / paste-last | Usable every day on Windows and X11 |
 | M1b | **Live captions (Windows)**: WASAPI system audio loopback, auto-VAD streaming & live translation with sequential WebSocket rollover, spacious 3–4 line draggable caption overlay, max duration & silence guardrails, saved transcript | Live subtitles work continuously across multi-hour meetings on Windows |
-| M2 | **Linux & Wayland**: X11 verification, Wayland GlobalShortcuts portal & paste tools, Linux PipeWire/PulseAudio loopback (restoring default `Ctrl+Alt+K` captions shortcut on Linux) | Works on current GNOME and KDE, with limits documented |
+| M2 | **Linux & Wayland**: X11 verification, Wayland GlobalShortcuts portal & paste tools, Linux PipeWire sink-monitor loopback (implemented; keeps microphones on ALSA and restores `Ctrl+Alt+K`), plain PulseAudio loopback (open item) | Works on current GNOME and KDE, with limits documented |
 | M3 | **Translate-to-type + second provider** (OpenAI-compatible batch endpoint) | Both work end to end |
 | M4 | **Ship**: installers, code signing, autostart, first-run setup | Installable release |
 
@@ -89,7 +89,7 @@ Things to know:
   upgrade on purpose.
 - **Build requirements:** Rust 1.95+.
   - Windows: Visual Studio 2022 Build Tools (C++), the MSVC toolchain and CMake.
-  - Linux: dev packages for fontconfig, wayland, xkbcommon-x11, x11-xcb, vulkan.
+  - Linux: dev packages for ALSA, PipeWire (`libpipewire-0.3-dev`), `libclang-dev` (for `pipewire-sys` bindings), D-Bus, fontconfig, wayland, xkbcommon-x11, x11-xcb, vulkan.
 - **GPU requirement:**
   - Windows needs a Direct3D 11 GPU with compute-shader support.
   - Linux needs a working Vulkan driver.
@@ -152,9 +152,12 @@ Details that shape the design:
   whenever the check found speech, or the hold lasted a second or more and History will save its
   recording, so speech the check misses is never lost; silent taps, and silent holds whose
   recording wouldn't be kept, are dropped. Retrying a saved recording always uses the batch
-  transcribe model, which needs neither check. Live captions in SMART mode reuse the same check, measured across the whole
-  session rather than per connection, so a connection that opens mid-sentence after a rollover or
-  reconnect still has a quiet moment to compare against.
+  transcribe model, which needs neither check. Live captions in SMART mode use per-utterance
+  evidence instead of the relative-level floor check: a final is accepted when its utterance had a
+  nonempty interim, an explicit `ACTIVITY_START`, or at least 200 ms of pre-gain audible input
+  since the previous final or `ACTIVITY_END`, carrying that evidence for a 2 s window after
+  `ACTIVITY_END` so delayed finals survive (including past `ACTIVITY_END` during stop/rollover
+  drain) and resetting evidence at rollover so earlier speech never authorizes a silence reply.
 - **Inline payload limit:** Gemini `generateContent` accepts up to 100 MB inline payloads, so a
   10-minute 16 kHz mono WAV (~19 MB, ~26 MB base64) fits inline without a separate file upload.
 - **Sequential WebSocket rollover (>10 min live captions):** `gemini-3.5-transcribe-live` caps each
@@ -196,13 +199,22 @@ for apps that hand a developer's key to clients, so we don't need them.
 - **Cancel:** `Esc` during a dictation session discards it.
 
 ### Live captions
-- **Audio source:** system output loopback (captures what others say through speakers/headphones,
-  not the local microphone). When loopback callbacks pause during silence (observed on Windows
-  WASAPI), feed up to ~1.5 s of zero frames through the resampler (`Converter`) at 100 ms intervals
-  so buffered tail samples flush and server-side VAD commits the final utterance. When the default
-  output device changes mid-meeting (e.g. headphones plugged/unplugged), `cpal` reports
-  `StreamInvalidated` once Windows has promoted the new default, and Typeaway immediately reopens
-  loopback on the new default device.
+- **Audio source & leveling:** system output loopback via WASAPI on Windows and PipeWire sink
+  monitors on Linux (while keeping Linux microphones explicitly on ALSA so existing ALSA mic IDs
+  and routing stay unchanged; plain PulseAudio capture remains an open M2 item, and Linux shows an
+  actionable warning when PipeWire isn't running). **Settings → Captions → Audio output** defaults
+  to **Follow system default** (following route changes via `StreamInvalidated`) or pins a specific
+  output device by CPAL ID; if a pinned device disappears (at startup or mid-session), capture
+  pauses without ending the session or timers, temporarily suspends click-through, and offers
+  **Retry** and **Use default output** while monotonic recorder generations ignore stale events.
+  Before i16 quantization, 16 kHz mono system audio passes through a loudness leveler (−20 dBFS
+  target, −12 to +30 dB gain, 100 ms attack / 1.5 s release, −60 dBFS gate holding the gain
+  estimate and smoothly blending to unity, 0.9 soft peak limiter). Pre-gain RMS in dBFS and
+  real-vs-padded frame counts stay independent of the leveler to drive inactivity timeouts,
+  session-end debug telemetry, and device-named overlay capture statuses (`Waiting for audio on
+  <device>`, `Audio on <device> is quiet`, `Hearing audio, waiting for captions`). When loopback
+  callbacks pause during silence, up to ~1.5 s of zero frames flush through `Converter` at 100 ms
+  intervals so buffered tail samples drain and server-side VAD commits the final utterance.
 - **Model & translation:**
   - **Original language (default, `Translate to = Off`):** always uses `gemini-3.5-transcribe-live`
     in `SMART` mode with automatic VAD and the user's selected `languageCodes` + vocabulary,
@@ -263,17 +275,18 @@ for apps that hand a developer's key to clients, so we don't need them.
   - **Max session duration:** `30 min`, `1 hour` (default), `2 hours`, or `4 hours`. Shows a
     1-minute warning before stopping cleanly and closing the WebSocket.
   - **Auto-stop after silence:** `5 min` (default), `15 min`, or `Off`, tracked by **wall-clock
-    time** since the last audible chunk (`audio::level > 0.05`, avoiding low-level hum) because
-    WASAPI loopback pauses callbacks during silence.
+    time** since the last real pre-gain audible audio (`>= -47.5 dBFS`) or genuinely new nonempty
+    caption text (ignoring repeated cumulative text, cleared interims, rollover archiving, and
+    inserted silence padding).
   - **Free-tier consent warning:** because live captions send *other people's* voices to Google,
     starting live captions takes the current API key and checks free-tier consent once at start:
     while `free_tier` is on and unacknowledged, it does not connect yet — it opens the app window
     directly to **Settings → Captions** showing the free-tier notice and a **Start live captions**
     confirmation button. Reset the acknowledgement whenever a new API key is committed.
-  - **Platform visibility:** until M2 adds Linux loopback, a single platform flag hides the Live
-    captions UI (Captions settings page, shortcut recorder, tray controls) on Linux and loads
-    `captions_keys` as `None` there so Linux users never hit hidden shortcut clashes or dead
-    controls.
+  - **Platform availability:** live captions are enabled on both Windows (WASAPI loopback) and
+    Linux (PipeWire sink monitors, keeping microphones on ALSA). On Linux systems without a running
+    PipeWire audio daemon (e.g. plain PulseAudio), Settings → Captions shows an actionable warning
+    and starting captions reports that PipeWire is required.
   - Tray icon shows an active state while live captions are running, and idle working-set memory
     trimming is suppressed while captions are active.
 
@@ -352,7 +365,7 @@ level).
 | Global hotkey (press + release) | `keytap`: an observe-only `WH_KEYBOARD_LL` hook on its own thread. Keys are never blocked, so none can get stuck, and modifier-only shortcuts like Ctrl+Win work. While a shortcut with Win fires, an unassigned key (0xE8, AutoHotkey's menu mask) is sent so releasing Win doesn't open the Start menu. The shortcut also reaches the focused app. | `keytap` reads `/dev/input` (evdev), so X11 and Wayland behave the same. Needs read access to keyboard devices: a udev `uaccess` rule in the package (M4), or the `input` group. Without it Settings shows keytap's error. Flatpak can't see `/dev/input`; it would need the GlobalShortcuts portal. Whether GNOME/KDE open their overview on Super release is still to check. | same as X11 |
 | Paste | Clipboard (`arboard`) + `Ctrl+V` via `enigo` | Same, with a `Shift+Insert` option for terminals | Clipboard + paste key via the first tool that works: `wtype` → `dotool` → `ydotool`; then `enigo`'s experimental libei backend; else leave the text on the clipboard and notify. |
 | Clipboard | `arboard` | `arboard` | `arboard` with `wayland-data-control`. It needs the compositor's data-control protocol, which **GNOME/Mutter doesn't provide** as far as we could find. Check in M0. |
-| System audio (loopback) | `cpal` WASAPI loopback: open an input stream on `default_output_device()` using `default_output_config()` (`AUDCLNT_STREAMFLAGS_LOOPBACK` is enabled automatically). | Deferred to M2 (PipeWire sink capture / PulseAudio `.monitor` source, filtering sinks out of `microphones()`). | Deferred to M2 |
+| System audio (loopback) | `cpal` WASAPI loopback: open an input stream on the default or pinned output device using `default_output_config()` (`AUDCLNT_STREAMFLAGS_LOOPBACK` is enabled automatically). | `cpal` PipeWire host (`pipewire` feature): capture the synthetic `sink_default` monitor or a pinned input-capable sink (`STREAM_CAPTURE_SINK`), keeping microphones explicitly on ALSA. Plain PulseAudio remains open in M2. | same as X11 |
 | Overlay | `WindowKind::PopUp`, `focus: false`, transparent | `WindowKind::PopUp` (override-redirect) | `WindowKind::LayerShell` (Overlay layer, no keyboard) on KDE/wlroots. **GNOME: overlay off**; tray icon and sounds still show state. |
 | Tray | `tray-icon`, created on GPUI's main thread | `tray-icon` with `ksni` feature (D-Bus on its own thread; no GTK needed) | same as X11 (GNOME needs the AppIndicator extension to show tray icons) |
 | Known limits | Can't paste into apps running as administrator, and hotkeys don't fire while one is focused. Detect this and say so. | — | Paste tools may need installing and setup (e.g. the `ydotool` service). Document per desktop. |
@@ -416,7 +429,7 @@ dictation is retried from there.
 | HTTP (batch transcription) | `reqwest` (`rustls-no-provider`, `json`), sharing `rustls` (`ring`) installed in `main` | `0.13` / `0.23` |
 | Payload encoding | `base64` | `0.22` |
 | Channels between threads | `tokio::sync::mpsc` (works from any thread, awaited by GPUI) | — |
-| Microphone & system loopback | `cpal` (Windows WASAPI loopback built in; Linux loopback deferred to M2) | `0.18` |
+| Microphone & system loopback | `cpal` (Windows WASAPI loopback; Linux ALSA mics + `pipewire` sink-monitor loopback) | `0.18` |
 | Resample to 16 kHz | `rubato` | `5` |
 | Sounds | `rodio` | planned (not yet in `Cargo.toml`) |
 | Settings file | `serde` + `toml` + `directories` | `1` / `1` / `6` |
@@ -456,7 +469,7 @@ src/
     dictation.rs       dictation and retry job lifecycle
     captions.rs        live captions session lifecycle, drain, restart, and guardrails
   session.rs           dictation state machine (pure, unit-tested)
-  audio.rs             cpal mic & WASAPI loopback → rubato → 16 kHz PCM + speech check
+  audio.rs             cpal mic (WASAPI/ALSA) & loopback (WASAPI/PipeWire) → rubato → leveler → 16 kHz PCM + speech check
   provider/
     mod.rs             Provider trait, provider list, audio kept for Retry
     gemini/

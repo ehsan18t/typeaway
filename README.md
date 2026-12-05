@@ -59,7 +59,7 @@
 - Optional **Translate to** mode streams mixed-language system audio into 70+ target languages via Gemini Live Translate, switchable directly from the tray menu or **Settings → Captions**.
 - Automatically rolls over cleanly to a fresh WebSocket connection before the 10-minute Live API limit, keeping multi-hour meetings continuous without duplicating or dropping sentences.
 - Configurable **Max session duration** (30 min, 1 hour default, 2 hours, or 4 hours) and **Auto-stop after silence** (5 minutes default) prevent accidental API spend or wasted quota if a session is left running.
-- Captures system output natively via WASAPI loopback on Windows (Linux PipeWire loopback planned next).
+- Captures system output natively via WASAPI loopback on Windows and PipeWire sink monitors on Linux (plain PulseAudio isn't supported yet), with automatic loudness leveling for quiet playback and an **Audio output** picker in **Settings → Captions** to follow the default device or pin a specific output.
 - Saves the full session transcript to **History** when stopped (when history is enabled) so you can search and copy it later.
 
 </details>
@@ -160,7 +160,7 @@ cargo build --release --locked
 .\target\release\typeaway.exe
 ```
 
-**Linux:** Install a C/C++ toolchain, `pkg-config`, and development packages for ALSA, D-Bus, Fontconfig, Wayland, `xkbcommon` (with its X11 library), X11/XCB, and Vulkan.
+**Linux:** Install a C/C++ toolchain, `pkg-config`, `libclang-dev` (for PipeWire bindings), and development packages for ALSA, PipeWire (`libpipewire-0.3-dev`), D-Bus, Fontconfig, Wayland, `xkbcommon` (with its X11 library), X11/XCB, and Vulkan.
 
 ```sh
 cargo build --release --locked
