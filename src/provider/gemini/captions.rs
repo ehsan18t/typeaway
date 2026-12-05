@@ -95,15 +95,15 @@ enum StreamMode {
     Translate { turn_boundary: bool },
 }
 
-#[derive(Default)]
-struct DeliveryStats {
-    ws_bytes_sent: usize,
-    rx_messages: u64,
-    vad_events: u64,
-    interim_events: u64,
-    final_events: u64,
-    translation_events: u64,
-    discarded_finals: u64,
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct DeliveryStats {
+    pub(super) ws_bytes_sent: usize,
+    pub(super) rx_messages: u64,
+    pub(super) vad_events: u64,
+    pub(super) interim_events: u64,
+    pub(super) final_events: u64,
+    pub(super) translation_events: u64,
+    pub(super) discarded_finals: u64,
 }
 
 struct CaptionState {
@@ -345,14 +345,14 @@ fn parse_duration(value: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(secs).ok()
 }
 
-async fn stream_captions_at(
+pub(super) async fn stream_captions_with_stats(
     url: &str,
     request: &CaptionRequest,
     audio: UnboundedReceiver<CaptionAudio>,
     on_update: &impl Fn(CaptionUpdate),
     rollover: Duration,
     drain_timeout: Duration,
-) -> Result<(), Error> {
+) -> (Result<(), Error>, DeliveryStats) {
     let mut metrics = DeliveryStats::default();
     let result = stream_captions_loop(
         url,
@@ -376,7 +376,20 @@ async fn stream_captions_at(
         discarded_finals = metrics.discarded_finals,
         "Gemini live captions delivery summary"
     );
-    result
+    (result, metrics)
+}
+
+async fn stream_captions_at(
+    url: &str,
+    request: &CaptionRequest,
+    audio: UnboundedReceiver<CaptionAudio>,
+    on_update: &impl Fn(CaptionUpdate),
+    rollover: Duration,
+    drain_timeout: Duration,
+) -> Result<(), Error> {
+    stream_captions_with_stats(url, request, audio, on_update, rollover, drain_timeout)
+        .await
+        .0
 }
 
 async fn stream_captions_loop(

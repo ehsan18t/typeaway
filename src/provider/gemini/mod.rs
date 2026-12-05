@@ -2,6 +2,8 @@
 //! `generateContent` for transcribing the whole recording once you stop.
 
 mod batch;
+#[cfg(test)]
+mod calibration;
 mod captions;
 mod errors;
 mod live;

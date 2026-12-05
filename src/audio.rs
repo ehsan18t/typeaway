@@ -891,6 +891,138 @@ fn drain_pcm(pcm_pending: &mut Vec<u8>, sink: &mut ChunkSink) -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn convert_loopback_for_test(
+    rate: usize,
+    channels: u16,
+    samples: &[f32],
+) -> Vec<LoopbackChunk> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut converter = Converter::new(
+        0,
+        rate,
+        channels,
+        ChunkSink::Loopback {
+            tx,
+            device_name: "fixture".into(),
+            stats: LoopbackStats::default(),
+        },
+    )
+    .expect("valid loopback converter");
+    let block_samples = (rate / 10).max(1) * usize::from(channels);
+    for block in samples.chunks(block_samples) {
+        converter.push(block, true);
+    }
+    converter.finish();
+    let mut out = Vec::new();
+    while let Ok(chunk) = rx.try_recv() {
+        out.push(chunk);
+    }
+    out
+}
+
+/// Downmixes and resamples native-rate interleaved float audio into 16 kHz mono float using the
+/// same FFT resampler and tail flush as [`Converter`], for Phase 2 leveler calibration.
+#[cfg(test)]
+pub(crate) fn resample_to_16k_mono_for_test(
+    rate: usize,
+    channels: u16,
+    samples: &[f32],
+) -> Vec<f32> {
+    fn run_block(
+        resampler: &mut Fft<f32>,
+        scratch: &mut [f32],
+        delay_to_trim: &mut usize,
+        expected: usize,
+        out: &mut Vec<f32>,
+        frames: &[f32],
+        indexing: Option<&Indexing>,
+    ) {
+        let input = InterleavedSlice::new(frames, 1, frames.len()).expect("mono slice");
+        let cap = scratch.len();
+        let mut output = InterleavedSlice::new_mut(scratch, 1, cap).expect("scratch slice");
+        let (_, produced) = resampler
+            .process_into_buffer(&input, &mut output, indexing)
+            .expect("resample block");
+        let skip = (*delay_to_trim).min(produced);
+        *delay_to_trim -= skip;
+        let valid = &scratch[skip..produced];
+        let take = valid.len().min(expected.saturating_sub(out.len()));
+        out.extend_from_slice(&valid[..take]);
+    }
+
+    let ch = usize::from(channels);
+    let scale = 1.0 / f32::from(channels);
+    let mono: Vec<f32> = if ch == 1 {
+        samples.to_vec()
+    } else {
+        samples
+            .chunks_exact(ch)
+            .map(|frame| frame.iter().sum::<f32>() * scale)
+            .collect()
+    };
+    if rate == SAMPLE_RATE || mono.is_empty() {
+        return mono;
+    }
+    let mut resampler = Fft::<f32>::new(rate, SAMPLE_RATE, (rate / 10).max(1), 1, FixedSync::Input)
+        .expect("valid resampler");
+    let mut delay_to_trim = resampler.output_delay();
+    let mut scratch = vec![0.0_f32; resampler.output_frames_max()];
+    let expected = expected_output_frames(mono.len(), rate);
+    let mut out = Vec::with_capacity(expected);
+
+    let mut offset = 0;
+    while mono.len() - offset >= resampler.input_frames_next() {
+        let needed = resampler.input_frames_next();
+        run_block(
+            &mut resampler,
+            &mut scratch,
+            &mut delay_to_trim,
+            expected,
+            &mut out,
+            &mono[offset..offset + needed],
+            None,
+        );
+        offset += needed;
+    }
+    if offset < mono.len() {
+        let indexing = Indexing {
+            partial_len: Some(mono.len() - offset),
+            ..Indexing::default()
+        };
+        run_block(
+            &mut resampler,
+            &mut scratch,
+            &mut delay_to_trim,
+            expected,
+            &mut out,
+            &mono[offset..],
+            Some(&indexing),
+        );
+    }
+    let zero_indexing = Indexing {
+        partial_len: Some(0),
+        ..Indexing::default()
+    };
+    while out.len() < expected {
+        run_block(
+            &mut resampler,
+            &mut scratch,
+            &mut delay_to_trim,
+            expected,
+            &mut out,
+            &[],
+            Some(&zero_indexing),
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn float_to_pcm_for_test(samples: &[f32]) -> Chunk {
+    to_pcm(samples)
+}
+
+#[cfg(test)]
 fn to_pcm(samples: &[f32]) -> Chunk {
     samples
         .iter()
