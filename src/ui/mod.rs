@@ -157,8 +157,10 @@ struct MainView {
     settings: Entity<SettingsState>,
     settings_page: usize,
     search: Entity<InputState>,
-    /// `(id, name)` pairs, refreshed when the window opens or reopens.
+    /// `(id, name)` pairs, refreshed when opening the window, Settings, Input, or footer mic menu.
     microphones: Vec<(SharedString, SharedString)>,
+    /// Tracks `Config::microphone` so unrelated config edits don't re-enumerate devices.
+    last_microphone: String,
     /// Cached OS start-up setting, refreshed when the window opens or reopens.
     autostart: bool,
     recorder: Entity<ShortcutRecorder>,
@@ -199,9 +201,21 @@ impl MainView {
                 }
             }),
             cx.observe_global::<Config>(|this, cx| {
+                let config = cx.global::<Config>();
                 // Without a key nothing works, so setup comes back, starting at the key.
-                if this.setup.is_none() && cx.global::<Config>().key.is_none() {
+                if config.key.is_none() {
                     this.setup = Some(setup::Step::Key);
+                }
+                if config.microphone != this.last_microphone {
+                    this.last_microphone.clone_from(&config.microphone);
+                    if !this.last_microphone.is_empty()
+                        && !this
+                            .microphones
+                            .iter()
+                            .any(|(id, _)| id.as_ref() == this.last_microphone.as_str())
+                    {
+                        this.microphones = list_microphones();
+                    }
                 }
                 cx.notify();
             }),
@@ -212,6 +226,10 @@ impl MainView {
                 let page = settings.read(cx).selected_index().page_ix;
                 if page != this.settings_page {
                     this.settings_page = page;
+                    if page == SettingsPage::Input.index() {
+                        this.microphones = list_microphones();
+                        cx.notify();
+                    }
                     this.recorder.update(cx, ShortcutRecorder::cancel);
                 }
             }),
@@ -232,6 +250,7 @@ impl MainView {
             settings_page,
             search,
             microphones: list_microphones(),
+            last_microphone: cx.global::<Config>().microphone.clone(),
             autostart: settings::read_autostart(),
             recorder,
             key_saver,
@@ -270,12 +289,16 @@ impl MainView {
 
     fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.screen = screen;
+        if screen == Screen::Settings {
+            self.microphones = list_microphones();
+        }
         self.recorder.update(cx, ShortcutRecorder::cancel);
         cx.notify();
     }
 
     fn open_settings(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
         self.go(Screen::Settings, cx);
+        self.settings_page = page.index();
         let index = SelectIndex {
             page_ix: page.index(),
             group_ix: None,
@@ -404,7 +427,7 @@ impl Render for MainView {
                             .min_h_0()
                             .child(page(home::render(&view, self, cx))),
                     )
-                    .child(home::footer(self, cx))
+                    .child(home::footer(&view, self, cx))
                     .into_any_element(),
             },
             Screen::History => page(history::render(&view, self, &self.search, cx)),

@@ -330,7 +330,7 @@ pub(super) fn row(
         h_flex()
             .gap_1()
             .child(
-                actions(entry)
+                actions(entry, view)
                     .invisible()
                     .group_hover(group.clone(), Styled::visible),
             )
@@ -465,12 +465,13 @@ fn body(entry: &Entry, view: &WeakEntity<MainView>, state: &MainView, cx: &App) 
 }
 
 /// Copy, for text, and Remove.
-fn actions(entry: &Entry) -> gpui_kit::Div {
+fn actions(entry: &Entry, view: &WeakEntity<MainView>) -> gpui_kit::Div {
     let id = entry.id;
     let text = match &entry.transcript {
         Transcript::Text(text) => Some(text.clone()),
         Transcript::Failed(_) => None,
     };
+    let view = view.clone();
     h_flex()
         .gap_0p5()
         .when_some(text, |this, text| {
@@ -483,6 +484,7 @@ fn actions(entry: &Entry) -> gpui_kit::Div {
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        let _ = view.update(cx, |main, cx| main.mark_copied(id, cx));
                     }),
             )
         })

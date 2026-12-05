@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use super::history::{Dated, banner, grouped, list, minutes, row, waiting};
-use super::{MainView, Screen};
+use super::{MainView, Screen, list_microphones};
 use crate::WAVE_LARGE;
 use crate::app::Activity;
 use crate::config::{self, Config};
@@ -225,17 +225,18 @@ fn recent(view: &WeakEntity<MainView>, state: &MainView, cx: &App) -> impl IntoE
 }
 
 /// Under Home: the microphone, the model and the key's tier, each changeable right here.
-pub(super) fn footer(state: &MainView, cx: &App) -> impl IntoElement {
+pub(super) fn footer(view: &WeakEntity<MainView>, state: &MainView, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let config = cx.global::<Config>();
-    let microphones = state.microphones.clone();
-    let microphone = microphones
+    let microphone = state
+        .microphones
         .iter()
         .find(|(id, _)| id.as_ref() == config.microphone.as_str())
         .map_or_else(
             || SharedString::from("System default"),
             |(_, name)| name.clone(),
         );
+    let view = view.clone();
     let model = config.provider().model(&config.model);
     let select = |id: &'static str, icon: Icon, label: SharedString| {
         Button::new(id)
@@ -261,6 +262,9 @@ pub(super) fn footer(state: &MainView, cx: &App) -> impl IntoElement {
                 .child(
                     select("footer-microphone", Icon::new(IconName::Mic), microphone)
                         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+                            let microphones = list_microphones();
+                            let _ = view
+                                .update(cx, |main, _| main.microphones.clone_from(&microphones));
                             let current = cx.global::<Config>().microphone.clone();
                             microphones.iter().fold(menu, |menu, (id, name)| {
                                 let id = id.to_string();
