@@ -359,7 +359,7 @@ mod tests {
         }
 
         fn paste_key(&self) -> Key {
-            Key::V
+            Key::Unicode('v')
         }
 
         fn get_clipboard_text(&mut self) -> Result<Option<String>, arboard::Error> {
@@ -426,7 +426,7 @@ mod tests {
             env.keys(),
             vec![
                 (Key::Control, Direction::Press),
-                (Key::V, Direction::Click),
+                (Key::Unicode('v'), Direction::Click),
                 (Key::Control, Direction::Release),
             ]
         );
@@ -466,7 +466,7 @@ mod tests {
             click_fail.keys(),
             vec![
                 (Key::Control, Direction::Press),
-                (Key::V, Direction::Click),
+                (Key::Unicode('v'), Direction::Click),
                 (Key::Control, Direction::Release),
             ]
         );
