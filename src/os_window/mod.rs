@@ -12,6 +12,9 @@ pub use platform::{
     resizable, set_click_through, show, show_inactive,
 };
 
+/// Whether [`set_click_through`] is implemented on this platform.
+pub const CLICK_THROUGH_SUPPORTED: bool = cfg!(windows);
+
 /// A screen rectangle in physical pixels, matching Win32's half-open `[left, right) x [top, bottom)`
 /// convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

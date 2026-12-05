@@ -1162,7 +1162,7 @@ fn captions_view(session: &CaptionsSession, config: &Config, now: Instant) -> ca
             .captions_keys
             .as_ref()
             .map(|s| format!("{s} to stop").into()),
-        click_through: config.captions_click_through,
+        click_through: crate::os_window::CLICK_THROUGH_SUPPORTED && config.captions_click_through,
     }
 }
 

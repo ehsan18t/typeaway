@@ -62,7 +62,7 @@ pub struct ViewState {
 }
 
 fn effective_click_through(state: &ViewState) -> bool {
-    state.click_through && state.disconnected_device.is_none()
+    os_window::CLICK_THROUGH_SUPPORTED && state.click_through && state.disconnected_device.is_none()
 }
 
 pub struct Captions {
@@ -232,13 +232,18 @@ impl Captions {
                                     .text_color(rgb(MUTED)),
                             )
                         } else {
-                            this.child(
-                                header_button("captions-click-through", "Let clicks pass through")
+                            this.when(os_window::CLICK_THROUGH_SUPPORTED, |this| {
+                                this.child(
+                                    header_button(
+                                        "captions-click-through",
+                                        "Let clicks pass through",
+                                    )
                                     .on_click(|_, _, cx| {
                                         config::update(cx, |c| c.captions_click_through = true);
                                     })
                                     .child(Icon::new(Lucide::PointerOff).xsmall()),
-                            )
+                                )
+                            })
                             .child(
                                 header_button("captions-stop", "Stop live captions")
                                     .on_click(|_, _, cx| {

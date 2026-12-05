@@ -55,9 +55,13 @@ impl List {
     /// How far down the menu its row is.
     fn row_top(self) -> Pixels {
         let after_first_divider = PADDING + ROW + DIVIDER;
-        // Live captions and Click-through captions sit above Microphone.
+        // Live captions and (when supported) Click-through captions sit above Microphone.
         let offset = if LIVE_CAPTIONS_SUPPORTED {
-            ROW * 2.
+            ROW * if os_window::CLICK_THROUGH_SUPPORTED {
+                2.
+            } else {
+                1.
+            }
         } else {
             px(0.)
         };
@@ -335,7 +339,15 @@ fn area() -> Size<Pixels> {
 /// Open, (Live captions, Click-through captions), Microphone, Model, Language, (Translate), Free
 /// tier and Quit, with two dividers.
 fn menu_height() -> Pixels {
-    let rows = if LIVE_CAPTIONS_SUPPORTED { 9. } else { 6. };
+    let rows = if LIVE_CAPTIONS_SUPPORTED {
+        if os_window::CLICK_THROUGH_SUPPORTED {
+            9.
+        } else {
+            8.
+        }
+    } else {
+        6.
+    };
     PADDING * 2. + ROW * rows + DIVIDER * 2.
 }
 
@@ -450,7 +462,6 @@ impl TrayMenu {
                 })
         };
         let captions_active = cx.global::<CaptionsActive>().0;
-        let click_through = cx.global::<Config>().captions_click_through;
         let mut rows = vec![
             opener("open", "Open Typeaway", None)
                 .on_click(closing(|cx| cx.global::<Events>().send(Event::OpenWindow)))
@@ -470,18 +481,21 @@ impl TrayMenu {
                     }))
                     .into_any_element(),
             );
-            rows.push(
-                opener("click-through", "Click-through captions", None)
-                    .child(
-                        Switch::new("click-through-switch")
-                            .xsmall()
-                            .checked(click_through),
-                    )
-                    .on_click(closing(move |cx| {
-                        config::update(cx, |c| c.captions_click_through = !click_through);
-                    }))
-                    .into_any_element(),
-            );
+            if os_window::CLICK_THROUGH_SUPPORTED {
+                let click_through = cx.global::<Config>().captions_click_through;
+                rows.push(
+                    opener("click-through", "Click-through captions", None)
+                        .child(
+                            Switch::new("click-through-switch")
+                                .xsmall()
+                                .checked(click_through),
+                        )
+                        .on_click(closing(move |cx| {
+                            config::update(cx, |c| c.captions_click_through = !click_through);
+                        }))
+                        .into_any_element(),
+                );
+            }
         }
         rows.push(opener("microphones", "Microphone", Some(List::Microphones)).into_any_element());
         rows.push(opener("models", "Model", Some(List::Models)).into_any_element());
