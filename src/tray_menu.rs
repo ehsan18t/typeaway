@@ -115,7 +115,10 @@ impl TrayMenu {
     fn reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = None;
         let area = self.area(cx);
-        window.resize(area);
+        // Resizing moves the window while GPUI is busy, which it can't handle, so only when needed.
+        if window.bounds().size != area {
+            window.resize(area);
+        }
         os_window::place_menu(window, area);
         os_window::show(window);
         window.activate_window();

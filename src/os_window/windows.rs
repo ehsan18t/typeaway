@@ -2,16 +2,17 @@
 
 use gpui_kit::{Pixels, Size, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, IsIconic, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    GetCursorPos, IsIconic, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync,
+    WM_MOUSEMOVE,
 };
 
 /// Hides the window and its taskbar button.
@@ -21,6 +22,27 @@ pub fn hide(window: &Window) {
 
 pub fn show(window: &Window) {
     set(window, SW_SHOW);
+    // GPUI learns where the pointer is only from mouse messages. A window hidden by a click on its
+    // close button would come back with that button still hovered, so tell it where it really is.
+    let mut pointer = POINT::default();
+    // SAFETY: the handle belongs to a live GPUI window and `pointer` is a valid in-out pointer.
+    // If either call fails, the window just keeps its old idea of the pointer.
+    unsafe {
+        if GetCursorPos(&raw mut pointer).is_ok()
+            && ScreenToClient(hwnd(window), &raw mut pointer).as_bool()
+        {
+            #[allow(
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap,
+                reason = "MAKELPARAM packs each coordinate's low 16 bits, sign and all"
+            )]
+            let position = LPARAM(
+                ((u32::from(pointer.y as u16) << 16) | u32::from(pointer.x as u16)) as isize,
+            );
+            let _ = PostMessageW(Some(hwnd(window)), WM_MOUSEMOVE, WPARAM(0), position);
+        }
+    }
 }
 
 /// Shows the window without taking focus from the app the user is typing in.
