@@ -147,34 +147,58 @@ for apps that hand a developer's key to clients, so we don't need them.
 
 ### Session flow
 `Idle → Recording (mic open, streaming) → Finishing (wait for final text) → Pasting → Idle`.
-Any failure goes to `Error`. The overlay shows the message, and the audio and any text are kept
-for **Retry** / **Paste last**.
+Any failure goes to `Error`. The overlay shows the message, and the recording is kept in History
+(when it saves recordings) for **Retry** there.
 
 ### Overlay, sounds, tray
 - **Overlay:** a small pill at the bottom of the screen, shown only while the user speaks. Setting:
-  Off, Status only ("Listening…"), or Live text (with a live model; otherwise like Status). It
-  hides as soon as speaking stops. Results arrive by pasting, and errors and "Didn't catch
-  anything" show in it either way. It must never take focus, or the paste lands in the wrong
-  place.
+  Off, Status only ("Listening…"), or Live text (with a live model; otherwise like Status). While
+  listening it shows a waveform of the microphone level, then the live text with an orange cursor
+  (long text loses its start). Once speaking stops it says "Writing it out" with the icon's wave
+  until the text is pasted. Errors and "Didn't catch anything" show in it either way: an orange
+  dot, what happened, and quieter, what to do (a failed dictation with a saved recording says to
+  click the tray icon to retry). It must never take focus, or the paste lands in the wrong place.
 - **Sounds:** short start, stop and error sounds, on by default.
-- **Tray:** the app icon. Left click opens the window; right click shows Open, Paste last, Retry,
-  Quit.
+- **Tray:** the app icon. Left click opens the window; right click shows Open Typeaway,
+  Microphone and Model submenus with the current one ticked, Free tier key (ticked when on), and
+  Quit. The microphones are listed afresh as the menu opens; the menu follows Settings, and
+  Settings follows the menu. While the newest dictation failed and its recording is saved, the icon's cursor becomes an
+  orange dot and the tooltip says a dictation is waiting.
 
 ### App window
 One window, created the first time it opens and then reused: closing or minimizing hides it in the
 tray (GPUI keeps working for minimized windows and leaks memory for destroyed ones; see §11a).
-- **Home** (the main screen): a greeting with History and Settings buttons, what to do next (add a
-  key, or which shortcuts dictate), the provider, model and tier, today's and all-time counts
-  (dictations, words, minutes spoken), and the latest dictations.
-- **History:** every kept dictation by day, searchable. Each has Copy (text), Retry (if its
-  recording was saved) and Remove (with its recording). Failed dictations are kept too, so they
-  can be retried. Clear all asks first. Usage totals are kept even with history off, as numbers
-  only.
-- **Settings** (its own sidebar): General (overlay, start with Windows), Speech service (provider,
-  model, key, free tier), Dictation, Microphone, Shortcuts, History (save transcripts, save
-  recordings, how long, open folder, clear). Still to add: key test, level meter, paste method.
-- **Theme:** always dark, `assets/theme.json` on top of gpui-kit's dark defaults, with the icon's
-  violet as the accent.
+Three screens, Home, History and Settings, switched by plain text tabs centred in the title bar,
+the current one underlined in orange. The window
+follows the controller's `Activity` global (idle, holding, toggled, writing, with the microphone
+level).
+- **Home** (opens first), centred: the icon's wave drawn large with its orange cursor (grey at
+  rest; while recording it turns light, grows and settles with the voice, and the cursor blinks;
+  while writing it pulses), "Hold [Ctrl] [Win] and talk" with keycaps that light up while held,
+  a line on the toggle shortcut, then today's words, time spoken and typing saved (at 40 words a
+  minute). Then a notice when the newest dictation failed (Retry, Dismiss), and Recent: the three
+  latest dictations on hairline-separated rows, with View all. A footer line holds a microphone
+  dropdown and a model dropdown on the left; on the right, a dot and a few words on what
+  dictation is doing (Ready to dictate, Listening, Writing it out, Last dictation failed, Add an
+  API key) and a Free tier switch.
+- **First-run setup** replaces Home's content until it's done, and comes back whenever there's no
+  key. Three steps with a progress bar: connect the key (a link to get a free one, the masked key
+  field, and Check key, which asks the provider whether it takes the key without sending audio),
+  meet the shortcut (lit keycaps, Change shortcut), and try it in a box on the page (Done, or
+  Skip).
+- **History:** search (Ctrl+F from anywhere in the window) and a ⋯ menu with Clear all
+  dictations, then every kept dictation by day on hairline-separated rows. Clicking one copies it ("Copied"
+  shows for a moment); long ones fold to two lines with Show all. Copy and Remove show on
+  hover; a failed one keeps its Retry visible. With history off it says so, with a switch to
+  turn it on. Usage totals are kept even with history off, as numbers only.
+- **Settings:** a slim menu, General first (start with Windows, what shows while you talk;
+  diagnostics), then Speech (provider, model, key, free tier with a one-line note on what it
+  means; smart formatting, language, vocabulary), Input (shortcuts, microphone), History (keep
+  dictations, save recordings, how long, open folder, clear). Rows sit on soft panels, without
+  outlines or a search box. Still to add: paste method.
+- **Theme:** always dark, `assets/theme.json` on top of gpui-kit's dark defaults, in the icon's
+  colours: ink background, warm off-white text, and its orange-red only for the main action,
+  focus, the text caret and errors.
 
 ---
 
@@ -219,8 +243,8 @@ tray (GPUI keeps working for minimized windows and leaks memory for destroyed on
 | Can't paste (admin window, no tool) | "Couldn't paste here — text copied" | Paste manually |
 | Window changed | "Window changed — text copied" | Paste manually |
 
-The last recording and text stay in memory for quick **Retry** / **Paste last** from the tray,
-while History persists transcripts and recordings to disk per History settings (§1, §5).
+History persists transcripts and recordings to disk per History settings (§1, §5); a failed
+dictation is retried from there.
 
 ---
 
