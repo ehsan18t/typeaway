@@ -288,10 +288,18 @@ impl Recorder {
         let (raw_tx, raw_rx) = mpsc::channel();
         let config = supported.config();
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => build::<f32>(device, config, raw_tx),
+            SampleFormat::I8 => build::<i8>(device, config, raw_tx),
             SampleFormat::I16 => build::<i16>(device, config, raw_tx),
+            SampleFormat::I24 => build::<cpal::I24>(device, config, raw_tx),
             SampleFormat::I32 => build::<i32>(device, config, raw_tx),
+            SampleFormat::I64 => build::<i64>(device, config, raw_tx),
+            SampleFormat::U8 => build::<u8>(device, config, raw_tx),
             SampleFormat::U16 => build::<u16>(device, config, raw_tx),
+            SampleFormat::U24 => build::<cpal::U24>(device, config, raw_tx),
+            SampleFormat::U32 => build::<u32>(device, config, raw_tx),
+            SampleFormat::U64 => build::<u64>(device, config, raw_tx),
+            SampleFormat::F32 => build::<f32>(device, config, raw_tx),
+            SampleFormat::F64 => build::<f64>(device, config, raw_tx),
             format => return Err(Error::Format { kind, format }),
         }
         .map_err(|source| Error::Device { kind, source })?;
@@ -837,6 +845,75 @@ mod tests {
         assert_eq!(chunks[0].len(), CHUNK_BYTES);
         assert_eq!(chunks[1].len(), 800);
         assert_eq!(chunks.concat(), to_pcm(&input));
+    }
+
+    #[test]
+    fn asymmetric_stereo_downmix_cancels_opposite_and_halves_single_channel() {
+        for rate in [16_000, 48_000] {
+            let frames = rate / 10;
+            let mono = sine_wave(rate, frames, 440.0, 0.8);
+
+            let (tx, rx) = unbounded_channel();
+            let mut cancel = Converter::new(1, rate, 2, tx).expect("valid converter");
+            let opposite: Vec<f32> = mono.iter().flat_map(|&s| [s, -s]).collect();
+            cancel.push(&opposite);
+            cancel.finish();
+            let cancelled = collect_chunks(rx).concat();
+            assert_eq!(cancelled.len(), CHUNK_BYTES);
+            assert_eq!(peak_pcm_amplitude(&cancelled), 0);
+
+            let (tx, rx) = unbounded_channel();
+            let mut single = Converter::new(1, rate, 2, tx).expect("valid converter");
+            let left_only: Vec<f32> = mono.iter().flat_map(|&s| [s, 0.0]).collect();
+            single.push(&left_only);
+            single.finish();
+            let halved = collect_chunks(rx).concat();
+            assert_eq!(halved.len(), CHUNK_BYTES);
+
+            if rate == 16_000 {
+                let expected: Vec<f32> = mono.iter().map(|&s| s * 0.5).collect();
+                assert_eq!(halved, to_pcm(&expected));
+            } else {
+                let (tx, rx) = unbounded_channel();
+                let mut dual = Converter::new(1, rate, 2, tx).expect("valid converter");
+                let both: Vec<f32> = mono.iter().flat_map(|&s| [s, s]).collect();
+                dual.push(&both);
+                dual.finish();
+                let full = collect_chunks(rx).concat();
+
+                let half_peak = i32::from(peak_pcm_amplitude(&halved));
+                let full_peak = i32::from(peak_pcm_amplitude(&full));
+                assert!(full_peak > 20_000, "full_peak={full_peak}");
+                assert!(
+                    (half_peak * 2 - full_peak).abs() <= 4,
+                    "half_peak={half_peak}, full_peak={full_peak}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resamples_44100hz_fractional_ratio_and_flushes_tail() {
+        let (tx, rx) = unbounded_channel();
+        let mut converter = Converter::new(1, 44_100, 1, tx).expect("valid 44.1 kHz converter");
+        // 100 ms silence + 5,590 frames (~126.8 ms) of tone = 10,000 frames, leaving a partial tail
+        // block for finish().
+        let mut input = vec![0.0; 4_410];
+        input.extend(sine_wave(44_100, 5_590, 440.0, 0.5));
+        for block in input.chunks(512) {
+            converter.push(block);
+        }
+        converter.finish();
+
+        let chunks = collect_chunks(rx);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), CHUNK_BYTES);
+        assert_eq!(chunks[1].len(), CHUNK_BYTES);
+
+        let pcm = chunks.concat();
+        // ceil(10_000 * 16_000 / 44_100) = 3,629 frames = 7,258 bytes.
+        assert_eq!(pcm.len(), 7_258);
+        assert!(peak_pcm_amplitude(&pcm[CHUNK_BYTES..]) > 10_000);
     }
 
     #[test]
