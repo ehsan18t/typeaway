@@ -4,11 +4,11 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::setting::SettingField;
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, Entity, IntoElement, ParentElement as _, SharedString, Styled as _, Task,
-    WeakEntity, Window,
+    App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Task, WeakEntity, Window, div,
 };
 use keytap::{EventKind, Key, Tap, TryRecvError};
 
@@ -161,38 +161,40 @@ pub(super) fn hotkey_field(
     SettingField::render(move |_, _, cx| {
         let state = recorder.read(cx);
         let recording = state.is_recording(target);
+        let error = state.error_for(target).cloned();
         let has_captions_shortcut =
             target == HotkeyTarget::Captions && cx.global::<Config>().captions_keys.is_some();
-        let content = match state.error_for(target) {
-            Some(error) => Label::new(error.clone())
-                .text_color(cx.theme().danger)
-                .into_any_element(),
-            None if recording => Label::new("Press the keys, then let go")
+        let content = if recording {
+            Label::new("Press the keys, then let go")
                 .text_color(cx.theme().muted_foreground)
-                .into_any_element(),
-            None => {
-                let config = cx.global::<Config>();
-                let shortcut = match target {
-                    HotkeyTarget::Hold => Some(&config.hold_keys),
-                    HotkeyTarget::Toggle => Some(&config.toggle_keys),
-                    HotkeyTarget::Captions => config.captions_keys.as_ref(),
-                };
-                match shortcut {
-                    Some(shortcut) => h_flex()
-                        .gap_1()
-                        .children(shortcut.names().map(Kbd::label))
-                        .into_any_element(),
-                    None => Label::new("Off")
-                        .text_color(cx.theme().muted_foreground)
-                        .into_any_element(),
-                }
+                .into_any_element()
+        } else {
+            let config = cx.global::<Config>();
+            let shortcut = match target {
+                HotkeyTarget::Hold => Some(&config.hold_keys),
+                HotkeyTarget::Toggle => Some(&config.toggle_keys),
+                HotkeyTarget::Captions => config.captions_keys.as_ref(),
+            };
+            match shortcut {
+                Some(shortcut) => h_flex()
+                    .gap_1()
+                    .children(shortcut.names().map(Kbd::label))
+                    .into_any_element(),
+                None => Label::new("Off")
+                    .text_color(cx.theme().muted_foreground)
+                    .into_any_element(),
             }
         };
+        let danger = cx.theme().danger;
         let recorder_for_record = recorder.clone();
         let button = Button::new(id)
             .child(content)
             .outline()
             .selected(recording)
+            .when(error.is_some(), |this| {
+                this.border_color(danger)
+                    .hover(move |this| this.border_color(danger))
+            })
             .tab_stop(false)
             .w_48()
             .on_click(move |_, window, cx| {
@@ -200,7 +202,7 @@ pub(super) fn hotkey_field(
                     recorder.toggle(target, window, cx);
                 });
             });
-        h_flex().items_center().gap_2().child(button).when(
+        let row = h_flex().items_center().gap_2().child(button).when(
             has_captions_shortcut && !recording,
             |this| {
                 let recorder = recorder.clone();
@@ -215,7 +217,14 @@ pub(super) fn hotkey_field(
                         }),
                 )
             },
-        )
+        );
+        v_flex()
+            .items_start()
+            .gap_1()
+            .child(row)
+            .when_some(error, |this, error| {
+                this.child(div().w_48().text_xs().text_color(danger).child(error))
+            })
     })
 }
 
