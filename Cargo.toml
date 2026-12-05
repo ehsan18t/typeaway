@@ -39,6 +39,7 @@ tray-icon = { version = "0.28", default-features = false }
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 cpal = { version = "0.18", features = ["pipewire"] }
 dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+pipewire = "0.10"
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 x11rb = "0.13"
 

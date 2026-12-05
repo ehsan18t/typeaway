@@ -995,15 +995,33 @@ fn to_pcm(samples: &[f32]) -> Chunk {
 /// Bytes before the samples in a [`wav`] file.
 pub const WAV_HEADER: usize = 44;
 
+#[cfg(any(target_os = "linux", test))]
+fn is_pipewire_sink_class(media_class: &str) -> bool {
+    matches!(media_class, "Audio/Sink" | "Audio/Sink/Internal")
+}
+
 #[cfg(target_os = "linux")]
 mod host {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use cpal::traits::{DeviceTrait, HostTrait as _};
     use cpal::{Device, DeviceId, Host, HostId, SupportedStreamConfig};
+    use pipewire::{
+        self as pw, context::ContextRc, core::PW_ID_CORE, main_loop::MainLoopRc,
+        properties::PropertiesBox, types::ObjectType,
+    };
 
-    use super::{Error, Source};
+    use super::{Error, Source, is_pipewire_sink_class};
 
     // CPAL 0.18.2's synthetic default sink monitor node name on PipeWire.
     const PIPEWIRE_DEFAULT_SINK: &str = "sink_default";
+    const PIPEWIRE_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 
     pub(super) fn microphone_host() -> Result<Host, Error> {
         // Keep microphones on ALSA so existing Linux ALSA device IDs and dictation routing stay
@@ -1015,11 +1033,107 @@ mod host {
     }
 
     fn loopback_host() -> Result<Host, Error> {
+        // Hold a permanent libpipewire init reference before CPAL creates any `PwInitGuard` so
+        // concurrent enumeration and stream drops never race `pw_init`/`pw_deinit`.
+        pw::init();
         cpal::host_from_id(HostId::PipeWire).map_err(|_| Error::PipeWireUnavailable)
+    }
+
+    fn pipewire_remote_props() -> Option<PropertiesBox> {
+        if std::env::var_os("PIPEWIRE_REMOTE").is_some() {
+            return None;
+        }
+        let socket_in = |dir: &Path| {
+            let path = dir.join("pipewire-0");
+            path.exists().then_some(path)
+        };
+        let socket = std::env::var_os("PIPEWIRE_RUNTIME_DIR")
+            .and_then(|dir| socket_in(Path::new(&dir)))
+            .or_else(|| {
+                let xdg = std::env::var_os("XDG_RUNTIME_DIR")?;
+                let path = Path::new(&xdg);
+                // Match CPAL's Snap fallback: check the parent of `XDG_RUNTIME_DIR` too.
+                socket_in(path).or_else(|| path.parent().and_then(socket_in))
+            })?;
+        let mut props = PropertiesBox::new();
+        props.insert(*pw::keys::REMOTE_NAME, socket.to_string_lossy().as_ref());
+        Some(props)
+    }
+
+    /// Queries the `PipeWire` registry for node names whose `media.class` is a playback sink.
+    ///
+    /// CPAL exposes both `Audio/Sink` and `Audio/Duplex` as input-capable output devices, but only
+    /// sets `STREAM_CAPTURE_SINK` for actual sinks; filtering by this set prevents accidentally
+    /// capturing microphone/line input from a duplex interface.
+    fn verified_sink_names() -> Option<HashSet<String>> {
+        let mainloop = MainLoopRc::new(None).ok()?;
+        let context = ContextRc::new(&mainloop, None).ok()?;
+        let core = context.connect_rc(pipewire_remote_props()).ok()?;
+        let registry = core.get_registry_rc().ok()?;
+
+        let sinks: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+        let synced = Rc::new(Cell::new(false));
+        let pending = core.sync(0).ok()?;
+
+        let _core_listener = core
+            .add_listener_local()
+            .done({
+                let loop_quit = mainloop.clone();
+                let synced = Rc::clone(&synced);
+                move |id, seq| {
+                    if id == PW_ID_CORE && seq == pending {
+                        synced.set(true);
+                        loop_quit.quit();
+                    }
+                }
+            })
+            .register();
+
+        let _registry_listener = registry
+            .add_listener_local()
+            .global({
+                let sinks = Rc::clone(&sinks);
+                move |global| {
+                    if global.type_ != ObjectType::Node {
+                        return;
+                    }
+                    let Some(props) = global.props else {
+                        return;
+                    };
+                    if props
+                        .get(*pw::keys::MEDIA_CLASS)
+                        .is_none_or(|class| !is_pipewire_sink_class(class))
+                    {
+                        return;
+                    }
+                    if let Some(node_name) = props.get(*pw::keys::NODE_NAME) {
+                        sinks.borrow_mut().insert(node_name.to_owned());
+                    }
+                }
+            })
+            .register();
+
+        let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
+        let (timeout_tx, timeout_rx) = pw::channel::channel::<()>();
+        let _timeout_watcher = timeout_rx.attach(mainloop.loop_(), {
+            let loop_quit = mainloop.clone();
+            move |()| loop_quit.quit()
+        });
+        thread::spawn(move || {
+            if cancel_rx.recv_timeout(PIPEWIRE_SYNC_TIMEOUT).is_err() {
+                let _ = timeout_tx.send(());
+            }
+        });
+
+        mainloop.run();
+        let _ = cancel_tx.send(());
+
+        synced.get().then(|| sinks.take())
     }
 
     pub(super) fn output_devices() -> Result<Vec<(String, String)>, Error> {
         let host = loopback_host()?;
+        let verified_sinks = verified_sink_names().ok_or(Error::PipeWireUnavailable)?;
         Ok(host
             .output_devices()
             .map_err(|source| Error::Device {
@@ -1027,14 +1141,11 @@ mod host {
                 source,
             })?
             .filter_map(|device| {
-                // CPAL 0.18.2 exposes PipeWire sinks as input-capable Duplex nodes; exclude
-                // output-only `output_default` and synthetic `sink_default` (our picker has
-                // "Follow system default" for "").
                 if !device.supports_input() {
                     return None;
                 }
                 let id = device.id().ok()?;
-                if id.id() == PIPEWIRE_DEFAULT_SINK {
+                if id.id() == PIPEWIRE_DEFAULT_SINK || !verified_sinks.contains(id.id()) {
                     return None;
                 }
                 Some((id.to_string(), device.description().ok()?.name().to_owned()))
@@ -1048,17 +1159,18 @@ mod host {
         let host = loopback_host()?;
         let (device, default_selected) = if output_device.is_empty() {
             let default_sink_id = DeviceId::new(HostId::PipeWire, PIPEWIRE_DEFAULT_SINK);
-            let dev = host.device_by_id(&default_sink_id).or_else(|| {
-                host.output_devices()
-                    .ok()?
-                    .find(DeviceTrait::supports_input)
-            });
-            (dev.ok_or(Error::NoOutputDevice)?, true)
+            let dev = host
+                .device_by_id(&default_sink_id)
+                .ok_or(Error::NoOutputDevice)?;
+            (dev, true)
         } else {
-            let dev = output_device
-                .parse()
-                .ok()
-                .and_then(|id| host.device_by_id(&id))
+            let verified_sinks = verified_sink_names().ok_or(Error::PipeWireUnavailable)?;
+            let id: DeviceId = output_device.parse().map_err(|_| Error::NoOutputDevice)?;
+            if id.host() != HostId::PipeWire || !verified_sinks.contains(id.id()) {
+                return Err(Error::NoOutputDevice);
+            }
+            let dev = host
+                .device_by_id(&id)
                 .filter(DeviceTrait::supports_input)
                 .ok_or(Error::NoOutputDevice)?;
             (dev, false)
@@ -1794,5 +1906,17 @@ mod tests {
             pcm_rms_dbfs(&lev_p[0].pcm) > pcm_rms_dbfs(&raw_p[0].pcm),
             "final partial buffer must be leveled"
         );
+    }
+
+    #[test]
+    fn pipewire_sink_filter_rejects_duplex_and_sources() {
+        assert!(super::is_pipewire_sink_class("Audio/Sink"));
+        assert!(super::is_pipewire_sink_class("Audio/Sink/Internal"));
+        assert!(!super::is_pipewire_sink_class("Audio/Duplex"));
+        assert!(!super::is_pipewire_sink_class("Audio/Duplex/Internal"));
+        assert!(!super::is_pipewire_sink_class("Audio/Source"));
+        assert!(!super::is_pipewire_sink_class("Audio/Source/Internal"));
+        assert!(!super::is_pipewire_sink_class("Stream/Output/Audio"));
+        assert!(!super::is_pipewire_sink_class(""));
     }
 }
