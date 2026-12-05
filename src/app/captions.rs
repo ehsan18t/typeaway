@@ -8,7 +8,7 @@ use tracing::Instrument as _;
 use super::{Controller, Event};
 use crate::audio::{self, Chunk, Recorder};
 use crate::captions;
-use crate::config::{Config, LIVE_CAPTIONS_SUPPORTED};
+use crate::config::{CaptionsMaxDuration, Config, LIVE_CAPTIONS_SUPPORTED, SilenceTimeout};
 use crate::history;
 use crate::languages;
 use crate::provider::{self, CaptionMode, CaptionRequest, CaptionUpdate, Provider};
@@ -18,6 +18,13 @@ const CAPTIONS_WARNING_BEFORE: Duration = Duration::from_secs(60);
 const CAPTIONS_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTIONS_AUDIBLE_LEVEL: f32 = 0.05;
 const MAX_LOOPBACK_RETRIES: u8 = 3;
+const WARNING_NOTICE: &str = "Stopping in 1 min";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardrailAction {
+    Continue,
+    Stop(CaptionsStopReason),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveCaptionConfig {
@@ -150,7 +157,7 @@ impl Controller {
                 "caption mode changed; restarting stream"
             );
             self.begin_captions_stop(CaptionsStopReason::Restart, cx);
-        } else {
+        } else if !self.check_captions_guardrails(cx) {
             self.refresh_captions_window(cx);
         }
     }
@@ -185,6 +192,7 @@ impl Controller {
                 return;
             }
         };
+        self.pending_captions_message = None;
         let (task, tick_task) = self.spawn_captions_tasks(
             id,
             provider,
@@ -409,7 +417,7 @@ impl Controller {
             }
             CaptionUpdate::Notice(notice) => {
                 session.notice =
-                    notice.or_else(|| session.warning_soon.then(|| "Stopping in 1 min".to_owned()));
+                    notice.or_else(|| session.warning_soon.then(|| WARNING_NOTICE.to_owned()));
             }
         }
         self.refresh_captions_window(cx);
@@ -481,36 +489,43 @@ impl Controller {
     }
 
     pub(super) fn on_captions_tick(&mut self, id: u64, cx: &mut App) {
-        let Some(session) = self
+        if !self
             .captions
-            .as_mut()
-            .filter(|s| s.id == id && s.stopping.is_none())
-        else {
-            return;
-        };
-        let config = cx.global::<Config>();
-        let max_duration = config.captions_max_duration.duration();
-        let elapsed = session.started_at.elapsed();
-        if elapsed >= max_duration {
-            tracing::info!(captions_id = id, "live captions reached max duration");
-            self.begin_captions_stop(CaptionsStopReason::LimitReached, cx);
+            .as_ref()
+            .is_some_and(|s| s.id == id && s.stopping.is_none())
+        {
             return;
         }
-        if max_duration.saturating_sub(elapsed) <= CAPTIONS_WARNING_BEFORE && !session.warning_soon
-        {
-            session.warning_soon = true;
-            if session.notice.is_none() {
-                session.notice = Some("Stopping in 1 min".into());
-            }
-        }
-        if let Some(limit) = config.captions_silence_timeout.duration()
-            && session.last_audible_at.elapsed() >= limit
-        {
-            tracing::info!(captions_id = id, "live captions reached silence timeout");
-            self.begin_captions_stop(CaptionsStopReason::SilenceTimeout, cx);
+        if self.check_captions_guardrails(cx) {
             return;
         }
         self.refresh_captions_window(cx);
+    }
+
+    fn check_captions_guardrails(&mut self, cx: &mut App) -> bool {
+        let Some(session) = self.captions.as_mut() else {
+            return false;
+        };
+        let config = cx.global::<Config>();
+        let action = eval_guardrails(
+            session.stopping.is_some(),
+            session.started_at.elapsed(),
+            session.last_audible_at.elapsed(),
+            config.captions_max_duration,
+            config.captions_silence_timeout,
+            &mut session.warning_soon,
+            &mut session.notice,
+        );
+        if let GuardrailAction::Stop(reason) = action {
+            tracing::info!(
+                captions_id = session.id,
+                reason = ?reason,
+                "live captions guardrail triggered"
+            );
+            self.begin_captions_stop(reason, cx);
+            return true;
+        }
+        false
     }
 
     pub(super) fn on_captions_ended(
@@ -589,6 +604,41 @@ impl Controller {
     }
 }
 
+fn eval_guardrails(
+    stopping: bool,
+    elapsed: Duration,
+    since_audible: Duration,
+    max_duration: CaptionsMaxDuration,
+    silence_timeout: SilenceTimeout,
+    warning_soon: &mut bool,
+    notice: &mut Option<String>,
+) -> GuardrailAction {
+    if stopping {
+        return GuardrailAction::Continue;
+    }
+    let max = max_duration.duration();
+    if elapsed >= max {
+        return GuardrailAction::Stop(CaptionsStopReason::LimitReached);
+    }
+    if max.saturating_sub(elapsed) <= CAPTIONS_WARNING_BEFORE {
+        *warning_soon = true;
+        if notice.is_none() {
+            *notice = Some(WARNING_NOTICE.to_owned());
+        }
+    } else if *warning_soon {
+        *warning_soon = false;
+        if notice.as_deref() == Some(WARNING_NOTICE) {
+            *notice = None;
+        }
+    }
+    if let Some(limit) = silence_timeout.duration()
+        && since_audible >= limit
+    {
+        return GuardrailAction::Stop(CaptionsStopReason::SilenceTimeout);
+    }
+    GuardrailAction::Continue
+}
+
 fn captions_view(session: &CaptionsSession, config: &Config) -> captions::ViewState {
     let target_language = session.active_config.translate_to.as_deref().map(|code| {
         languages::translate_name(code)
@@ -662,10 +712,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ActiveCaptionConfig, CaptionsStopReason, format_elapsed, join_transcript,
-        upgrade_stop_reason,
+        ActiveCaptionConfig, CaptionsStopReason, GuardrailAction, WARNING_NOTICE, eval_guardrails,
+        format_elapsed, join_transcript, upgrade_stop_reason,
     };
-    use crate::config::Config;
+    use crate::config::{CaptionsMaxDuration, Config, SilenceTimeout};
 
     #[test]
     fn active_caption_config_ignores_unrelated_edits_and_catches_mode_switches() {
@@ -721,5 +771,129 @@ mod tests {
             upgrade_stop_reason(CaptionsStopReason::User, CaptionsStopReason::Restart),
             None
         );
+    }
+
+    #[test]
+    fn guardrails_prefer_max_duration_over_silence_and_respect_stopping() {
+        let mut warning_soon = false;
+        let mut notice = None;
+        let action = eval_guardrails(
+            false,
+            Duration::from_mins(30),
+            Duration::from_mins(10),
+            CaptionsMaxDuration::Minutes30,
+            SilenceTimeout::Minutes5,
+            &mut warning_soon,
+            &mut notice,
+        );
+        assert_eq!(
+            action,
+            GuardrailAction::Stop(CaptionsStopReason::LimitReached)
+        );
+
+        let stopped = eval_guardrails(
+            true,
+            Duration::from_mins(30),
+            Duration::from_mins(10),
+            CaptionsMaxDuration::Minutes30,
+            SilenceTimeout::Minutes5,
+            &mut warning_soon,
+            &mut notice,
+        );
+        assert_eq!(stopped, GuardrailAction::Continue);
+        assert!(!warning_soon);
+        assert!(notice.is_none());
+    }
+
+    #[test]
+    fn guardrails_warning_sets_and_clears_on_limit_raise_without_clobbering_other_notices() {
+        let mut warning_soon = false;
+        let mut notice = None;
+
+        // Within 1 minute of 30m limit: sets warning_soon and WARNING_NOTICE.
+        let action = eval_guardrails(
+            false,
+            Duration::from_secs(29 * 60 + 10),
+            Duration::from_secs(5),
+            CaptionsMaxDuration::Minutes30,
+            SilenceTimeout::Minutes5,
+            &mut warning_soon,
+            &mut notice,
+        );
+        assert_eq!(action, GuardrailAction::Continue);
+        assert!(warning_soon);
+        assert_eq!(notice.as_deref(), Some(WARNING_NOTICE));
+
+        // Raising max duration clears both warning_soon and WARNING_NOTICE.
+        let action = eval_guardrails(
+            false,
+            Duration::from_secs(29 * 60 + 10),
+            Duration::from_secs(5),
+            CaptionsMaxDuration::Hour1,
+            SilenceTimeout::Minutes5,
+            &mut warning_soon,
+            &mut notice,
+        );
+        assert_eq!(action, GuardrailAction::Continue);
+        assert!(!warning_soon);
+        assert!(notice.is_none());
+
+        // When a transient notice is active, entering and leaving the warning window preserves it.
+        notice = Some("Reconnecting…".into());
+        let action = eval_guardrails(
+            false,
+            Duration::from_secs(29 * 60 + 30),
+            Duration::from_secs(5),
+            CaptionsMaxDuration::Minutes30,
+            SilenceTimeout::Minutes5,
+            &mut warning_soon,
+            &mut notice,
+        );
+        assert_eq!(action, GuardrailAction::Continue);
+        assert!(warning_soon);
+        assert_eq!(notice.as_deref(), Some("Reconnecting…"));
+
+        let action = eval_guardrails(
+            false,
+            Duration::from_secs(29 * 60 + 30),
+            Duration::from_secs(5),
+            CaptionsMaxDuration::Hour1,
+            SilenceTimeout::Minutes5,
+            &mut warning_soon,
+            &mut notice,
+        );
+        assert_eq!(action, GuardrailAction::Continue);
+        assert!(!warning_soon);
+        assert_eq!(notice.as_deref(), Some("Reconnecting…"));
+    }
+
+    #[test]
+    fn guardrails_silence_timeout_stops_unless_off() {
+        let mut warning_soon = false;
+        let mut notice = None;
+        let action = eval_guardrails(
+            false,
+            Duration::from_mins(10),
+            Duration::from_mins(5),
+            CaptionsMaxDuration::Hour1,
+            SilenceTimeout::Minutes5,
+            &mut warning_soon,
+            &mut notice,
+        );
+        assert_eq!(
+            action,
+            GuardrailAction::Stop(CaptionsStopReason::SilenceTimeout)
+        );
+
+        let action = eval_guardrails(
+            false,
+            Duration::from_mins(10),
+            Duration::from_mins(20),
+            CaptionsMaxDuration::Hour1,
+            SilenceTimeout::Off,
+            &mut warning_soon,
+            &mut notice,
+        );
+        assert_eq!(action, GuardrailAction::Continue);
     }
 }

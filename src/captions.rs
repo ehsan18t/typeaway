@@ -60,6 +60,8 @@ pub struct ViewState {
 pub struct Captions {
     state: ViewState,
     levels: [f32; BARS],
+    initial: Option<PhysicalRect>,
+    pending_rect: Option<PhysicalRect>,
     save_task: Option<Task<()>>,
     /// What the native window currently does with clicks, so the style changes only on a switch.
     click_through_applied: bool,
@@ -341,15 +343,22 @@ pub fn open(
                 let Some(rect) = os_window::rect(window) else {
                     return;
                 };
-                captions.save_task = Some(cx.spawn(async move |_, cx| {
+                captions.pending_rect = Some(rect);
+                captions.save_task = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(SAVE_POSITION_DEBOUNCE).await;
-                    cx.update(|cx| save_placement(rect, initial, cx));
+                    let _ = this.update(cx, |captions, cx| {
+                        if let Some(rect) = captions.pending_rect.take() {
+                            save_placement(rect, captions.initial, cx);
+                        }
+                    });
                 }));
             })
             .detach();
             Captions {
                 state,
                 levels: [0.; BARS],
+                initial,
+                pending_rect: None,
                 save_task: None,
                 click_through_applied: click_through,
             }
@@ -439,7 +448,10 @@ pub fn push_level(handle: WindowHandle<Captions>, level: f32, cx: &mut App) {
 }
 
 pub fn hide(handle: WindowHandle<Captions>, cx: &mut App) -> bool {
-    match handle.update(cx, |captions, window, _| {
+    match handle.update(cx, |captions, window, cx| {
+        if let Some(rect) = captions.pending_rect.take() {
+            save_placement(rect, captions.initial, cx);
+        }
         captions.save_task = None;
         os_window::hide(window);
     }) {
