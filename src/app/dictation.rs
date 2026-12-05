@@ -543,8 +543,10 @@ fn apply_session_limit(session: &mut Session, active: &mut Option<ActiveJob>, jo
 fn paste_error_message(err: &paste::Error) -> String {
     match err {
         paste::Error::WindowChanged => "Window changed — text copied".into(),
-        paste::Error::Elevated => "Couldn't paste here — text copied".into(),
-        _ => format!("Couldn't paste: {err}"),
+        paste::Error::Elevated | paste::Error::Connect(_) | paste::Error::Input(_) => {
+            "Couldn't paste here — text copied".into()
+        }
+        paste::Error::Clipboard(_) => format!("Couldn't paste: {err}"),
     }
 }
 
@@ -625,6 +627,16 @@ mod tests {
         );
         assert_eq!(
             paste_error_message(&paste::Error::Elevated),
+            "Couldn't paste here — text copied"
+        );
+        assert_eq!(
+            paste_error_message(&paste::Error::Connect(enigo::NewConError::NoPermission)),
+            "Couldn't paste here — text copied"
+        );
+        assert_eq!(
+            paste_error_message(&paste::Error::Input(enigo::InputError::Simulate(
+                "blocked by UIPI"
+            ))),
             "Couldn't paste here — text copied"
         );
         let other = paste::Error::Clipboard(arboard::Error::ContentNotAvailable);
