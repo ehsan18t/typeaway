@@ -35,7 +35,7 @@ pub fn init() -> keyring_core::Result<()> {
 
 /// Keys are stored per provider, under the provider's id.
 pub fn load(provider: &str) -> keyring_core::Result<Option<ApiKey>> {
-    match Entry::new(SERVICE, provider)?.get_password() {
+    match entry(provider)?.get_password() {
         Ok(key) => Ok(Some(ApiKey(key))),
         Err(Error::NoEntry) => Ok(None),
         Err(err) => Err(err),
@@ -44,12 +44,23 @@ pub fn load(provider: &str) -> keyring_core::Result<Option<ApiKey>> {
 
 /// Stores the provider's key, or removes it when `key` is empty.
 pub fn save(provider: &str, key: &str) -> keyring_core::Result<()> {
-    let entry = Entry::new(SERVICE, provider)?;
+    let entry = entry(provider)?;
     if !key.is_empty() {
         return entry.set_password(key);
     }
     match entry.delete_credential() {
         Ok(()) | Err(Error::NoEntry) => Ok(()),
         Err(err) => Err(err),
+    }
+}
+
+fn entry(provider: &str) -> keyring_core::Result<Entry> {
+    match Entry::new(SERVICE, provider) {
+        Err(Error::NoDefaultStore) => {
+            // Startup init can fail when Secret Service isn't running yet; retry once lazily.
+            init()?;
+            Entry::new(SERVICE, provider)
+        }
+        result => result,
     }
 }
