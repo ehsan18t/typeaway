@@ -21,6 +21,7 @@ use crate::pill::{self, Pill, State};
 use crate::provider::{self, Outcome, Provider};
 use crate::session::{Command, Input, Session};
 use crate::tray::{Action, Tray};
+use crate::tray_menu::{self, TrayMenu};
 use crate::{instance, keys, paste, ui};
 
 /// How long a message such as an error stays on screen.
@@ -46,8 +47,8 @@ pub enum Event {
     HideMessage(u64),
     HistoryChanged,
     ConfigChanged,
-    /// The tray menu is about to open, so its microphones should be current.
-    TrayMenuOpening,
+    /// The tray icon was right-clicked.
+    TrayMenu,
 }
 
 /// Lets any thread, or UI code, send events to the controller.
@@ -99,10 +100,7 @@ fn forward_events(events: &Events, instance: Listener, cx: &mut App) {
         {
             match (button, button_state) {
                 (MouseButton::Left, MouseButtonState::Up) => tray_events.send(Event::OpenWindow),
-                // The menu opens on release, so pressing is the moment to refresh it.
-                (MouseButton::Right, MouseButtonState::Down) => {
-                    tray_events.send(Event::TrayMenuOpening);
-                }
+                (MouseButton::Right, MouseButtonState::Up) => tray_events.send(Event::TrayMenu),
                 _ => {}
             }
         }
@@ -150,6 +148,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         next_job_id: 0,
         active: None,
         pill: None,
+        menu: None,
         message_id: 0,
         window: None,
     };
@@ -211,6 +210,7 @@ struct Controller {
     next_job_id: u64,
     active: Option<ActiveJob>,
     pill: Option<WindowHandle<Pill>>,
+    menu: Option<WindowHandle<TrayMenu>>,
     /// Bumped on every pill change, so a stale timer doesn't hide a newer state.
     message_id: u64,
     window: Option<AnyWindowHandle>,
@@ -351,7 +351,7 @@ impl Controller {
             }
             Event::HistoryChanged => self.mark_waiting(cx),
             Event::ConfigChanged => self.show_choices(false, cx),
-            Event::TrayMenuOpening => self.show_choices(true, cx),
+            Event::TrayMenu => self.show_menu(cx),
         }
     }
 
@@ -712,6 +712,14 @@ impl Controller {
             .show_choices(cx.global::<Config>(), &self.microphones)
         {
             tracing::warn!(error = %err, "can't update the tray menu");
+        }
+    }
+
+    fn show_menu(&mut self, cx: &mut App) {
+        self.show_choices(true, cx);
+        match tray_menu::show(self.menu, &self.microphones, cx) {
+            Ok(menu) => self.menu = Some(menu),
+            Err(err) => tracing::error!("can't show the tray menu: {err:#}"),
         }
     }
 

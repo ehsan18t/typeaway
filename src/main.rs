@@ -15,6 +15,7 @@ mod pill;
 mod provider;
 mod session;
 mod tray;
+mod tray_menu;
 mod ui;
 
 use std::borrow::Cow;

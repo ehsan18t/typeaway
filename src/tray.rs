@@ -50,8 +50,10 @@ impl Tray {
 
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            // Left click opens the window; the menu is on right click.
+            // Left click opens the window. On right click the app shows its own menu
+            // (`tray_menu`); this one stays for Linux, which reports no tray clicks.
             .with_menu_on_left_click(false)
+            .with_menu_on_right_click(false)
             .with_tooltip(TOOLTIP)
             .with_icon(icon(false)?)
             .build()?;

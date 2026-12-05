@@ -1,4 +1,4 @@
-use gpui_kit::Window;
+use gpui_kit::{Pixels, Size, Window};
 
 // TODO(M1 Linux): unmap and map the X11 window, so it leaves the taskbar and stops drawing while
 // hidden. Until then the window is only minimized.
@@ -15,3 +15,6 @@ pub fn frameless(_: &Window) {}
 pub fn is_minimized(_: &Window) -> bool {
     false
 }
+
+// The tray reports no clicks on Linux, so its own menu, which this places, never opens there.
+pub fn place_menu(_: &Window, _: Size<Pixels>) {}

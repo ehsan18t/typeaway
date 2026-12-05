@@ -159,10 +159,14 @@ Any failure goes to `Error`. The overlay shows the message, and the recording is
   dot, what happened, and quieter, what to do (a failed dictation with a saved recording says to
   click the tray icon to retry). It must never take focus, or the paste lands in the wrong place.
 - **Sounds:** short start, stop and error sounds, on by default.
-- **Tray:** the app icon. Left click opens the window; right click shows Open Typeaway,
-  Microphone and Model submenus with the current one ticked, Free tier key (ticked when on), and
-  Quit. The microphones are listed afresh as the menu opens; the menu follows Settings, and
-  Settings follows the menu. While the newest dictation failed and its recording is saved, the icon's cursor becomes an
+- **Tray:** the app icon. Left click opens the window; right click opens the app's own menu
+  rising from the pointer, as Windows places one, drawn in its colours: Open Typeaway, Microphone › and Model › (hovering either opens
+  its list beside the menu, always on its right (near the screen's edge the whole menu moves left to make room), the one in use ticked; a list longer than eight scrolls), a Free tier
+  key switch, and Quit. The menu and its list share one transparent window, because a second
+  window would take focus and close the first; a click on the empty part closes it. It closes when anything else is clicked
+  or on Esc. The microphones are listed afresh as it opens. Windows' own menus can only be grey
+  in the system font, so this replaces it there; Linux reports no tray clicks and keeps the
+  system menu with the same items as submenus. While the newest dictation failed and its recording is saved, the icon's cursor becomes an
   orange dot and the tooltip says a dictation is waiting.
 
 ### App window
