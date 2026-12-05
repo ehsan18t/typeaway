@@ -1,68 +1,102 @@
+//! The History screen: everything kept on this computer, newest first, grouped by day.
+
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::empty::{
     Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::tag::Tag;
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Div, Entity, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div,
+    Anchor, AnyElement, App, ClipboardItem, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, WeakEntity, Window,
+    div,
 };
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 
-use super::{Nav, heading};
+use super::MainView;
 use crate::app::{Event, Events};
 use crate::config::{self, Config};
 use crate::history::{self, Entry, History, Transcript};
 
-pub(super) fn render(nav: &Nav, search: &Entity<InputState>, cx: &App) -> impl IntoElement {
-    let query = search.read(cx).value().trim().to_lowercase();
+/// Text longer than this folds to two lines, with a way to show all of it.
+const FOLD_AFTER_CHARS: usize = 180;
+
+pub(super) fn render(
+    view: &WeakEntity<MainView>,
+    state: &MainView,
+    search: &Entity<InputState>,
+    cx: &App,
+) -> AnyElement {
+    let config = cx.global::<Config>();
     let history = cx.global::<History>();
-    let keep = cx.global::<Config>().keep_history;
+    let query = search.read(cx).value().trim().to_lowercase();
     let entries: Vec<&Entry> = history
         .entries()
         .filter(|entry| query.is_empty() || matches(entry, &query))
         .collect();
-    let list = if entries.is_empty() {
-        empty(&query, keep).into_any_element()
+
+    let list = if !entries.is_empty() {
+        by_day(&entries, view, state, cx).into_any_element()
+    } else if !query.is_empty() {
+        quiet(format!("Nothing you've dictated contains \"{query}\"."), cx).into_any_element()
+    } else if config.keep_history {
+        let keys = config.hold_keys.names().collect::<Vec<_>>().join(" + ");
+        empty(
+            "Nothing dictated yet",
+            format!("Hold {keys} anywhere and start talking. What you say shows up here."),
+        )
+        .into_any_element()
     } else {
-        by_day(&entries, cx).into_any_element()
+        history_off().into_any_element()
     };
+
     v_flex()
-        .gap_5()
-        .child(
-            h_flex()
-                .justify_between()
-                .child(heading(
-                    nav,
-                    "History",
-                    "Everything you've dictated, kept only on this computer.",
-                    cx,
-                ))
-                .child(
-                    Button::new("clear-history")
-                        .icon(Icon::new(Lucide::Trash))
-                        .label("Clear all")
-                        .outline()
-                        .disabled(history.is_empty())
-                        .on_click(|_, window, cx| confirm_clear(window, cx)),
-                ),
-        )
-        .when(!keep, |this| this.child(history_off(cx)))
-        .child(
-            Input::new(search)
-                .prefix(Icon::new(IconName::Search).small())
-                .cleanable(true),
-        )
+        .gap_6()
+        .when(!history.is_empty(), |this| {
+            this.child(search_row(search, cx))
+        })
+        .when(!config.keep_history && !history.is_empty(), |this| {
+            this.child(history_paused(cx))
+        })
         .child(list)
+        .into_any_element()
+}
+
+/// Search, with Ctrl+F shown, and a menu for what applies to all dictations.
+fn search_row(search: &Entity<InputState>, cx: &App) -> impl IntoElement {
+    h_flex()
+        .gap_2()
+        .child(
+            div().flex_1().child(
+                Input::new(search)
+                    .prefix(Icon::new(IconName::Search).small())
+                    .suffix(Kbd::label("Ctrl F"))
+                    .cleanable(true),
+            ),
+        )
+        .child(
+            Button::new("history-menu")
+                .icon(IconName::Ellipsis)
+                .ghost()
+                .tooltip("More")
+                .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, _| {
+                    menu.item(
+                        PopupMenuItem::new("Clear all dictations…")
+                            .icon(Icon::new(Lucide::Trash))
+                            .on_click(|_, window, cx| confirm_clear(window, cx)),
+                    )
+                }),
+        )
+        .text_color(cx.theme().foreground)
 }
 
 fn matches(entry: &Entry, query: &str) -> bool {
@@ -71,9 +105,149 @@ fn matches(entry: &Entry, query: &str) -> bool {
     }
 }
 
-fn by_day(entries: &[&Entry], cx: &App) -> impl IntoElement {
+/// The newest dictation, when it failed and its banner wasn't dismissed.
+pub(super) fn waiting<'a>(history: &'a History, state: &MainView) -> Option<&'a Entry> {
+    history
+        .waiting()
+        .filter(|entry| state.dismissed != Some(entry.id))
+}
+
+/// The newest dictation failed: say so up top, with a way to try again.
+pub(super) fn banner(entry: &Entry, view: WeakEntity<MainView>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let Transcript::Failed(reason) = &entry.transcript else {
+        unreachable!("only a failed dictation is waiting");
+    };
+    let id = entry.id;
+    let saved = if entry.has_audio {
+        "The recording is saved."
+    } else {
+        "The recording wasn't saved."
+    };
+    h_flex()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .rounded_xl()
+        .bg(theme.primary.opacity(0.08))
+        .text_sm()
+        .child(
+            div()
+                .size_1p5()
+                .flex_none()
+                .rounded_full()
+                .bg(theme.primary),
+        )
+        .child(
+            div()
+                .flex_1()
+                .child(
+                    div()
+                        .text_color(theme.primary)
+                        .child("Your last dictation didn't go through."),
+                )
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{reason} {saved}")),
+                ),
+        )
+        .child(
+            Button::new("dismiss-failure")
+                .label("Dismiss")
+                .ghost()
+                .small()
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |main, cx| {
+                        main.dismissed = Some(id);
+                        cx.notify();
+                    });
+                }),
+        )
+        .when(entry.has_audio, |this| {
+            this.child(
+                Button::new("retry-failure")
+                    .label("Retry")
+                    .primary()
+                    .small()
+                    .on_click(move |_, _, cx| cx.global::<Events>().send(Event::RetryEntry(id))),
+            )
+        })
+}
+
+fn history_paused(cx: &App) -> impl IntoElement {
+    h_flex()
+        .gap_3()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(
+            div()
+                .flex_1()
+                .child("History is off, so new dictations aren't kept."),
+        )
+        .child(
+            Button::new("enable-history")
+                .label("Turn on")
+                .outline()
+                .small()
+                .on_click(|_, _, cx| config::update(cx, |c| c.keep_history = true)),
+        )
+}
+
+fn history_off() -> impl IntoElement {
+    Empty::new().py_16().header(
+        EmptyHeader::new()
+            .media(
+                EmptyMedia::new()
+                    .with_variant(EmptyMediaVariant::Icon)
+                    .child(Icon::new(Lucide::List)),
+            )
+            .title(EmptyTitle::new().child("History is off"))
+            .description(
+                EmptyDescription::new()
+                    .child("Dictations aren't kept on this computer.")
+                    .child(
+                        h_flex().mt_3().justify_center().child(
+                            Switch::new("keep-history")
+                                .label("Keep dictations")
+                                .checked(false)
+                                .on_click(|&on, _, cx| config::update(cx, |c| c.keep_history = on)),
+                        ),
+                    ),
+            ),
+    )
+}
+
+fn empty(title: &'static str, description: String) -> impl IntoElement {
+    Empty::new().py_16().header(
+        EmptyHeader::new()
+            .media(
+                EmptyMedia::new()
+                    .with_variant(EmptyMediaVariant::Icon)
+                    .child(Icon::new(IconName::Mic)),
+            )
+            .title(EmptyTitle::new().child(title))
+            .description(EmptyDescription::new().child(description)),
+    )
+}
+
+fn quiet(message: String, cx: &App) -> impl IntoElement {
+    div()
+        .py_8()
+        .text_sm()
+        .text_center()
+        .text_color(cx.theme().muted_foreground)
+        .child(message)
+}
+
+fn by_day(
+    entries: &[&Entry],
+    view: &WeakEntity<MainView>,
+    state: &MainView,
+    cx: &App,
+) -> impl IntoElement {
     let today = ZonedDateTime::now().date();
-    let mut days = v_flex().gap_6();
+    let mut days = v_flex().gap_5();
     let mut rows = Vec::new();
     let mut day = None;
     for entry in entries {
@@ -84,7 +258,7 @@ fn by_day(entries: &[&Entry], cx: &App) -> impl IntoElement {
             }
             day = Some(date);
         }
-        rows.push(entry_row(entry, Dated::ByHeading, !rows.is_empty(), cx).into_any_element());
+        rows.push(row(entry, Dated::ByHeading, view, state, cx).into_any_element());
     }
     if let Some(day) = day {
         days = days.child(day_block(day, today, rows, cx));
@@ -94,137 +268,204 @@ fn by_day(entries: &[&Entry], cx: &App) -> impl IntoElement {
 
 fn day_block(day: Date, today: Date, rows: Vec<AnyElement>, cx: &App) -> impl IntoElement {
     let label = if day == today {
-        "TODAY".to_owned()
+        "Today".to_owned()
     } else if today.yesterday().is_ok_and(|yesterday| yesterday == day) {
-        "YESTERDAY".to_owned()
+        "Yesterday".to_owned()
     } else {
-        day.strftime("%A, %-d %B").to_string().to_uppercase()
+        day.strftime("%A, %-d %B").to_string()
     };
     v_flex()
         .gap_2()
         .child(
             div()
+                .px_1()
                 .text_xs()
-                .font_semibold()
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
-        .child(card(cx).px_4().children(rows))
+        .child(list(rows, cx))
 }
 
-/// The rounded panel Home and History group things in.
-pub(super) fn card(cx: &App) -> Div {
-    v_flex()
-        .rounded_xl()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().group_box)
+/// Rows separated by hairlines.
+pub(super) fn list(rows: Vec<AnyElement>, cx: &App) -> impl IntoElement {
+    let border = cx.theme().border;
+    v_flex().children(rows.into_iter().enumerate().map(|(ix, row)| {
+        div()
+            .py_0p5()
+            .when(ix > 0, |this| this.border_t_1().border_color(border))
+            .child(row)
+    }))
 }
 
-/// Whether a row is listed under its day's heading, or on its own and so names its day.
+/// Whether a row sits under its day's heading, or on its own and so names its day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Dated {
     ByHeading,
     InRow,
 }
 
-/// One dictation with its time, length and actions; Home's recent list uses it too. `divided`
-/// draws a line above it.
-pub(super) fn entry_row(entry: &Entry, dated: Dated, divided: bool, cx: &App) -> impl IntoElement {
+/// One dictation. Clicking it copies the text; Retry and Remove show on hover.
+pub(super) fn row(
+    entry: &Entry,
+    dated: Dated,
+    view: &WeakEntity<MainView>,
+    state: &MainView,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
-    let (body, text) = match &entry.transcript {
-        Transcript::Text(text) => (
-            div().text_sm().child(text.clone()).into_any_element(),
-            Some(text.clone()),
-        ),
-        Transcript::Failed(error) => (
-            h_flex()
-                .gap_2()
-                .text_sm()
-                .child(
-                    Tag::danger()
-                        .outline()
-                        .rounded_full()
-                        .small()
-                        .child("Failed"),
-                )
-                .child(
+    let id = entry.id;
+    let group = SharedString::from(format!("dictation-{id}"));
+    let copied = state.copied == Some(id);
+    let body = body(entry, view, state, cx);
+    let failed = matches!(entry.transcript, Transcript::Failed(_));
+    let side = if copied {
+        div()
+            .text_xs()
+            .text_color(theme.success)
+            .child("Copied")
+            .into_any_element()
+    } else {
+        h_flex()
+            .gap_1()
+            .child(
+                actions(entry)
+                    .invisible()
+                    .group_hover(group.clone(), Styled::visible),
+            )
+            .when(failed && entry.has_audio, |this| {
+                this.child(retry(entry.id, cx))
+            })
+            .when(!failed || !entry.has_audio, |this| {
+                this.child(
                     div()
-                        .min_w_0()
+                        .w_10()
+                        .text_right()
+                        .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(error.clone()),
+                        .child(length(entry.seconds)),
                 )
-                .into_any_element(),
-            None,
-        ),
+            })
+            .into_any_element()
     };
-    let mut meta = Vec::new();
-    if let Some(words) = word_count(entry.words()) {
-        meta.push(words);
-    }
-    meta.push(clock(entry.seconds));
-    if entry.has_audio {
-        meta.push("recording saved".into());
-    }
+    let text = match &entry.transcript {
+        Transcript::Text(text) => Some(text.clone()),
+        Transcript::Failed(_) => None,
+    };
+    let view = view.clone();
     h_flex()
+        .id(group.clone())
+        .group(group)
         .items_start()
         .gap_4()
-        .py_3p5()
-        .when(divided, |row| row.border_t_1().border_color(theme.border))
+        .px_3()
+        .py_2p5()
+        .rounded_lg()
+        .hover(|this| this.bg(theme.list_hover))
+        .when_some(text, |this, text| {
+            this.cursor_pointer().on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                let _ = view.update(cx, |main, cx| main.mark_copied(id, cx));
+            })
+        })
         .child(
-            v_flex()
-                .w_16()
+            div()
+                .w_12()
                 .flex_none()
                 .pt_0p5()
-                .gap_0p5()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(local(entry.at).strftime("%-I:%M %p").to_string())
+                .child(local(entry.at).strftime("%H:%M").to_string())
                 .when(dated == Dated::InRow, |this| {
                     let date = local(entry.at).date();
                     let today = ZonedDateTime::now().date();
                     this.when(date != today, |this| this.child(day_name(date, today)))
                 }),
         )
-        .child(
-            v_flex().flex_1().min_w_0().gap_1p5().child(body).child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(meta.join(" · ")),
-            ),
-        )
-        .child(actions(entry, text))
+        .child(div().flex_1().min_w_0().child(body))
+        .child(h_flex().flex_none().h_5().items_center().child(side))
 }
 
-/// Copy, retry and remove, as fit the entry.
-fn actions(entry: &Entry, text: Option<String>) -> impl IntoElement {
+/// The text, folded when long, or why the dictation failed.
+fn body(entry: &Entry, view: &WeakEntity<MainView>, state: &MainView, cx: &App) -> AnyElement {
+    let theme = cx.theme();
     let id = entry.id;
+    match &entry.transcript {
+        Transcript::Text(text) => {
+            let long = text.chars().count() > FOLD_AFTER_CHARS;
+            let open = state.expanded.contains(&id);
+            // Folded, paragraphs run together so the two lines show the start of the text.
+            let shown = if long && !open {
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            } else {
+                text.clone()
+            };
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .when(long && !open, |this| this.line_clamp(2).text_ellipsis())
+                        .child(shown),
+                )
+                .when(long, |this| {
+                    let view = view.clone();
+                    this.child(
+                        h_flex().child(
+                            Button::new(SharedString::from(format!("fold-{id}")))
+                                .label(if open { "Show less" } else { "Show all" })
+                                .link()
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = view.update(cx, |main, cx| {
+                                        if !main.expanded.remove(&id) {
+                                            main.expanded.insert(id);
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                    )
+                })
+                .into_any_element()
+        }
+        Transcript::Failed(reason) => div()
+            .text_sm()
+            .child(
+                div()
+                    .text_color(theme.primary)
+                    .child(format!("Didn't go through. {reason}")),
+            )
+            .when(entry.has_audio, |this| {
+                this.child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child("The recording is saved."),
+                )
+            })
+            .into_any_element(),
+    }
+}
+
+/// Copy, for text, and Remove.
+fn actions(entry: &Entry) -> gpui_kit::Div {
+    let id = entry.id;
+    let text = match &entry.transcript {
+        Transcript::Text(text) => Some(text.clone()),
+        Transcript::Failed(_) => None,
+    };
     h_flex()
-        .flex_none()
-        .gap_1()
+        .gap_0p5()
         .when_some(text, |this, text| {
             this.child(
                 Button::new(SharedString::from(format!("copy-{id}")))
                     .icon(IconName::Copy)
                     .ghost()
-                    .small()
-                    .tooltip("Copy text")
-                    .on_click(move |_, window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        window.push_notification("Copied to the clipboard", cx);
-                    }),
-            )
-        })
-        .when(entry.has_audio, |this| {
-            this.child(
-                Button::new(SharedString::from(format!("retry-{id}")))
-                    .icon(Icon::new(Lucide::RotateCw))
-                    .ghost()
-                    .small()
-                    .tooltip("Transcribe the recording again")
+                    .xsmall()
+                    .tooltip("Copy")
                     .on_click(move |_, _, cx| {
-                        cx.global::<Events>().send(Event::RetryEntry(id));
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     }),
             )
         })
@@ -232,56 +473,27 @@ fn actions(entry: &Entry, text: Option<String>) -> impl IntoElement {
             Button::new(SharedString::from(format!("delete-{id}")))
                 .icon(Icon::new(Lucide::Trash))
                 .ghost()
-                .small()
+                .xsmall()
                 .tooltip("Remove, with its recording")
-                .on_click(move |_, _, cx| history::delete(cx, id)),
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    history::delete(cx, id);
+                }),
         )
 }
 
-fn empty(query: &str, keep: bool) -> impl IntoElement {
-    let (title, description) = if !query.is_empty() {
-        ("No matches", "Nothing you've dictated contains that.")
-    } else if keep {
-        (
-            "No dictations yet",
-            "Hold your shortcut anywhere and start talking. What you say shows up here.",
-        )
-    } else {
-        ("History is off", "Turn it on to keep what you dictate.")
-    };
-    Empty::new().py_16().header(
-        EmptyHeader::new()
-            .media(
-                EmptyMedia::new()
-                    .with_variant(EmptyMediaVariant::Icon)
-                    .child(Icon::new(Lucide::Clock)),
-            )
-            .title(EmptyTitle::new().child(title))
-            .description(EmptyDescription::new().child(description)),
-    )
-}
-
-fn history_off(cx: &App) -> impl IntoElement {
-    card(cx)
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .px_4()
-        .py_3()
-        .child(Icon::new(IconName::Info).text_color(cx.theme().info))
-        .child(
-            div()
-                .flex_1()
-                .text_sm()
-                .child("History is off, so new dictations aren't saved."),
-        )
-        .child(
-            Button::new("enable-history")
-                .label("Turn on")
-                .primary()
-                .small()
-                .on_click(|_, _, cx| config::update(cx, |c| c.keep_history = true)),
-        )
+/// Transcribes a failed dictation's saved recording again.
+fn retry(id: u64, cx: &App) -> impl IntoElement {
+    Button::new(SharedString::from(format!("retry-{id}")))
+        .icon(IconName::RotateCw)
+        .ghost()
+        .xsmall()
+        .text_color(cx.theme().primary)
+        .tooltip("Try again")
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cx.global::<Events>().send(Event::RetryEntry(id));
+        })
 }
 
 /// Asks before deleting every saved dictation and recording.
@@ -289,12 +501,12 @@ pub(super) fn confirm_clear(window: &mut Window, cx: &mut App) {
     window.open_alert_dialog(cx, |alert, _, _| {
         alert
             .icon(Icon::new(IconName::TriangleAlert))
-            .title("Clear history?")
+            .title("Clear all dictations?")
             .description(
                 "This deletes every saved dictation and recording from this computer. It can't \
                  be undone.",
             )
-            .ok_text("Clear history")
+            .ok_text("Clear all")
             .ok_variant(ButtonVariant::Danger)
             .show_cancel(true)
             .on_ok(|_, _, cx| {
@@ -317,33 +529,65 @@ fn local(at: Timestamp) -> ZonedDateTime {
     at.to_zoned_datetime(TimeZone::system())
 }
 
-/// `m:ss`, the way recordings are usually timed.
-fn clock(seconds: f64) -> String {
+/// `8s` for short recordings, `1:05` from a minute up.
+fn length(seconds: f64) -> String {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "a recording lasts seconds to minutes"
     )]
     let seconds = seconds.round() as u64;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
 }
 
-fn word_count(words: u64) -> Option<String> {
-    match words {
-        0 => None,
-        1 => Some("1 word".into()),
-        _ => Some(format!("{words} words")),
+/// `12,345`.
+pub(super) fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// `40 sec`, `11 min`, `2 h 5 min`.
+pub(super) fn minutes(seconds: f64) -> String {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "durations are positive and far below u64::MAX seconds"
+    )]
+    let seconds = seconds.round() as u64;
+    let minutes = (seconds + 30) / 60;
+    match (seconds, minutes / 60, minutes % 60) {
+        (0..60, _, _) => format!("{seconds} sec"),
+        (_, 0, minutes) => format!("{minutes} min"),
+        (_, hours, 0) => format!("{hours} h"),
+        (_, hours, minutes) => format!("{hours} h {minutes} min"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::word_count;
+    use super::{grouped, length, minutes};
 
     #[test]
-    fn word_count_pluralizes_correctly() {
-        assert_eq!(word_count(0), None);
-        assert_eq!(word_count(1).as_deref(), Some("1 word"));
-        assert_eq!(word_count(2).as_deref(), Some("2 words"));
+    fn numbers_read_naturally() {
+        assert_eq!(grouped(1), "1");
+        assert_eq!(grouped(1234), "1,234");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+        assert_eq!(length(8.4), "8s");
+        assert_eq!(length(65.), "1:05");
+        assert_eq!(minutes(40.), "40 sec");
+        assert_eq!(minutes(90.), "2 min");
+        assert_eq!(minutes(3600.), "1 h");
+        assert_eq!(minutes(3900.), "1 h 5 min");
     }
 }

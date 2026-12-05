@@ -1,305 +1,338 @@
+//! The Home screen, once set up: the icon's wave, moving with the voice while recording; the
+//! shortcut; today's numbers; a failed dictation, if any; and the latest dictations.
+
+use std::time::Duration;
+
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::tag::Tag;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Side, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{AnyElement, App, IntoElement, ParentElement as _, Styled as _, div, img, px};
-use jiff::ZonedDateTime;
+use gpui_kit::{
+    Anchor, Animation, AnimationExt as _, AnyElement, App, IntoElement, ParentElement as _,
+    SharedString, Styled, Transformation, WeakEntity, div, pulsating_between, px, size, svg,
+};
 
-use super::history::{Dated, card, entry_row};
-use super::{Nav, Screen, SettingsPage};
-use crate::APP_ICON;
-use crate::config::Config;
+use super::history::{Dated, banner, grouped, list, minutes, row, waiting};
+use super::{MainView, Screen};
+use crate::WAVE_LARGE;
+use crate::app::Activity;
+use crate::config::{self, Config};
 use crate::history::History;
-use crate::hotkeys::Shortcut;
 
 /// How many dictations Home lists.
 const RECENT: usize = 3;
+/// A typical typing speed, for how much time dictating saved.
+const TYPED_WORDS_PER_MINUTE: f64 = 40.;
 
-pub(super) fn render(nav: &Nav, cx: &App) -> impl IntoElement {
+pub(super) fn render(view: &WeakEntity<MainView>, state: &MainView, cx: &App) -> AnyElement {
+    let history = cx.global::<History>();
     v_flex()
-        .gap_6()
-        .child(header(nav, cx))
-        .child(status(nav, cx))
-        .child(stats(cx))
-        .child(recent(nav, cx))
+        .gap_8()
+        .child(hero(cx))
+        .child(today(cx))
+        .when_some(waiting(history, state), |this, entry| {
+            this.child(banner(entry, view.clone(), cx))
+        })
+        .child(recent(view, state, cx))
+        .into_any_element()
 }
 
-fn header(nav: &Nav, cx: &App) -> impl IntoElement {
-    let greeting = match ZonedDateTime::now().hour() {
-        5..12 => "Good morning",
-        12..18 => "Good afternoon",
-        _ => "Good evening",
-    };
-    let (history, settings) = (nav.clone(), nav.clone());
-    h_flex()
-        .justify_between()
-        .child(
-            v_flex()
-                .gap_1()
-                .child(div().text_2xl().font_semibold().child(greeting))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Talk anywhere, and the text lands where your cursor is."),
-                ),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("open-history")
-                        .icon(Icon::new(Lucide::Clock))
-                        .label("History")
-                        .outline()
-                        .on_click(move |_, _, cx| history.go(Screen::History, cx)),
-                )
-                .child(
-                    Button::new("open-settings")
-                        .icon(IconName::Settings)
-                        .label("Settings")
-                        .outline()
-                        .on_click(move |_, _, cx| settings.go(Screen::Settings, cx)),
-                ),
-        )
-}
-
-/// What to do next: add a key, or which keys start a dictation.
-fn status(nav: &Nav, cx: &App) -> impl IntoElement {
-    let config = cx.global::<Config>();
-    let provider = config.provider();
+/// The wave and how to dictate, saying what's happening while it does.
+fn hero(cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    let ready = config.key.is_some();
-    let (title, hint): (&str, AnyElement) = if ready {
-        (
-            "Ready when you are",
-            h_flex()
-                .flex_wrap()
-                .gap_1p5()
-                .child("Hold")
-                .child(keys(&config.hold_keys))
-                .child("to talk, or press")
-                .child(keys(&config.toggle_keys))
-                .child("to start and stop.")
-                .into_any_element(),
-        )
-    } else {
-        (
-            "Add an API key to start",
-            div()
-                .child(format!(
-                    "Your voice is transcribed with your own {} key, kept in the system keychain.",
-                    provider.name()
-                ))
-                .into_any_element(),
-        )
+    let config = cx.global::<Config>();
+    let activity = *cx.global::<Activity>();
+    let toggle_keys = config.toggle_keys.names().collect::<Vec<_>>().join(" + ");
+    let hint = match activity {
+        Activity::Holding(_) => "Listening. Let go when you're done.".to_owned(),
+        Activity::Toggled(_) => format!("Listening. Press {toggle_keys} again to stop."),
+        Activity::Writing => "Writing it out…".to_owned(),
+        Activity::Idle => {
+            format!("Your words land wherever your cursor is. {toggle_keys} to start and stop.")
+        }
     };
-    let tier = if config.free_tier {
-        Tag::warning()
-            .outline()
-            .rounded_full()
-            .small()
-            .child("Free tier")
-    } else {
-        Tag::success()
-            .outline()
-            .rounded_full()
-            .small()
-            .child("Paid tier")
-    };
-    let (add_key, change) = (nav.clone(), nav.clone());
-    card(cx)
+    let holding = matches!(activity, Activity::Holding(_));
+    v_flex()
+        .items_center()
+        .pt_6()
+        .child(wave(activity, cx))
         .child(
             h_flex()
-                .gap_5()
-                .p_6()
-                .child(img(APP_ICON).size(px(56.)).flex_none())
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .gap_1p5()
-                        .child(div().text_xl().font_semibold().child(title))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(hint),
-                        ),
-                )
-                .when(!ready, |this| {
-                    this.child(
-                        Button::new("add-key")
-                            .label("Add API key")
-                            .primary()
-                            .on_click(move |_, window, cx| {
-                                add_key.settings(SettingsPage::Speech, window, cx);
-                            }),
-                    )
-                }),
-        )
-        .child(
-            h_flex()
+                .mt_5()
                 .gap_2()
-                .px_6()
-                .py_3()
-                .border_t_1()
-                .border_color(theme.border)
+                .text_size(px(21.))
+                .font_medium()
+                .child("Hold")
+                .children(config.hold_keys.names().map(|key| keycap(key, holding, cx)))
+                .child("and talk"),
+        )
+        .child(
+            div()
+                .mt_2()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(Icon::new(Lucide::AudioLines).small())
-                .child(format!(
-                    "{} · {}",
-                    provider.name(),
-                    provider.model(&config.model).name
-                ))
-                .child(tier)
-                .child(div().flex_1())
-                .child(
-                    Button::new("change-service")
-                        .label("Change")
-                        .ghost()
-                        .small()
-                        .on_click(move |_, window, cx| {
-                            change.settings(SettingsPage::Speech, window, cx);
-                        }),
-                ),
+                .child(hint),
         )
 }
 
-fn keys(shortcut: &Shortcut) -> impl IntoElement {
-    h_flex().gap_1().children(shortcut.names().map(Kbd::label))
+/// The icon's wave and cursor. Recording, the wave grows and settles with the voice and the cursor
+/// blinks; writing, the wave pulses.
+fn wave(activity: Activity, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let level = match activity {
+        Activity::Holding(level) | Activity::Toggled(level) => Some(level),
+        Activity::Idle | Activity::Writing => None,
+    };
+    let wave = svg()
+        .path(WAVE_LARGE)
+        .w(px(250.))
+        .h(px(56.))
+        .text_color(if activity == Activity::Idle {
+            theme.secondary_active
+        } else {
+            theme.foreground
+        })
+        .when_some(level, |this, level| {
+            this.with_transformation(Transformation::scale(size(1., 0.55 + 0.7 * level)))
+        });
+    let wave = if activity == Activity::Writing {
+        wave.with_animation("writing", pulse(1200), Styled::opacity)
+            .into_any_element()
+    } else {
+        wave.into_any_element()
+    };
+    let cursor = div().w(px(6.)).h(px(32.)).rounded_full().bg(theme.primary);
+    let cursor = if level.is_some() {
+        cursor
+            .with_animation("cursor", pulse(1000), Styled::opacity)
+            .into_any_element()
+    } else {
+        cursor.into_any_element()
+    };
+    h_flex().gap_5().child(wave).child(cursor)
 }
 
-fn stats(cx: &App) -> impl IntoElement {
-    let history = cx.global::<History>();
-    let (today, total) = (history.today(), history.total());
-    h_flex()
-        .gap_4()
-        .child(stat("Dictations today", grouped(today.dictations), cx))
-        .child(stat("Words today", grouped(today.words), cx))
-        .child(stat("Words all time", grouped(total.words), cx))
-        .child(stat("Minutes spoken", minutes(total.seconds), cx))
+fn pulse(millis: u64) -> Animation {
+    Animation::new(Duration::from_millis(millis))
+        .repeat()
+        .with_easing(pulsating_between(0.3, 1.))
 }
 
-fn stat(label: &'static str, value: String, cx: &App) -> impl IntoElement {
-    card(cx)
-        .flex_1()
-        .gap_2()
-        .px_5()
-        .py_4()
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-        .child(div().text_3xl().font_semibold().child(value))
+/// A key as a raised cap, pressed and lit while it's held.
+fn keycap(key: String, down: bool, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .h(px(30.))
+        .min_w(px(36.))
+        .px_2p5()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.))
+        .text_sm()
+        .border_1()
+        .map(|this| {
+            if down {
+                this.mt(px(2.))
+                    .bg(theme.primary.opacity(0.14))
+                    .border_color(theme.primary)
+                    .text_color(theme.primary)
+            } else {
+                this.border_b(px(2.))
+                    .bg(theme.secondary)
+                    .border_color(theme.input)
+            }
+        })
+        .child(key)
 }
 
-fn recent(nav: &Nav, cx: &App) -> impl IntoElement {
-    let history = cx.global::<History>();
-    let keep = cx.global::<Config>().keep_history;
-    let rows: Vec<_> = history
+/// Words, time spoken, and the typing that saved, for today.
+fn today(cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let today = cx.global::<History>().today();
+    let stat = |value: String, label: &'static str| {
+        v_flex()
+            .flex_1()
+            .items_center()
+            .child(div().text_size(px(22.)).font_medium().child(value))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(label),
+            )
+    };
+    h_flex().justify_center().child(
+        h_flex()
+            .w(px(440.))
+            .child(stat(grouped(today.words), "words today"))
+            .child(
+                stat(minutes(today.seconds), "spoken")
+                    .border_x_1()
+                    .border_color(theme.border),
+            )
+            .child(stat(
+                minutes(typing_saved(today.words, today.seconds)),
+                "typing saved",
+            )),
+    )
+}
+
+/// Seconds that typing `words` would have taken beyond the `spoken` seconds it took to say them.
+fn typing_saved(words: u64, spoken: f64) -> f64 {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a day's words are far below 2^52"
+    )]
+    let typing = words as f64 / TYPED_WORDS_PER_MINUTE * 60.;
+    (typing - spoken).max(0.)
+}
+
+/// The latest dictations.
+fn recent(view: &WeakEntity<MainView>, state: &MainView, cx: &App) -> impl IntoElement {
+    let rows: Vec<_> = cx
+        .global::<History>()
         .entries()
         .take(RECENT)
-        .enumerate()
-        .map(|(ix, entry)| entry_row(entry, Dated::InRow, ix > 0, cx).into_any_element())
+        .map(|entry| row(entry, Dated::InRow, view, state, cx).into_any_element())
         .collect();
-    let empty = rows.is_empty().then_some(if keep {
-        "Nothing yet. What you dictate shows up here."
-    } else {
-        "History is off, so dictations aren't kept."
-    });
-    let view_all = nav.clone();
+    let all = view.clone();
     v_flex()
-        .gap_3()
+        .when(!rows.is_empty(), |this| {
+            this.child(
+                h_flex()
+                    .justify_between()
+                    .mb_1()
+                    .child(div().text_base().font_medium().child("Recent"))
+                    .child(
+                        Button::new("view-history")
+                            .label("View all")
+                            .icon(IconName::ArrowRight)
+                            .ghost()
+                            .xsmall()
+                            .on_click(move |_, _, cx| {
+                                let _ = all.update(cx, |main, cx| main.go(Screen::History, cx));
+                            }),
+                    ),
+            )
+        })
+        .when(!rows.is_empty(), |this| this.child(list(rows, cx)))
+}
+
+/// Under Home: the microphone, the model and the key's tier, each changeable right here.
+pub(super) fn footer(state: &MainView, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let config = cx.global::<Config>();
+    let microphones = state.microphones.clone();
+    let microphone = microphones
+        .iter()
+        .find(|(id, _)| id.as_ref() == config.microphone.as_str())
+        .map_or_else(
+            || SharedString::from("System default"),
+            |(_, name)| name.clone(),
+        );
+    let model = config.provider().model(&config.model).name;
+    let select = |id: &'static str, icon: Icon, label: SharedString| {
+        Button::new(id)
+            .icon(icon)
+            .label(label)
+            .ghost()
+            .xsmall()
+            .dropdown_caret(true)
+            .max_w(px(280.))
+            .text_color(theme.muted_foreground)
+    };
+    h_flex()
+        .justify_between()
+        .gap_4()
+        .px_3()
+        .py_1p5()
+        .border_t_1()
+        .border_color(theme.title_bar_border)
         .child(
             h_flex()
-                .justify_between()
+                .min_w_0()
+                .gap_1()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().font_semibold().child("Recent dictations"))
-                        .when(!keep && !rows.is_empty(), |this| {
-                            this.child(
-                                Tag::secondary()
-                                    .outline()
-                                    .rounded_full()
-                                    .small()
-                                    .child("History off"),
-                            )
+                    select("footer-microphone", Icon::new(IconName::Mic), microphone)
+                        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+                            let current = cx.global::<Config>().microphone.clone();
+                            microphones.iter().fold(menu, |menu, (id, name)| {
+                                let id = id.to_string();
+                                menu.item(
+                                    PopupMenuItem::new(name.clone())
+                                        .checked(id == current)
+                                        .on_click(move |_, _, cx| {
+                                            config::update(cx, |c| c.microphone.clone_from(&id));
+                                        }),
+                                )
+                            })
                         }),
                 )
                 .child(
-                    Button::new("view-history")
-                        .label("View all")
-                        .ghost()
-                        .small()
-                        .on_click(move |_, _, cx| view_all.go(Screen::History, cx)),
+                    select("footer-model", Icon::new(Lucide::AudioLines), model.into())
+                        .dropdown_menu_with_anchor(Anchor::BottomLeft, |menu, _, cx| {
+                            let config = cx.global::<Config>();
+                            let provider = config.provider();
+                            let current = provider.model(&config.model).id;
+                            provider.models().iter().fold(menu, |menu, model| {
+                                let id = model.id;
+                                menu.item(
+                                    PopupMenuItem::new(model.name)
+                                        .checked(id == current)
+                                        .on_click(move |_, _, cx| {
+                                            config::update(cx, |c| c.model = id.into());
+                                        }),
+                                )
+                            })
+                        }),
                 ),
         )
         .child(
-            card(cx)
-                .px_4()
-                .children(rows)
-                .when_some(empty, |this, message| {
-                    this.child(
-                        div()
-                            .py_6()
-                            .text_sm()
-                            .text_center()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(message),
-                    )
-                }),
+            h_flex().flex_none().gap_5().child(status(state, cx)).child(
+                Switch::new("footer-free-tier")
+                    .label("Free tier")
+                    .label_side(Side::Left)
+                    .xsmall()
+                    .text_color(theme.muted_foreground)
+                    .checked(config.free_tier)
+                    .on_click(|&on, _, cx| config::update(cx, |c| c.free_tier = on)),
+            ),
         )
 }
 
-/// `12,345`.
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
+/// What dictation is doing, or what stops it, as a dot and a few words.
+fn status(state: &MainView, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let (dot, text) = match cx.global::<Activity>() {
+        Activity::Holding(_) | Activity::Toggled(_) => (theme.primary, "Listening"),
+        Activity::Writing => (theme.primary, "Writing it out"),
+        Activity::Idle if cx.global::<Config>().key.is_none() => (theme.warning, "Add an API key"),
+        Activity::Idle if waiting(cx.global::<History>(), state).is_some() => {
+            (theme.primary, "Last dictation failed")
         }
-        out.push(digit);
-    }
-    out
-}
-
-/// Whole minutes, or one decimal while there are few.
-fn minutes(seconds: f64) -> String {
-    let minutes = seconds / 60.;
-    if minutes == 0. {
-        "0".into()
-    } else if minutes < 10. {
-        format!("{minutes:.1}")
-    } else {
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "spoken minutes fit a u64"
-        )]
-        grouped(minutes.round() as u64)
-    }
+        Activity::Idle => (theme.success, "Ready to dictate"),
+    };
+    h_flex()
+        .gap_1p5()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(div().size_1p5().rounded_full().bg(dot))
+        .child(text)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{grouped, minutes};
+    use super::typing_saved;
 
     #[test]
-    fn numbers_read_naturally() {
-        assert_eq!(grouped(7), "7");
-        assert_eq!(grouped(1234), "1,234");
-        assert_eq!(grouped(1_234_567), "1,234,567");
-        assert_eq!(minutes(0.), "0");
-        assert_eq!(minutes(90.), "1.5");
-        assert_eq!(minutes(60. * 1234.), "1,234");
+    fn typing_saved_counts_typing_time_beyond_speaking() {
+        // 400 words take 10 minutes to type; said in 3, that's 7 saved.
+        assert!((typing_saved(400, 180.) - 420.).abs() < f64::EPSILON);
+        assert!(typing_saved(10, 600.).abs() < f64::EPSILON);
     }
 }

@@ -40,9 +40,9 @@ impl Overlay {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::Status => "Status only",
-            Self::Live => "Live text",
+            Self::Off => "Nothing",
+            Self::Status => "Just the status",
+            Self::Live => "Your words as you speak",
         }
     }
 }

@@ -15,11 +15,13 @@ use gpui_kit::component::setting::{
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    WindowExt as _, h_flex,
+    WindowExt as _, h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Axis, Context, Entity, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Task, WeakEntity, Window, px,
+    SharedString, StyleRefinement, Styled as _, Task, WeakEntity, Window, div, px,
+    transparent_black,
 };
 use keytap::{EventKind, Key, Tap, TryRecvError};
 
@@ -34,7 +36,8 @@ use crate::logging;
 use crate::provider::{self, Provider};
 
 /// Google's terms (effective 2026-03-23) let it use unpaid-tier content to improve its products.
-const FREE_TIER_NOTICE: &str = "Google may use what you dictate to improve its products. Turn off \"Free tier key\" if billing is enabled on the key's project.";
+const FREE_TIER_NOTICE: &str = "Google may use what you dictate to improve its products. Turn \
+                                this off if billing is enabled on the key's Google Cloud project.";
 const KEY_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub(super) struct Props {
@@ -52,29 +55,39 @@ pub(super) fn read_autostart() -> bool {
     })
 }
 
-/// The Settings screen: its own sidebar of pages.
-pub(super) fn render(state: &Entity<SettingsState>, props: Props, cx: &App) -> impl IntoElement {
-    let config = cx.global::<Config>();
-    // Keep this order in step with `SettingsPage`.
+/// The Settings screen: a slim menu on the left, and each page's rows on soft panels.
+pub(super) fn render(state: &Entity<SettingsState>, props: Props, cx: &App) -> Settings {
     Settings::new("settings")
         .state(state)
-        .sidebar_width(px(220.))
-        .with_group_variant(GroupBoxVariant::Outline)
-        .pages([
-            general_page(config, props.autostart, props.view),
-            service_page(config.provider(), config.free_tier, props.key_saver),
-            dictation_page(),
-            microphone_page(props.microphones),
-            shortcuts_page(props.recorder),
-            history_page(config.keep_history),
-        ])
+        .sidebar_width(px(200.))
+        .sidebar_style(&StyleRefinement::default().pl_4().pt_3())
+        // The search box would be the screen's loudest element for about fifteen settings.
+        .header_style(&StyleRefinement::default().hidden())
+        .with_group_variant(GroupBoxVariant::Fill)
+        .pages(pages(props, cx).map(|page| page.header_style(&page_header())))
 }
 
-fn service_page(
-    provider: &dyn Provider,
-    free_tier: bool,
-    key_saver: Entity<KeySaver>,
-) -> SettingPage {
+/// A page's title and description, without the rule under them.
+fn page_header() -> StyleRefinement {
+    StyleRefinement::default()
+        .px_8()
+        .pt_6()
+        .pb_1()
+        .border_color(transparent_black())
+}
+
+/// The Settings sidebar's pages, in `SettingsPage` order.
+fn pages(props: Props, cx: &App) -> [SettingPage; 4] {
+    let config = cx.global::<Config>();
+    [
+        general_page(config, props.autostart, props.view),
+        speech_page(config.provider(), props.key_saver),
+        input_page(props.recorder, props.microphones),
+        history_page(config.keep_history),
+    ]
+}
+
+fn speech_page(provider: &dyn Provider, key_saver: Entity<KeySaver>) -> SettingPage {
     let providers = provider::ALL
         .iter()
         .map(|p| (p.id().into(), p.name().into()))
@@ -84,14 +97,8 @@ fn service_page(
         .iter()
         .map(|m| (m.id.into(), m.name.into()))
         .collect();
-    let mut items = Vec::new();
-    if free_tier {
-        items.push(SettingItem::render(|_, _, _| {
-            Alert::warning("free-tier", FREE_TIER_NOTICE).title("Free tier key")
-        }));
-    }
     let provider_saver = key_saver.clone();
-    items.extend([
+    let service = [
         SettingItem::new(
             "Provider",
             SettingField::dropdown(
@@ -127,18 +134,14 @@ fn service_page(
                 |on, cx| config::update(cx, |c| c.free_tier = on),
             ),
         )
-        .description("Turn this off if billing is enabled on the key's Google Cloud project."),
-    ]);
-    SettingPage::new("Speech service")
+        .description(FREE_TIER_NOTICE),
+    ];
+    SettingPage::new("Speech")
         .icon(Icon::new(Lucide::AudioLines))
-        .description("Where your voice is sent to be turned into text.")
-        .group(SettingGroup::new().items(items))
-}
-
-fn dictation_page() -> SettingPage {
-    SettingPage::new("Dictation")
-        .icon(Icon::new(Lucide::WandSparkles))
-        .description("How the text comes out.")
+        .description("Where your voice is sent, and what it should listen for.")
+        .group(heading("Service", None))
+        .group(SettingGroup::new().items(service))
+        .group(heading("Recognition", None))
         .group(
             SettingGroup::new().items([
                 SettingItem::new(
@@ -167,145 +170,49 @@ fn dictation_page() -> SettingPage {
                         |value, cx| config::update(cx, |c| c.vocabulary = value.into()),
                     ),
                 )
-                .description("Comma-separated names and terms to recognise.")
+                .description("Names and terms to recognise, separated by commas.")
                 .layout(Axis::Vertical),
             ]),
         )
 }
 
-fn microphone_page(microphones: Vec<(SharedString, SharedString)>) -> SettingPage {
-    SettingPage::new("Microphone")
-        .icon(Icon::new(IconName::Mic))
-        .description("The device that records you.")
-        .group(SettingGroup::new().items([SettingItem::new(
-            "Input device",
-            SettingField::dropdown(
-                microphones,
-                |cx| cx.global::<Config>().microphone.clone().into(),
-                |value, cx| config::update(cx, |c| c.microphone = value.into()),
-            ),
-        )]))
-}
-
-fn shortcuts_page(recorder: Entity<ShortcutRecorder>) -> SettingPage {
-    SettingPage::new("Shortcuts")
+fn input_page(
+    recorder: Entity<ShortcutRecorder>,
+    microphones: Vec<(SharedString, SharedString)>,
+) -> SettingPage {
+    SettingPage::new("Input")
         .icon(Icon::new(Lucide::Keyboard))
-        .description("Click a shortcut, press the new keys, then let go. Modifier-only shortcuts like Ctrl+Win work.")
+        .description("The keys that start a dictation and the microphone that hears it.")
+        .group(heading(
+            "Shortcuts",
+            Some(
+                "Click a shortcut, press the new keys, then let go. Modifier-only shortcuts like \
+                 Ctrl+Win work.",
+            ),
+        ))
         .group(
             SettingGroup::new().items([
                 SettingItem::new(
                     "Hold to talk",
                     hotkey_field("hold-hotkey", HotkeyTarget::Hold, recorder.clone()),
                 )
-                .description(
-                    "Dictate while the keys are held.",
-                ),
+                .description("Hold, speak, let go. The text is typed where your cursor is."),
                 SettingItem::new(
-                    "Toggle dictation",
+                    "Start and stop",
                     hotkey_field("toggle-hotkey", HotkeyTarget::Toggle, recorder),
                 )
                 .description("Press once to start, again to stop. Esc cancels."),
             ]),
         )
-}
-
-fn history_page(keep_history: bool) -> SettingPage {
-    let retention = Retention::ALL
-        .iter()
-        .map(|r| (r.label().into(), r.label().into()))
-        .collect();
-    let save_audio = SaveAudio::ALL
-        .iter()
-        .map(|s| (s.label().into(), s.label().into()))
-        .collect();
-    SettingPage::new("History")
-        .icon(Icon::new(Lucide::Clock))
-        .description("What is kept on this computer, and for how long.")
-        .group(
-            SettingGroup::new().items([
-                SettingItem::new(
-                    "Save transcripts",
-                    SettingField::switch(
-                        |cx| cx.global::<Config>().keep_history,
-                        |on, cx| config::update(cx, |c| c.keep_history = on),
-                    ),
-                )
-                .description(
-                    "Keeps what you dictate so you can find, copy or retry it in History.",
-                ),
-                SettingItem::new(
-                    "Save recordings",
-                    SettingField::dropdown(
-                        save_audio,
-                        |cx| cx.global::<Config>().save_audio.label().into(),
-                        |value, cx| {
-                            if let Some(&save) = SaveAudio::ALL.iter().find(|s| value == s.label())
-                            {
-                                config::update(cx, |c| c.save_audio = save);
-                            }
-                        },
-                    ),
-                )
-                .disabled(!keep_history)
-                .description(
-                    "A saved recording can be transcribed again from History. Saved as WAV files.",
-                ),
-                SettingItem::new(
-                    "Keep history for",
-                    SettingField::dropdown(
-                        retention,
-                        |cx| cx.global::<Config>().history_retention.label().into(),
-                        |value, cx| {
-                            if let Some(&retention) =
-                                Retention::ALL.iter().find(|r| value == r.label())
-                            {
-                                config::update(cx, |c| c.history_retention = retention);
-                                history::prune(cx, retention);
-                            }
-                        },
-                    ),
-                )
-                .disabled(!keep_history)
-                .description("Older dictations and their recordings are deleted."),
-                SettingItem::new(
-                    "Saved files",
-                    SettingField::render(|_, _, _| {
-                        Button::new("open-history-folder")
-                            .icon(IconName::FolderOpen)
-                            .label("Open folder")
-                            .outline()
-                            .on_click(|_, window, cx| {
-                                let history = cx.global::<History>();
-                                if let Err(err) = history.ensure_dir() {
-                                    tracing::warn!(error = %err, "opening history folder failed");
-                                    window.push_notification(
-                                        Notification::error(format!(
-                                            "Can't open history folder: {err}"
-                                        )),
-                                        cx,
-                                    );
-                                    return;
-                                }
-                                let dir = history.dir().to_owned();
-                                cx.open_with_system(&dir);
-                            })
-                    }),
-                )
-                .description("Where history and recordings are stored."),
-                SettingItem::new(
-                    "Clear history",
-                    SettingField::render(|_, _, cx| {
-                        Button::new("clear-history-setting")
-                            .icon(Icon::new(Lucide::Trash))
-                            .label("Clear history…")
-                            .outline()
-                            .disabled(cx.global::<History>().is_empty())
-                            .on_click(|_, window, cx| super::history::confirm_clear(window, cx))
-                    }),
-                )
-                .description("Deletes every saved dictation and recording. Totals on Home stay."),
-            ]),
-        )
+        .group(heading("Microphone", None))
+        .group(SettingGroup::new().item(SettingItem::new(
+            "Input device",
+            SettingField::dropdown(
+                microphones,
+                |cx| cx.global::<Config>().microphone.clone().into(),
+                |value, cx| config::update(cx, |c| c.microphone = value.into()),
+            ),
+        )))
 }
 
 fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) -> SettingPage {
@@ -314,29 +221,15 @@ fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) ->
         .map(|o| (o.label().into(), o.label().into()))
         .collect();
     let overlay_hint = if config.provider().model(&config.model).live {
-        "Shows while you talk and hides as soon as you stop. Errors show either way."
+        "A small pill at the bottom of your screen. Errors show either way."
     } else {
-        "Shows while you talk and hides as soon as you stop. Live text needs a live model; this one shows the status only."
+        "A small pill at the bottom of your screen. Your words need a live model; this one          shows just the status."
     };
     SettingPage::new("General")
-        .icon(Icon::new(IconName::Settings))
-        .description("How Typeaway runs and what it shows while you dictate.")
+        .icon(Icon::new(Lucide::SlidersHorizontal))
+        .description("How Typeaway starts, and what it shows while you talk.")
         .group(
             SettingGroup::new().items([
-                SettingItem::new(
-                    "Overlay",
-                    SettingField::dropdown(
-                        overlay,
-                        |cx| cx.global::<Config>().overlay.label().into(),
-                        |value, cx| {
-                            if let Some(&overlay) = Overlay::ALL.iter().find(|o| value == o.label())
-                            {
-                                config::update(cx, |c| c.overlay = overlay);
-                            }
-                        },
-                    ),
-                )
-                .description(overlay_hint),
                 SettingItem::new(
                     START_WITH_OS,
                     SettingField::render(move |options, _, _| {
@@ -361,9 +254,136 @@ fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) ->
                     }),
                 )
                 .description("Starts in the tray when you sign in, ready to dictate."),
+                SettingItem::new(
+                    "While you talk, show",
+                    SettingField::dropdown(
+                        overlay,
+                        |cx| cx.global::<Config>().overlay.label().into(),
+                        |value, cx| {
+                            if let Some(&overlay) = Overlay::ALL.iter().find(|o| value == o.label())
+                            {
+                                config::update(cx, |c| c.overlay = overlay);
+                            }
+                        },
+                    ),
+                )
+                .description(overlay_hint),
             ]),
         )
+        .group(heading("Diagnostics", None))
         .group(diagnostics_group())
+}
+
+/// A heading within a page. A titled group would also be listed under its page in the sidebar,
+/// and those lists stay open once visited.
+fn heading(title: &'static str, description: Option<&'static str>) -> SettingGroup {
+    SettingGroup::new()
+        .variant(GroupBoxVariant::Normal)
+        .item(SettingItem::render(move |_, _, cx| {
+            // Each group is padded above and below; pull the heading down onto its group.
+            v_flex()
+                .pt_2()
+                .mb_neg_5()
+                .gap_1()
+                .child(div().text_color(cx.theme().muted_foreground).child(title))
+                .when_some(description, |this, description| {
+                    this.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(description),
+                    )
+                })
+        }))
+}
+
+fn history_page(keep_history: bool) -> SettingPage {
+    let retention = Retention::ALL
+        .iter()
+        .map(|r| (r.label().into(), r.label().into()))
+        .collect();
+    let save_audio = SaveAudio::ALL
+        .iter()
+        .map(|s| (s.label().into(), s.label().into()))
+        .collect();
+    let items = [
+        SettingItem::new(
+            "Keep dictations",
+            SettingField::switch(
+                |cx| cx.global::<Config>().keep_history,
+                |on, cx| config::update(cx, |c| c.keep_history = on),
+            ),
+        )
+        .description("Keeps what you dictate on this computer, so you can find, copy or retry it."),
+        SettingItem::new(
+            "Save recordings",
+            SettingField::dropdown(
+                save_audio,
+                |cx| cx.global::<Config>().save_audio.label().into(),
+                |value, cx| {
+                    if let Some(&save) = SaveAudio::ALL.iter().find(|s| value == s.label()) {
+                        config::update(cx, |c| c.save_audio = save);
+                    }
+                },
+            ),
+        )
+        .disabled(!keep_history)
+        .description("A saved recording can be transcribed again. Saved as WAV files."),
+        SettingItem::new(
+            "Keep for",
+            SettingField::dropdown(
+                retention,
+                |cx| cx.global::<Config>().history_retention.label().into(),
+                |value, cx| {
+                    if let Some(&retention) = Retention::ALL.iter().find(|r| value == r.label()) {
+                        config::update(cx, |c| c.history_retention = retention);
+                        history::prune(cx, retention);
+                    }
+                },
+            ),
+        )
+        .disabled(!keep_history)
+        .description("Older dictations and their recordings are deleted."),
+        SettingItem::new(
+            "Saved files",
+            SettingField::render(|_, _, _| {
+                Button::new("open-history-folder")
+                    .icon(IconName::FolderOpen)
+                    .label("Open folder")
+                    .outline()
+                    .on_click(|_, window, cx| {
+                        let history = cx.global::<History>();
+                        if let Err(err) = history.ensure_dir() {
+                            tracing::warn!(error = %err, "opening history folder failed");
+                            window.push_notification(
+                                Notification::error(format!("Can't open history folder: {err}")),
+                                cx,
+                            );
+                            return;
+                        }
+                        let dir = history.dir().to_owned();
+                        cx.open_with_system(&dir);
+                    })
+            }),
+        )
+        .description("Where dictations and recordings are stored."),
+        SettingItem::new(
+            "Clear dictations",
+            SettingField::render(|_, _, cx| {
+                Button::new("clear-history-setting")
+                    .icon(Icon::new(Lucide::Trash))
+                    .label("Clear all…")
+                    .outline()
+                    .disabled(cx.global::<History>().is_empty())
+                    .on_click(|_, window, cx| super::history::confirm_clear(window, cx))
+            }),
+        )
+        .description("Deletes every saved dictation and recording. Totals stay."),
+    ];
+    SettingPage::new("History")
+        .icon(Icon::new(Lucide::Clock))
+        .description("What is kept on this computer, and for how long.")
+        .group(SettingGroup::new().items(items))
 }
 
 fn diagnostics_group() -> SettingGroup {

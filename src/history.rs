@@ -239,10 +239,6 @@ impl History {
         &self.dir
     }
 
-    pub fn total(&self) -> Totals {
-        self.total
-    }
-
     pub fn today(&self) -> Totals {
         if self.day == Some(ZonedDateTime::now().date()) {
             self.today
@@ -532,7 +528,7 @@ mod tests {
         assert_eq!(entry.transcript, text("hello there"));
         assert!(!entry.has_audio);
         assert!(history.audio(1).is_err());
-        assert_eq!(history.total().words, 2);
+        assert_eq!(history.total.words, 2);
     }
 
     #[test]
@@ -576,7 +572,7 @@ mod tests {
                 history.count(&entry);
             }
         }
-        assert_eq!(history.total().dictations, 1);
+        assert_eq!(history.total.dictations, 1);
         assert_eq!(history.today().words, 3);
     }
 
@@ -654,9 +650,9 @@ mod tests {
         history
             .retried(1, text("hello there"), SaveAudio::Always)
             .expect("first retry succeeds");
-        assert_eq!(history.total().dictations, 1);
+        assert_eq!(history.total.dictations, 1);
         assert_eq!(history.today().dictations, 1);
-        assert_eq!(history.total().words, 2);
+        assert_eq!(history.total.words, 2);
         assert_eq!(history.today().words, 2);
 
         history
@@ -665,13 +661,13 @@ mod tests {
         let entry = history.entries().next().expect("entry");
         assert_eq!(entry.transcript, text("hello there"));
         assert!(entry.has_audio);
-        assert_eq!(history.total().dictations, 1);
+        assert_eq!(history.total.dictations, 1);
         assert_eq!(history.today().dictations, 1);
 
         history
             .retried(1, text("hello again world"), SaveAudio::Always)
             .expect("second retry succeeds");
-        assert_eq!(history.total().dictations, 1);
+        assert_eq!(history.total.dictations, 1);
         assert_eq!(history.today().dictations, 1);
     }
 }

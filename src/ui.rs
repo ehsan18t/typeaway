@@ -1,4 +1,4 @@
-//! The app window. Home is the main screen; History and Settings open from it.
+//! The app window: Home, History and Settings, switched in the title bar.
 //!
 //! The window is created once, and closing or minimizing it hides it in the tray (see
 //! `os_window`). Opening it again shows the same window, instantly.
@@ -7,27 +7,34 @@ mod history;
 mod home;
 mod settings;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use std::collections::HashSet;
+use std::time::Duration;
+
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::setting::{SelectIndex, SettingsState};
+use gpui_kit::component::setting::SettingsState;
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, StyledExt as _, Theme, ThemeMode, ThemeRegistry, TitleBar, h_flex,
-    v_flex,
+    ActiveTheme as _, StyledExt as _, Theme, ThemeMode, ThemeRegistry, TitleBar, h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, WeakEntity, Window, WindowBounds, WindowOptions, div, img, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
+    WindowBounds, WindowOptions, actions, div, img, px, size, transparent_black,
 };
 
+use crate::app::Activity;
 use crate::config::Config;
 use crate::history::History;
 use crate::{APP_ICON, audio, os_window};
 use settings::{KeySaver, Props as SettingsProps, ShortcutRecorder};
 
-/// Loads the app's dark theme. Call once at startup.
+actions!(typeaway, [FocusSearch]);
+
+/// Loads the app's dark theme and shortcuts. Call once at startup.
 pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("ctrl-f", FocusSearch, None)]);
     ThemeRegistry::global_mut(cx)
         .load_themes_from_str(include_str!("../assets/theme.json"))
         .expect("the bundled theme is valid");
@@ -78,6 +85,7 @@ fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     Ok(window)
 }
 
+/// The window's screens, in tab order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Home,
@@ -85,45 +93,20 @@ enum Screen {
     Settings,
 }
 
-/// Settings pages other screens link to, by their place in the Settings sidebar.
-#[derive(Debug, Clone, Copy)]
-enum SettingsPage {
-    Speech = 1,
-}
+impl Screen {
+    const ALL: [Self; 3] = [Self::Home, Self::History, Self::Settings];
 
-/// Lets a screen move the window to another screen.
-#[derive(Clone)]
-struct Nav(WeakEntity<MainView>);
-
-impl Nav {
-    fn go(&self, screen: Screen, cx: &mut App) {
-        self.0
-            .update(cx, |view, cx| {
-                view.screen = screen;
-                view.recorder.update(cx, ShortcutRecorder::cancel);
-                cx.notify();
-            })
-            .ok();
-    }
-
-    fn settings(&self, page: SettingsPage, window: &mut Window, cx: &mut App) {
-        self.0
-            .update(cx, |view, cx| {
-                view.screen = Screen::Settings;
-                view.recorder.update(cx, ShortcutRecorder::cancel);
-                let index = SelectIndex {
-                    page_ix: page as usize,
-                    group_ix: None,
-                };
-                view.settings.update(cx, |state, cx| {
-                    state.set_query("", window, cx);
-                    state.set_selected_index(index, cx);
-                });
-                cx.notify();
-            })
-            .ok();
+    fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::History => "History",
+            Self::Settings => "Settings",
+        }
     }
 }
+
+/// How long a copied dictation says so.
+const COPIED_FOR: Duration = Duration::from_millis(1500);
 
 struct MainView {
     screen: Screen,
@@ -136,6 +119,13 @@ struct MainView {
     autostart: bool,
     recorder: Entity<ShortcutRecorder>,
     key_saver: Entity<KeySaver>,
+    /// The dictation just copied, which says so for a moment.
+    copied: Option<u64>,
+    copied_reset: Option<Task<()>>,
+    /// Long dictations shown in full.
+    expanded: HashSet<u64>,
+    /// A failed dictation whose banner was dismissed.
+    dismissed: Option<u64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -156,6 +146,7 @@ impl MainView {
             }),
             cx.observe_global::<Config>(|_, cx| cx.notify()),
             cx.observe_global::<History>(|_, cx| cx.notify()),
+            cx.observe_global::<Activity>(|_, cx| cx.notify()),
             cx.observe(&recorder, |_, _, cx| cx.notify()),
             cx.observe(&settings, |this, settings, cx| {
                 let page = settings.read(cx).selected_index().page_ix;
@@ -179,6 +170,10 @@ impl MainView {
             autostart: settings::read_autostart(),
             recorder,
             key_saver,
+            copied: None,
+            copied_reset: None,
+            expanded: HashSet::new(),
+            dismissed: None,
             _subscriptions: subscriptions,
         }
     }
@@ -199,6 +194,24 @@ impl MainView {
         self.key_saver
             .update(cx, |saver, cx| saver.flush(window, cx));
     }
+
+    fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        self.screen = screen;
+        self.recorder.update(cx, ShortcutRecorder::cancel);
+        cx.notify();
+    }
+
+    fn mark_copied(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.copied = Some(id);
+        self.copied_reset = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = this.update(cx, |view, cx| {
+                view.copied = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
 }
 
 fn list_microphones() -> Vec<(SharedString, SharedString)> {
@@ -212,80 +225,90 @@ fn list_microphones() -> Vec<(SharedString, SharedString)> {
     microphones
 }
 
-/// The window's own title bar. It is the window's drag area, so it holds nothing clickable.
-fn title_bar() -> impl IntoElement {
-    TitleBar::new().child(
-        h_flex()
-            .gap_2()
-            .text_sm()
-            .child(img(APP_ICON).size_4())
-            .child(div().font_medium().child("Typeaway")),
-    )
-}
-
-/// A screen's heading, with a way back to Home.
-fn heading(nav: &Nav, title: &'static str, subtitle: &'static str, cx: &App) -> impl IntoElement {
-    let back = nav.clone();
-    h_flex()
-        .gap_3()
+/// The window's own title bar: the screen switcher in the middle, and what dictation is doing on
+/// the right. The rest of it is the window's drag area.
+fn title_bar(view: &WeakEntity<MainView>, main: &MainView, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let current = main.screen;
+    // Occluding keeps the title bar's drag area from taking the tabs' clicks.
+    let tabs = h_flex()
+        .occlude()
+        .h_full()
+        .gap(px(22.))
+        .text_size(px(13.))
+        .children(Screen::ALL.map(|screen| {
+            let view = view.clone();
+            div()
+                .id(screen.label())
+                .h_full()
+                .flex()
+                .items_center()
+                .border_b_2()
+                .map(|this| {
+                    if screen == current {
+                        this.border_color(theme.primary)
+                            .text_color(theme.foreground)
+                    } else {
+                        this.border_color(transparent_black())
+                            .text_color(theme.muted_foreground)
+                            .hover(|this| this.text_color(theme.foreground))
+                    }
+                })
+                .child(screen.label())
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |main, cx| main.go(screen, cx));
+                })
+        }));
+    TitleBar::new()
+        .h(px(46.))
         .child(
-            Button::new("back")
-                .icon(IconName::ArrowLeft)
-                .ghost()
-                .tooltip("Back to Home")
-                .on_click(move |_, _, cx| back.go(Screen::Home, cx)),
+            h_flex()
+                .flex_1()
+                .gap_2()
+                .text_size(px(13.))
+                .child(img(APP_ICON).size_4())
+                .child(div().font_medium().child("Typeaway")),
         )
-        .child(
-            v_flex()
-                .gap_0p5()
-                .child(div().text_xl().font_semibold().child(title))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(subtitle),
-                ),
-        )
+        .child(tabs)
+        .child(div().flex_1())
 }
 
 impl Render for MainView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav = Nav(cx.entity().downgrade());
-        let body: AnyElement = match self.screen {
-            Screen::Home => page(home::render(&nav, cx)),
-            Screen::History => page(history::render(&nav, &self.search, cx)),
-            Screen::Settings => v_flex()
+        let view = cx.entity().downgrade();
+        let body = match self.screen {
+            Screen::Home => v_flex()
                 .size_full()
                 .child(
                     div()
-                        .px_6()
-                        .py_4()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(heading(
-                            &nav,
-                            "Settings",
-                            "Speech service, shortcuts, history and more.",
-                            cx,
-                        )),
+                        .flex_1()
+                        .min_h_0()
+                        .child(page(home::render(&view, self, cx))),
                 )
-                .child(div().flex_1().min_h_0().child(settings::render(
-                    &self.settings,
-                    SettingsProps {
-                        view: cx.entity().downgrade(),
-                        microphones: self.microphones.clone(),
-                        autostart: self.autostart,
-                        recorder: self.recorder.clone(),
-                        key_saver: self.key_saver.clone(),
-                    },
-                    cx,
-                )))
+                .child(home::footer(self, cx))
                 .into_any_element(),
+            Screen::History => page(history::render(&view, self, &self.search, cx)),
+            Screen::Settings => settings::render(
+                &self.settings,
+                SettingsProps {
+                    view: view.clone(),
+                    microphones: self.microphones.clone(),
+                    autostart: self.autostart,
+                    recorder: self.recorder.clone(),
+                    key_saver: self.key_saver.clone(),
+                },
+                cx,
+            )
+            .into_any_element(),
         };
         v_flex()
             .size_full()
             .bg(cx.theme().background)
-            .child(title_bar())
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.go(Screen::History, cx);
+                this.search.read(cx).focus_handle(cx).focus(window, cx);
+            }))
+            .child(title_bar(&view, self, cx))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
@@ -299,10 +322,11 @@ fn page(content: impl IntoElement) -> AnyElement {
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(760.))
+                .max_w(px(720.))
                 .mx_auto()
-                .px_6()
-                .py_6()
+                .px_10()
+                .pt_6()
+                .pb_10()
                 .child(content),
         )
         .into_any_element()

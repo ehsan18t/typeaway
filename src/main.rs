@@ -23,21 +23,15 @@ use gpui_kit::{AssetSource, QuitMode, SharedString};
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [
-        AudioLines,
-        Clock,
-        House,
-        Keyboard,
-        ShieldCheck,
-        Trash,
-        WandSparkles
-    ]
+    [AudioLines, Clock, Keyboard, List, SlidersHorizontal, Trash]
 );
 
 /// The app icon, for `img`.
 const APP_ICON: &str = "app/icon.svg";
 /// The icon's wave, for `svg`, which the pill shows while the text is on its way.
 const WAVE: &str = "app/wave.svg";
+/// The same wave drawn large, which Home moves with the voice.
+const WAVE_LARGE: &str = "app/wave-large.svg";
 
 /// gpui-kit's own icons, the few extra Lucide icons the window uses, and the app icon.
 struct Assets;
@@ -51,6 +45,11 @@ impl AssetSource for Assets {
                 ))));
             }
             WAVE => return Ok(Some(Cow::Borrowed(include_bytes!("../assets/wave.svg")))),
+            WAVE_LARGE => {
+                return Ok(Some(Cow::Borrowed(include_bytes!(
+                    "../assets/wave-large.svg"
+                ))));
+            }
             _ => {}
         }
         match ExtraIcons.load(path)? {
