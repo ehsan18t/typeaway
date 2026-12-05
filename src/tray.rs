@@ -1,15 +1,29 @@
-use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
+use std::iter;
+
+use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::config::Config;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Open,
     Quit,
+    /// Use this microphone; empty for the system default.
+    Microphone(String),
+    Model(&'static str),
+    FreeTier,
 }
 
 pub struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
     items: Vec<(MenuId, Action)>,
+    microphones: Submenu,
+    models: Submenu,
+    /// The submenus' items, rebuilt with them.
+    choices: Vec<(MenuId, Action)>,
+    free_tier: CheckMenuItem,
+    waiting: bool,
 }
 
 impl Tray {
@@ -17,32 +31,103 @@ impl Tray {
         let menu = Menu::new();
         let mut items = Vec::new();
         let open = MenuItem::new("Open Typeaway", true, None);
-        menu.append(&open)?;
         items.push((open.id().clone(), Action::Open));
-        menu.append(&PredefinedMenuItem::separator())?;
+        let microphones = Submenu::new("Microphone", true);
+        let models = Submenu::new("Model", true);
+        let free_tier = CheckMenuItem::new("Free tier key", true, false, None);
+        items.push((free_tier.id().clone(), Action::FreeTier));
         let quit = MenuItem::new("Quit", true, None);
-        menu.append(&quit)?;
         items.push((quit.id().clone(), Action::Quit));
+        menu.append_items(&[
+            &open,
+            &PredefinedMenuItem::separator(),
+            &microphones,
+            &models,
+            &free_tier,
+            &PredefinedMenuItem::separator(),
+            &quit,
+        ])?;
 
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             // Left click opens the window; the menu is on right click.
             .with_menu_on_left_click(false)
-            .with_tooltip("Typeaway")
-            .with_icon(icon()?)
+            .with_tooltip(TOOLTIP)
+            .with_icon(icon(false)?)
             .build()?;
-        Ok(Self { _icon: icon, items })
+        Ok(Self {
+            icon,
+            items,
+            microphones,
+            models,
+            choices: Vec::new(),
+            free_tier,
+            waiting: false,
+        })
     }
 
     pub fn action(&self, id: &MenuId) -> Option<Action> {
         self.items
             .iter()
-            .find_map(|(item, action)| (item == id).then_some(*action))
+            .chain(&self.choices)
+            .find_map(|(item, action)| (item == id).then(|| action.clone()))
+    }
+
+    /// Lists `microphones` (`(id, name)` pairs) and the provider's models, ticking the ones
+    /// `config` uses, and ticks Free tier key to match it.
+    pub fn show_choices(
+        &mut self,
+        config: &Config,
+        microphones: &[(String, String)],
+    ) -> anyhow::Result<()> {
+        // Rebuilt rather than updated, because the microphones come and go.
+        while self.microphones.remove_at(0).is_some() {}
+        while self.models.remove_at(0).is_some() {}
+        self.choices.clear();
+        let default = (String::new(), "System default".to_owned());
+        for (id, name) in iter::once(&default).chain(microphones) {
+            let item = CheckMenuItem::new(name, true, *id == config.microphone, None);
+            self.microphones.append(&item)?;
+            self.choices
+                .push((item.id().clone(), Action::Microphone(id.clone())));
+        }
+        let provider = config.provider();
+        let current = provider.model(&config.model).id;
+        for model in provider.models() {
+            let item = CheckMenuItem::new(model.name, true, model.id == current, None);
+            self.models.append(&item)?;
+            self.choices
+                .push((item.id().clone(), Action::Model(model.id)));
+        }
+        self.free_tier.set_checked(config.free_tier);
+        Ok(())
+    }
+
+    /// Marks the icon with an orange dot while a failed dictation waits for a retry.
+    pub fn set_waiting(&mut self, waiting: bool) -> anyhow::Result<()> {
+        if waiting == self.waiting {
+            return Ok(());
+        }
+        self.icon.set_icon(Some(icon(waiting)?))?;
+        self.icon.set_tooltip(Some(if waiting {
+            "Typeaway · A dictation is waiting to be retried"
+        } else {
+            TOOLTIP
+        }))?;
+        self.waiting = waiting;
+        Ok(())
     }
 }
 
-fn icon() -> anyhow::Result<Icon> {
-    let image = image::load_from_memory(include_bytes!("../assets/icon-64.png"))?.into_rgba8();
+const TOOLTIP: &str = "Typeaway";
+
+fn icon(waiting: bool) -> anyhow::Result<Icon> {
+    let png: &[u8] = if waiting {
+        include_bytes!("../assets/icon-64-waiting.png")
+    } else {
+        include_bytes!("../assets/icon-64.png")
+    };
+    let image = image::load_from_memory(png)?.into_rgba8();
     let (width, height) = image.dimensions();
     Ok(Icon::from_rgba(image.into_raw(), width, height)?)
 }

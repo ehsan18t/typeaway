@@ -14,7 +14,7 @@ use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::audio::{self, BYTES_PER_SECOND, CHUNK_BYTES, Chunk, Recorder};
-use crate::config::{Config, Overlay};
+use crate::config::{self, Config, Overlay};
 use crate::history::{self, History, Transcript};
 use crate::hotkeys::Hotkeys;
 use crate::pill::{self, Pill, State};
@@ -44,6 +44,10 @@ pub enum Event {
     SessionLimit(u64),
     Pasted(u64, Result<(), paste::Error>),
     HideMessage(u64),
+    HistoryChanged,
+    ConfigChanged,
+    /// The tray menu is about to open, so its microphones should be current.
+    TrayMenuOpening,
 }
 
 /// Lets any thread, or UI code, send events to the controller.
@@ -74,6 +78,40 @@ pub enum Activity {
 
 impl Global for Activity {}
 
+/// Turns the tray's, other launches' and the globals' news into controller events.
+fn forward_events(events: &Events, instance: Listener, cx: &mut App) {
+    let menu_events = events.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+        menu_events.send(Event::Menu(event.id));
+    })));
+    let tray_events = events.clone();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if let TrayIconEvent::Click {
+            button,
+            button_state,
+            ..
+        } = event
+        {
+            match (button, button_state) {
+                (MouseButton::Left, MouseButtonState::Up) => tray_events.send(Event::OpenWindow),
+                // The menu opens on release, so pressing is the moment to refresh it.
+                (MouseButton::Right, MouseButtonState::Down) => {
+                    tray_events.send(Event::TrayMenuOpening);
+                }
+                _ => {}
+            }
+        }
+    }));
+    let launch_events = events.clone();
+    instance::watch(instance, move || launch_events.send(Event::OpenWindow));
+    let config_events = events.clone();
+    cx.observe_global::<Config>(move |_| config_events.send(Event::ConfigChanged))
+        .detach();
+    let history_events = events.clone();
+    cx.observe_global::<History>(move |_| history_events.send(Event::HistoryChanged))
+        .detach();
+}
+
 /// `instance` is this copy's claim from [`instance::claim`]; a later launch opens the window.
 pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     keys::init()?;
@@ -90,23 +128,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let events = Events(sender);
     cx.set_global(events.clone());
-    let menu_events = events.clone();
-    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-        menu_events.send(Event::Menu(event.id));
-    })));
-    let tray_events = events.clone();
-    TrayIconEvent::set_event_handler(Some(move |event| {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = event
-        {
-            tray_events.send(Event::OpenWindow);
-        }
-    }));
-    let launch_events = events.clone();
-    instance::watch(instance, move || launch_events.send(Event::OpenWindow));
+    forward_events(&events, instance, cx);
 
     let mut controller = Controller {
         runtime: tokio::runtime::Builder::new_multi_thread()
@@ -116,6 +138,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
             .build()?,
         events,
         tray: Tray::new()?,
+        microphones: Vec::new(),
         hotkeys: None,
         session: Session::default(),
         level: 0.,
@@ -126,6 +149,8 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         window: None,
     };
     controller.apply_hotkeys(cx);
+    controller.mark_waiting(cx);
+    controller.show_choices(true, cx);
     {
         let config = cx.global::<Config>();
         let provider = config.provider();
@@ -170,6 +195,8 @@ struct Controller {
     runtime: Runtime,
     events: Events,
     tray: Tray,
+    /// The microphones the tray lists, as `(id, name)` pairs.
+    microphones: Vec<(String, String)>,
     /// `None` while a shortcut is being recorded, or when the keyboard can't be watched.
     hotkeys: Option<Hotkeys>,
     session: Session,
@@ -233,6 +260,9 @@ impl Controller {
                     tracing::info!("quit requested");
                     cx.quit();
                 }
+                Some(Action::Microphone(id)) => config::update(cx, |c| c.microphone = id),
+                Some(Action::Model(id)) => config::update(cx, |c| c.model = id.into()),
+                Some(Action::FreeTier) => config::update(cx, |c| c.free_tier = !c.free_tier),
                 None => {}
             },
             Event::RecordingShortcut(true) => {
@@ -313,6 +343,9 @@ impl Controller {
                     self.hide(cx);
                 }
             }
+            Event::HistoryChanged => self.mark_waiting(cx),
+            Event::ConfigChanged => self.show_choices(false, cx),
+            Event::TrayMenuOpening => self.show_choices(true, cx),
         }
     }
 
@@ -656,6 +689,33 @@ impl Controller {
             && !pill::hide(handle, cx)
         {
             self.pill = None;
+        }
+    }
+
+    /// Shows the current microphone, model and tier in the tray, listing microphones afresh when
+    /// `refresh` is set.
+    fn show_choices(&mut self, refresh: bool, cx: &App) {
+        if refresh {
+            match audio::microphones() {
+                Ok(found) => self.microphones = found,
+                Err(err) => tracing::warn!(error = %err, "listing microphones failed"),
+            }
+        }
+        if let Err(err) = self
+            .tray
+            .show_choices(cx.global::<Config>(), &self.microphones)
+        {
+            tracing::warn!(error = %err, "can't update the tray menu");
+        }
+    }
+
+    fn mark_waiting(&mut self, cx: &App) {
+        let waiting = cx
+            .global::<History>()
+            .waiting()
+            .is_some_and(|entry| entry.has_audio);
+        if let Err(err) = self.tray.set_waiting(waiting) {
+            tracing::warn!(error = %err, "can't update the tray icon");
         }
     }
 

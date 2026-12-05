@@ -228,6 +228,13 @@ impl History {
         self.entries.is_empty()
     }
 
+    /// The newest dictation, when it failed: it's waiting for a retry.
+    pub fn waiting(&self) -> Option<&Entry> {
+        self.entries()
+            .next()
+            .filter(|entry| matches!(entry.transcript, Transcript::Failed(_)))
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
