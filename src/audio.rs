@@ -99,16 +99,13 @@ impl Error {
     }
 
     /// Whether the output device is missing or was removed, rather than present but failing to
-    /// open (e.g. busy, unsupported config/format, or backend error).
+    /// open or invalidated in place (e.g. busy, unsupported config/format, or resource
+    /// invalidation).
     pub fn is_device_missing(&self) -> bool {
         matches!(self, Self::NoOutputDevice)
             || matches!(
                 self,
-                Self::Device { source, .. }
-                    if matches!(
-                        source.kind(),
-                        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
-                    )
+                Self::Device { source, .. } if source.kind() == cpal::ErrorKind::DeviceNotAvailable
             )
     }
 }

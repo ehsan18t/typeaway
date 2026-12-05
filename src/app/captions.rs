@@ -1758,4 +1758,29 @@ mod tests {
         let _ = mid_play.begin_switch(String::new(), "");
         assert!(!mid_play.on_switch_err("", &missing));
     }
+
+    #[test]
+    fn pinned_device_stream_invalidation_keeps_capture_error_when_endpoint_remains() {
+        let mut tracker = DeviceTracker::connected("dev-inv".into(), "Studio Monitor".into(), 1);
+        let resources_invalidated = device_error(
+            cpal::ErrorKind::StreamInvalidated,
+            "audio resources invalidated",
+        );
+
+        // Stream invalidation still triggers a reopen attempt.
+        assert_eq!(
+            tracker.on_failure(1, &resources_invalidated),
+            FailurePlan::Reopen {
+                generation: 2,
+                pause_on_error: true,
+            }
+        );
+        // When reopening also fails with StreamInvalidated (connected endpoint), keep the pin and
+        // surface the real error rather than misreporting "disconnected".
+        tracker.on_reopen_err(&resources_invalidated);
+        let banner = tracker.banner_message().expect("invalidated reopen banner");
+        assert!(banner.starts_with("Studio Monitor: "), "{banner}");
+        assert!(banner.contains("audio resources invalidated"), "{banner}");
+        assert!(!banner.contains("disconnected"), "{banner}");
+    }
 }
