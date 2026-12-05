@@ -40,7 +40,7 @@ pub enum Event {
     Ended(u64, Outcome),
     MicFailed(u64, audio::Error),
     SessionLimit(u64),
-    Pasted(Option<u64>, Result<(), paste::Error>),
+    Pasted(u64, Result<(), paste::Error>),
     HideMessage(u64),
 }
 
@@ -105,7 +105,6 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         pill: None,
         message_id: 0,
         window: None,
-        last: LastDictation::default(),
     };
     controller.apply_hotkeys(cx);
     {
@@ -161,7 +160,6 @@ struct Controller {
     /// Bumped on every pill change, so a stale timer doesn't hide a newer state.
     message_id: u64,
     window: Option<AnyWindowHandle>,
-    last: LastDictation,
 }
 
 struct ActiveJob {
@@ -181,73 +179,10 @@ impl Drop for ActiveJob {
     }
 }
 
-#[derive(Debug, Default)]
-struct LastDictation {
-    audio: Vec<u8>,
-    /// The History entry of the last dictation, if it was kept.
-    entry: Option<u64>,
-    text: Option<String>,
-    /// Whether `entry == None` already counted this dictation in usage totals.
-    counted: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistoryAction {
-    Record,
-    Retried(u64),
-    Skip,
-}
-
-impl LastDictation {
-    fn action_for(&self, job: Job) -> HistoryAction {
-        match job {
-            Job::Dictation => HistoryAction::Record,
-            Job::RetryLast => match self.entry {
-                Some(id) => HistoryAction::Retried(id),
-                None if !self.counted => HistoryAction::Record,
-                None => HistoryAction::Skip,
-            },
-            Job::RetryEntry(id) => HistoryAction::Retried(id),
-        }
-    }
-
-    fn apply_outcome(
-        &mut self,
-        job: Job,
-        succeeded: bool,
-        audio: Vec<u8>,
-        recorded_id: Option<u64>,
-    ) -> Option<u64> {
-        match job {
-            Job::Dictation => {
-                let has_audio = !audio.is_empty();
-                if has_audio || succeeded {
-                    self.entry = recorded_id;
-                    self.counted = succeeded;
-                }
-                if has_audio {
-                    self.audio = audio;
-                }
-                recorded_id
-            }
-            Job::RetryLast => {
-                if self.entry.is_none() && !self.counted {
-                    self.entry = recorded_id;
-                    self.counted = succeeded;
-                }
-                self.entry
-            }
-            Job::RetryEntry(id) => Some(id),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
     /// A new dictation: keep it in History and paste it.
     Dictation,
-    /// The tray's Retry last: update its entry and paste.
-    RetryLast,
     /// A retry from History: update that entry; the window shows the text.
     RetryEntry(u64),
 }
@@ -260,11 +195,6 @@ impl Controller {
             Event::RetryEntry(id) => self.retry_entry(id, cx),
             Event::Menu(id) => match self.tray.action(&id) {
                 Some(Action::Open) => self.open_window(cx),
-                Some(Action::PasteLast) => match self.last.text.clone() {
-                    Some(text) => self.paste(None, text, None),
-                    None => self.message("Nothing to paste yet".into(), cx),
-                },
-                Some(Action::Retry) => self.input(Input::Retry, cx),
                 Some(Action::Quit) => {
                     tracing::info!("quit requested");
                     cx.quit();
@@ -372,13 +302,6 @@ impl Controller {
                     job.task.abort();
                 }
                 self.hide(cx);
-            }
-            Some(Command::Retry) => {
-                if self.last.audio.is_empty() {
-                    return self.fail("Nothing to retry yet".into(), cx);
-                }
-                let recording = self.last.audio.clone();
-                self.retry(&recording, Job::RetryLast, cx);
             }
             None => {}
         }
@@ -566,11 +489,6 @@ impl Controller {
         let seconds = outcome.audio.len() as f64 / BYTES_PER_SECOND as f64;
         let result = match outcome.result {
             Ok(text) if text.trim().is_empty() => {
-                if job.kind == Job::Dictation && !outcome.audio.is_empty() {
-                    self.last.audio = outcome.audio;
-                    self.last.entry = None;
-                    self.last.counted = false;
-                }
                 tracing::info!(
                     job_id,
                     kind = ?job.kind,
@@ -588,17 +506,13 @@ impl Controller {
             Ok(text) => Transcript::Text(text.clone()),
             Err((_, msg)) => Transcript::Failed(msg.clone()),
         };
-        let recorded_id = match self.last.action_for(job.kind) {
-            HistoryAction::Record => history::record(cx, transcript, &outcome.audio, seconds),
-            HistoryAction::Retried(id) => {
+        let retryable_id = match job.kind {
+            Job::Dictation => history::record(cx, transcript, &outcome.audio, seconds),
+            Job::RetryEntry(id) => {
                 history::retried(cx, id, transcript);
-                None
+                Some(id)
             }
-            HistoryAction::Skip => None,
         };
-        let retryable_id =
-            self.last
-                .apply_outcome(job.kind, result.is_ok(), outcome.audio, recorded_id);
         match result {
             Ok(text) => {
                 tracing::info!(
@@ -610,9 +524,8 @@ impl Controller {
                     word_count = text.split_whitespace().count(),
                     "job ended"
                 );
-                self.last.text = Some(text.clone());
                 if !matches!(job.kind, Job::RetryEntry(_)) {
-                    self.paste(Some(job.id), text, job.target);
+                    self.paste(job.id, text, job.target);
                 }
                 if job.limit_hit {
                     self.message("Session limit reached".into(), cx);
@@ -650,7 +563,7 @@ impl Controller {
         self.message(message, cx);
     }
 
-    fn paste(&self, job_id: Option<u64>, text: String, target: Option<paste::Target>) {
+    fn paste(&self, job_id: u64, text: String, target: Option<paste::Target>) {
         let events = self.events.clone();
         thread::spawn(move || {
             events.send(Event::Pasted(job_id, paste::paste(job_id, &text, target)));
@@ -758,8 +671,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        ActiveJob, HistoryAction, Job, LastDictation, apply_session_limit, paste_error_message,
-        should_show_interim, take_if_ended,
+        ActiveJob, Job, apply_session_limit, paste_error_message, should_show_interim,
+        take_if_ended,
     };
     use crate::paste;
     use crate::session::{Command, Input, Session};
@@ -816,37 +729,6 @@ mod tests {
         assert!(finished.limit_hit);
         assert_eq!(session, Session::Idle);
         assert!(active.is_none());
-    }
-
-    #[test]
-    fn retry_last_does_not_double_count_when_keep_history_is_off() {
-        let mut last = LastDictation::default();
-
-        // Dictation succeeds with keep_history == false (recorded_id = None).
-        assert_eq!(last.action_for(Job::Dictation), HistoryAction::Record);
-        last.apply_outcome(Job::Dictation, true, vec![1, 2, 3], None);
-        assert!(last.counted);
-        assert_eq!(last.entry, None);
-        assert_eq!(last.audio, [1, 2, 3]);
-
-        // Retrying an already-counted dictation skips history::record.
-        assert_eq!(last.action_for(Job::RetryLast), HistoryAction::Skip);
-
-        // Next dictation fails with audio; retry succeeds and counts once, then subsequent retries skip.
-        assert_eq!(last.action_for(Job::Dictation), HistoryAction::Record);
-        last.apply_outcome(Job::Dictation, false, vec![4, 5], None);
-        assert!(!last.counted);
-        assert_eq!(last.audio, [4, 5]);
-
-        assert_eq!(last.action_for(Job::RetryLast), HistoryAction::Record);
-        last.apply_outcome(Job::RetryLast, true, vec![4, 5], None);
-        assert!(last.counted);
-        assert_eq!(last.action_for(Job::RetryLast), HistoryAction::Skip);
-
-        // An early failure with empty audio preserves the previous recording and counted state.
-        last.apply_outcome(Job::Dictation, false, Vec::new(), None);
-        assert_eq!(last.audio, [4, 5]);
-        assert!(last.counted);
     }
 
     #[test]

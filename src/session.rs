@@ -30,7 +30,6 @@ pub enum Command {
     Start,
     Stop,
     Abort,
-    Retry,
 }
 
 impl Session {
@@ -39,7 +38,8 @@ impl Session {
         let (next, command) = match (*self, input) {
             (S::Idle, I::HoldDown) => (S::Holding, Some(C::Start)),
             (S::Idle, I::Toggle) => (S::Toggled, Some(C::Start)),
-            (S::Idle, I::Retry) => (S::Finishing, Some(C::Retry)),
+            // A retry from History keeps hotkeys from starting a dictation over it.
+            (S::Idle, I::Retry) => (S::Finishing, None),
             (S::Holding, I::HoldUp)
             | (S::Toggled, I::Toggle)
             | (S::Holding | S::Toggled, I::LimitReached) => (S::Finishing, Some(C::Stop)),
@@ -125,8 +125,12 @@ mod tests {
     }
 
     #[test]
-    fn retry_only_from_idle() {
-        assert_eq!(run(&[I::Retry]), (S::Finishing, vec![C::Retry]));
+    fn retry_holds_off_new_dictations_until_it_ends() {
+        assert_eq!(run(&[I::Retry, I::HoldDown]), (S::Finishing, vec![]));
+        assert_eq!(
+            run(&[I::Retry, I::Ended, I::HoldDown]),
+            (S::Holding, vec![C::Start])
+        );
     }
 
     #[test]

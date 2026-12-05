@@ -4,8 +4,6 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Open,
-    PasteLast,
-    Retry,
     Quit,
 }
 
@@ -18,15 +16,9 @@ impl Tray {
     pub fn new() -> anyhow::Result<Self> {
         let menu = Menu::new();
         let mut items = Vec::new();
-        for (label, action) in [
-            ("Open Typeaway", Action::Open),
-            ("Paste last", Action::PasteLast),
-            ("Retry last", Action::Retry),
-        ] {
-            let item = MenuItem::new(label, true, None);
-            menu.append(&item)?;
-            items.push((item.id().clone(), action));
-        }
+        let open = MenuItem::new("Open Typeaway", true, None);
+        menu.append(&open)?;
+        items.push((open.id().clone(), Action::Open));
         menu.append(&PredefinedMenuItem::separator())?;
         let quit = MenuItem::new("Quit", true, None);
         menu.append(&quit)?;

@@ -40,7 +40,7 @@ impl Target {
 }
 
 struct PasteRequest {
-    job_id: Option<u64>,
+    job_id: u64,
     text: String,
     target: Option<Target>,
     reply: mpsc::SyncSender<Result<(), Error>>,
@@ -59,7 +59,7 @@ static PASTE_TX: LazyLock<mpsc::Sender<PasteRequest>> = LazyLock::new(|| {
 /// then restores the previous clipboard text. If focus
 /// moved away from `target`, the text is only copied, so it never lands in the wrong window.
 /// Blocks for a few hundred milliseconds, so call it off the UI thread.
-pub fn paste(job_id: Option<u64>, text: &str, target: Option<Target>) -> Result<(), Error> {
+pub fn paste(job_id: u64, text: &str, target: Option<Target>) -> Result<(), Error> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     PASTE_TX
         .send(PasteRequest {
@@ -236,7 +236,7 @@ mod tests {
                 thread::spawn(move || {
                     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                     tx.send(PasteRequest {
-                        job_id: Some(1),
+                        job_id: 1,
                         text: item.to_owned(),
                         target: Some(Target(1)),
                         reply: reply_tx,
