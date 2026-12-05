@@ -170,7 +170,7 @@ fn skip_captions_keys(_: &Option<Shortcut>) -> bool {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(from = "RawConfig")]
+#[serde(default)]
 #[allow(clippy::struct_excessive_bools, reason = "flat TOML settings toggles")]
 pub struct Config {
     /// A `provider::Provider` id.
@@ -208,115 +208,6 @@ pub struct Config {
     /// The current provider's key, loaded from the OS keychain and never written to the settings file.
     #[serde(skip)]
     pub key: Option<ApiKey>,
-}
-
-/// Deserialization helper so an explicit `languages = []` is distinguishable from a legacy config
-/// that only wrote `language = "..."`.
-#[derive(Deserialize)]
-#[serde(default)]
-#[allow(clippy::struct_excessive_bools, reason = "matches Config fields")]
-struct RawConfig {
-    provider: String,
-    model: String,
-    hold_keys: Shortcut,
-    toggle_keys: Shortcut,
-    #[serde(with = "optional_shortcut")]
-    captions_keys: Option<Shortcut>,
-    smart: bool,
-    languages: Option<Vec<String>>,
-    language: Option<String>,
-    vocabulary: String,
-    free_tier: bool,
-    captions_translate_to: Option<String>,
-    translate_model: String,
-    captions_max_duration: CaptionsMaxDuration,
-    captions_silence_timeout: SilenceTimeout,
-    captions_position: Option<(i32, i32)>,
-    captions_free_tier_acknowledged: bool,
-    microphone: String,
-    overlay: Overlay,
-    keep_history: bool,
-    save_audio: SaveAudio,
-    history_retention: Retention,
-    debug_logging: bool,
-}
-
-impl Default for RawConfig {
-    fn default() -> Self {
-        let d = Config::default();
-        Self {
-            provider: d.provider,
-            model: d.model,
-            hold_keys: d.hold_keys,
-            toggle_keys: d.toggle_keys,
-            captions_keys: d.captions_keys,
-            smart: d.smart,
-            languages: None,
-            language: None,
-            vocabulary: d.vocabulary,
-            free_tier: d.free_tier,
-            captions_translate_to: d.captions_translate_to,
-            translate_model: d.translate_model,
-            captions_max_duration: d.captions_max_duration,
-            captions_silence_timeout: d.captions_silence_timeout,
-            captions_position: d.captions_position,
-            captions_free_tier_acknowledged: d.captions_free_tier_acknowledged,
-            microphone: d.microphone,
-            overlay: d.overlay,
-            keep_history: d.keep_history,
-            save_audio: d.save_audio,
-            history_retention: d.history_retention,
-            debug_logging: d.debug_logging,
-        }
-    }
-}
-
-impl From<RawConfig> for Config {
-    fn from(raw: RawConfig) -> Self {
-        let languages = match raw.languages {
-            Some(list) => list,
-            None => raw
-                .language
-                .map(|code| code.trim().to_owned())
-                .filter(|code| !code.is_empty())
-                .into_iter()
-                .collect(),
-        };
-        let captions_keys = if LIVE_CAPTIONS_SUPPORTED {
-            raw.captions_keys
-                .filter(|k| *k != raw.hold_keys && *k != raw.toggle_keys)
-        } else {
-            None
-        };
-        let captions_translate_to = raw
-            .captions_translate_to
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        Self {
-            provider: raw.provider,
-            model: raw.model,
-            hold_keys: raw.hold_keys,
-            toggle_keys: raw.toggle_keys,
-            captions_keys,
-            smart: raw.smart,
-            languages,
-            vocabulary: raw.vocabulary,
-            free_tier: raw.free_tier,
-            captions_translate_to,
-            translate_model: raw.translate_model,
-            captions_max_duration: raw.captions_max_duration,
-            captions_silence_timeout: raw.captions_silence_timeout,
-            captions_position: raw.captions_position,
-            captions_free_tier_acknowledged: raw.captions_free_tier_acknowledged,
-            microphone: raw.microphone,
-            overlay: raw.overlay,
-            keep_history: raw.keep_history,
-            save_audio: raw.save_audio,
-            history_retention: raw.history_retention,
-            debug_logging: raw.debug_logging,
-            key: None,
-        }
-    }
 }
 
 impl Default for Config {
@@ -357,9 +248,39 @@ impl Config {
         Self::load_or_recover_from(&path()?)
     }
 
+    fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        let mut table: toml::Table = toml::from_str(text)?;
+        // Migrate the legacy single `language` key only when `languages` is absent so an explicit
+        // `languages = []` (Auto-detect) is never overridden.
+        if !table.contains_key("languages")
+            && let Some(code) = table
+                .remove("language")
+                .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+                .filter(|s| !s.is_empty())
+        {
+            table.insert(
+                "languages".into(),
+                toml::Value::Array(vec![toml::Value::String(code)]),
+            );
+        }
+        let mut config: Self = table.try_into()?;
+        config.captions_keys = if LIVE_CAPTIONS_SUPPORTED {
+            config
+                .captions_keys
+                .filter(|k| *k != config.hold_keys && *k != config.toggle_keys)
+        } else {
+            None
+        };
+        config.captions_translate_to = config
+            .captions_translate_to
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Ok(config)
+    }
+
     fn load_from(path: &Path) -> Result<Self, Error> {
         match fs::read_to_string(path) {
-            Ok(text) => Ok(toml::from_str(&text)?),
+            Ok(text) => Ok(Self::parse(&text)?),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(err.into()),
         }
@@ -488,19 +409,18 @@ mod tests {
 
     #[test]
     fn legacy_language_migrates_verbatim_only_when_languages_absent() {
-        let empty: Config = toml::from_str("language = \"\"\n").expect("parses empty legacy");
+        let empty = Config::parse("language = \"\"\n").expect("parses empty legacy");
         assert_eq!(empty.languages, Vec::<String>::new());
 
-        let bare: Config = toml::from_str("language = \" en \"\n").expect("parses bare legacy");
+        let bare = Config::parse("language = \" en \"\n").expect("parses bare legacy");
         assert_eq!(bare.languages, ["en"]);
 
-        let regional: Config =
-            toml::from_str("language = \"bn-BD\"\n").expect("parses regional legacy");
+        let regional = Config::parse("language = \"bn-BD\"\n").expect("parses regional legacy");
         assert_eq!(regional.languages, ["bn-BD"]);
 
         // Explicit Auto-detect (`languages = []`) must not be overridden by a stale `language` key.
-        let explicit_auto: Config =
-            toml::from_str("languages = []\nlanguage = \"en\"\n").expect("parses explicit auto");
+        let explicit_auto =
+            Config::parse("languages = []\nlanguage = \"en\"\n").expect("parses explicit auto");
         assert_eq!(explicit_auto.languages, Vec::<String>::new());
 
         // Saving drops the legacy `language` key.
@@ -551,14 +471,13 @@ mod tests {
         let encoded = toml::to_string(&cleared).expect("serializes");
         if super::LIVE_CAPTIONS_SUPPORTED {
             assert!(encoded.contains("captions_keys = []"), "got:\n{encoded}");
-            let reloaded: Config = toml::from_str(&encoded).expect("reloads cleared");
+            let reloaded = Config::parse(&encoded).expect("reloads cleared");
             assert_eq!(reloaded.captions_keys, None);
         }
 
         // An upgraded config whose dictation toggle already uses Ctrl+Alt+K must not break dictation.
-        let clashing: Config =
-            toml::from_str("toggle_keys = [\"ControlLeft\", \"AltLeft\", \"K\"]\n")
-                .expect("loads clashing upgrade");
+        let clashing = Config::parse("toggle_keys = [\"ControlLeft\", \"AltLeft\", \"K\"]\n")
+            .expect("loads clashing upgrade");
         assert_eq!(clashing.captions_keys, None);
     }
 }
