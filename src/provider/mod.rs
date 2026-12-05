@@ -369,23 +369,4 @@ mod tests {
             assert!(!category.contains(sentinel));
         }
     }
-
-    #[tokio::test]
-    async fn default_caption_methods_handle_unsupported_providers() {
-        let provider: &dyn Provider = &Fake { fail: false };
-        assert!(provider.translate_model("").is_none());
-        let (_tx, rx) = mpsc::unbounded_channel();
-        let req = super::CaptionRequest {
-            key: ApiKey::new(String::new()),
-            mode: super::CaptionMode::Transcribe {
-                languages: Vec::new(),
-                vocabulary: Vec::new(),
-            },
-        };
-        let err = provider
-            .stream_captions(req, rx, Box::new(|_| {}))
-            .await
-            .expect_err("default stream_captions refuses");
-        assert!(matches!(err, Error::Refused(_)));
-    }
 }

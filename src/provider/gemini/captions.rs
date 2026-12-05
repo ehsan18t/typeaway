@@ -1369,4 +1369,291 @@ mod tests {
             "no reconnect notice for silence: {recorded:?}"
         );
     }
+
+    fn translate_request() -> CaptionRequest {
+        CaptionRequest {
+            key: ApiKey::new("secret".into()),
+            mode: CaptionMode::Translate {
+                model: TRANSLATE_MODEL,
+                target_language: "en".into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn captions_translate_rollover_on_go_away_generation_complete() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sock1_tags = Arc::new(Mutex::new(Vec::new()));
+        let sock2_tags = Arc::new(Mutex::new(Vec::new()));
+        let s1_tags = Arc::clone(&sock1_tags);
+        let s2_tags = Arc::clone(&sock2_tags);
+
+        let server = tokio::spawn(async move {
+            let (mut ws1, _) = accept_ws(&listener).await;
+            let mut armed = false;
+            while let Some(Ok(Message::Text(text))) = ws1.next().await {
+                let json: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+                if let Some(tag) = chunk_tag(&json) {
+                    s1_tags.lock().expect("lock").push(tag);
+                    if !armed && tag >= 2 {
+                        armed = true;
+                        for msg in [
+                            r#"{"serverContent":{"outputTranscription":{"text":"Hel"}}}"#,
+                            r#"{"serverContent":{"outputTranscription":{"text":"lo."}}}"#,
+                            r#"{"goAway":{"timeLeft":"30s"}}"#,
+                            r#"{"serverContent":{"generationComplete":true}}"#,
+                        ] {
+                            ws1.send(Message::text(msg)).await.expect("send ws1");
+                        }
+                    }
+                } else if is_audio_stream_end(&json) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            ws1.send(Message::text(
+                r#"{"serverContent":{"outputTranscription":{"text":"More."},"turnComplete":true}}"#,
+            ))
+            .await
+            .expect("send drain text");
+
+            let (mut ws2, _) = accept_ws(&listener).await;
+            read_audio_until_end(&mut ws2, &s2_tags, None).await;
+            for msg in [
+                r#"{"serverContent":{"outputTranscription":{"text":"Next "}}}"#,
+                r#"{"serverContent":{"outputTranscription":{"text":"line."},"turnComplete":true}}"#,
+            ] {
+                ws2.send(Message::text(msg)).await.expect("send ws2");
+            }
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = translate_request();
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(600),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+
+        let mut total_sent = 0u16;
+        for tag in 1..=60u16 {
+            tx.send(audible_chunk(tag)).expect("send chunk");
+            total_sent = tag;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if sock2_tags.lock().expect("lock").len() >= 2 {
+                break;
+            }
+        }
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(3), client)
+            .await
+            .expect("translate rollover completed promptly")
+            .expect("join")
+            .expect("translate rollover succeeded");
+        server.await.expect("server");
+
+        let tags1 = sock1_tags.lock().expect("lock").clone();
+        let tags2 = sock2_tags.lock().expect("lock").clone();
+        assert_ne!(tags1, Vec::<u16>::new());
+        assert!(tags2.len() >= 2);
+        let combined: Vec<u16> = tags1.iter().chain(&tags2).copied().collect();
+        assert_eq!(combined, (1..=total_sent).collect::<Vec<_>>());
+
+        let recorded = updates.lock().expect("lock").clone();
+        assert!(recorded.contains(&CaptionUpdate::SegmentDone("Hello. More.".into())));
+        assert!(recorded.contains(&CaptionUpdate::Live {
+            committed: "Next".into(),
+            interim: String::new(),
+        }));
+        assert_eq!(
+            recorded.last(),
+            Some(&CaptionUpdate::Live {
+                committed: "Next line.".into(),
+                interim: String::new(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn captions_translate_rollover_on_go_away_silence_boundary() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ws2_ready_tx, ws2_ready_rx) = tokio::sync::oneshot::channel();
+        let sock2_tags = Arc::new(Mutex::new(Vec::new()));
+        let s2_tags = Arc::clone(&sock2_tags);
+
+        let server = tokio::spawn(async move {
+            let (mut ws1, _) = accept_ws(&listener).await;
+            let _chunk = recv_json(&mut ws1).await;
+            for msg in [
+                r#"{"serverContent":{"outputTranscription":{"text":"Quiet "}}}"#,
+                r#"{"serverContent":{"outputTranscription":{"text":"pause."}}}"#,
+                r#"{"goAway":{"timeLeft":"30s"}}"#,
+            ] {
+                ws1.send(Message::text(msg)).await.expect("send ws1");
+            }
+            // No turnComplete/generationComplete: rollover must trigger on the 700 ms silence
+            // boundary well before the 28 s GoAway hard deadline.
+            assert!(is_audio_stream_end(&recv_json(&mut ws1).await));
+            ws1.send(Message::text(r#"{"serverContent":{"turnComplete":true}}"#))
+                .await
+                .expect("send drain turnComplete");
+
+            let (mut ws2, _) = accept_ws(&listener).await;
+            let _ = ws2_ready_tx.send(());
+            read_audio_until_end(&mut ws2, &s2_tags, None).await;
+            ws2.send(Message::text(
+                r#"{"serverContent":{"outputTranscription":{"text":"After silence."},"turnComplete":true}}"#,
+            ))
+            .await
+            .expect("send ws2");
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = translate_request();
+        tx.send(audible_chunk(1)).expect("send chunk 1");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(600),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), ws2_ready_rx)
+            .await
+            .expect("silence boundary triggered rollover")
+            .expect("ws2 ready");
+        tx.send(audible_chunk(2)).expect("send chunk 2");
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(3), client)
+            .await
+            .expect("finished promptly")
+            .expect("join")
+            .expect("silence rollover succeeded");
+        server.await.expect("server");
+
+        assert_eq!(sock2_tags.lock().expect("lock").as_slice(), [2]);
+        let recorded = updates.lock().expect("lock").clone();
+        assert!(
+            recorded.contains(&CaptionUpdate::SegmentDone("Quiet pause.".into())),
+            "updates={recorded:?}"
+        );
+        assert_eq!(
+            recorded.last(),
+            Some(&CaptionUpdate::Live {
+                committed: "After silence.".into(),
+                interim: String::new(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn captions_translate_transient_drop_preserves_output_and_reconnects() {
+        install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let replayed_tags = Arc::new(Mutex::new(Vec::new()));
+        let replayed_srv = Arc::clone(&replayed_tags);
+
+        let server = tokio::spawn(async move {
+            let (mut ws1, _) = accept_ws(&listener).await;
+            let _first = recv_json(&mut ws1).await;
+            for msg in [
+                r#"{"serverContent":{"outputTranscription":{"text":"Before "}}}"#,
+                r#"{"serverContent":{"outputTranscription":{"text":"drop"}}}"#,
+            ] {
+                ws1.send(Message::text(msg)).await.expect("send ws1");
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(ws1);
+
+            let (mut ws2, setup_json) = accept_ws(&listener).await;
+            assert_eq!(
+                setup_json
+                    .pointer("/setup/model")
+                    .and_then(serde_json::Value::as_str),
+                Some("models/gemini-4-live-translate")
+            );
+            read_audio_until_end(&mut ws2, &replayed_srv, None).await;
+            for msg in [
+                r#"{"serverContent":{"outputTranscription":{"text":"After "}}}"#,
+                r#"{"serverContent":{"outputTranscription":{"text":"reconnect."},"turnComplete":true}}"#,
+            ] {
+                ws2.send(Message::text(msg)).await.expect("send ws2");
+            }
+        });
+
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let updates_cb = Arc::clone(&updates);
+        let req = translate_request();
+        tx.send(audible_chunk(1)).expect("send initial");
+        let client = tokio::spawn(async move {
+            stream_captions_at(
+                &format!("ws://{addr}/ws"),
+                &req,
+                rx,
+                &move |u| updates_cb.lock().expect("lock").push(u),
+                Duration::from_secs(600),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+
+        wait_for(&updates, |u| {
+            u.contains(&CaptionUpdate::Notice(Some("Reconnecting…".into())))
+        })
+        .await;
+        tx.send(audible_chunk(2)).expect("send buffered 2");
+        tx.send(audible_chunk(3)).expect("send buffered 3");
+        wait_for(&updates, |u| u.contains(&CaptionUpdate::Notice(None))).await;
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(3), client)
+            .await
+            .expect("translate reconnect finished")
+            .expect("join")
+            .expect("translate reconnect succeeded");
+        server.await.expect("server");
+
+        assert_eq!(replayed_tags.lock().expect("lock").as_slice(), [2, 3]);
+        let recorded = updates.lock().expect("lock").clone();
+        assert!(
+            recorded.contains(&CaptionUpdate::SegmentDone("Before drop".into())),
+            "updates={recorded:?}"
+        );
+        assert!(recorded.contains(&CaptionUpdate::Notice(Some("Reconnecting…".into()))));
+        assert!(recorded.contains(&CaptionUpdate::Notice(None)));
+        assert!(recorded.contains(&CaptionUpdate::Live {
+            committed: "After".into(),
+            interim: String::new(),
+        }));
+        assert_eq!(
+            recorded.last(),
+            Some(&CaptionUpdate::Live {
+                committed: "After reconnect.".into(),
+                interim: String::new(),
+            })
+        );
+    }
 }

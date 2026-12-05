@@ -448,13 +448,82 @@ mod tests {
             .send()
             .await
             .expect_err("closed port must fail");
-        let sanitized = err.without_url();
-        let formatted = format_reqwest_error(&sanitized);
+        let formatted = format_reqwest_error(err);
         assert!(!formatted.contains("secret-path"), "got {formatted}");
         assert!(!formatted.contains("do-not-leak"), "got {formatted}");
         assert!(
             formatted.contains(':'),
             "expected source chain in {formatted}"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_flash_models_set_thinking_level_and_prompt() {
+        for (model, expected_thinking) in [
+            ("gemini-3.8-flash", "low"),
+            ("gemini-3.5-flash-lite", "minimal"),
+        ] {
+            let (url, handle) = spawn_http_once(
+                "200 OK",
+                r#"{"candidates":[{"content":{"parts":[{"text":" Flash reply. "}]}}]}"#,
+            )
+            .await;
+            let mut req = test_request(model, "flash-key", true);
+            req.languages = vec!["en-US".into()];
+            req.vocabulary = vec!["Typeaway".into()];
+
+            let text = batch_at(&url, &req, audio_channel(vec![vec![1, 2, 3, 4]]))
+                .await
+                .expect("flash batch request succeeded");
+            assert_eq!(text, "Flash reply.");
+
+            let raw_req = handle.await.expect("server");
+            assert!(raw_req.starts_with(&format!("POST /{model}:generateContent ")));
+            let (_, body_str) = raw_req.split_once("\r\n\r\n").expect("http request body");
+            let body: serde_json::Value =
+                serde_json::from_str(body_str).expect("valid JSON request body");
+            assert_eq!(
+                body.pointer("/generationConfig/thinkingConfig/thinkingLevel")
+                    .and_then(serde_json::Value::as_str),
+                Some(expected_thinking)
+            );
+            assert_eq!(
+                body.pointer("/generationConfig/temperature"),
+                Some(&serde_json::json!(0))
+            );
+            assert!(
+                body.pointer("/generationConfig/audioTranscriptionConfig")
+                    .is_none()
+            );
+            let prompt_text = body
+                .pointer("/contents/0/parts/0/text")
+                .and_then(serde_json::Value::as_str)
+                .expect("prompt text part");
+            assert!(prompt_text.contains("Clean it up:"));
+            assert!(prompt_text.contains("The speech is in English (US)."));
+            assert!(prompt_text.contains("may come up: Typeaway."));
+            assert_eq!(
+                body.pointer("/contents/0/parts/1/inlineData/mimeType")
+                    .and_then(serde_json::Value::as_str),
+                Some("audio/wav")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_malformed_ok_json_returns_protocol_error() {
+        let (url, handle) = spawn_http_once("200 OK", "{not valid json").await;
+        let err = batch_at(
+            &url,
+            &test_request(TRANSCRIBE_MODEL, "key", true),
+            audio_channel(vec![vec![1, 2]]),
+        )
+        .await
+        .expect_err("malformed 200 OK JSON must fail");
+        assert!(
+            matches!(err, Error::Protocol(ref p) if p == "Gemini"),
+            "got {err:?}"
+        );
+        handle.await.expect("server");
     }
 }
