@@ -4,6 +4,7 @@
 //! "Save recordings" setting keeps. Removing an entry removes its recording too, and recordings
 //! without an entry are deleted on load. Totals are numbers only, so they are kept either way.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -11,6 +12,7 @@ use std::{fs, io};
 use directories::ProjectDirs;
 use gpui_kit::{App, BorrowAppContext as _, Global};
 use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +28,42 @@ pub enum Error {
     #[error("the history file is invalid: {0}")]
     Json(#[from] serde_json::Error),
 }
+
+/// Time window shown for Home's usage totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatsRange {
+    #[default]
+    Today,
+    Week,
+    Month,
+    AllTime,
+}
+
+impl StatsRange {
+    pub const ALL: [Self; 4] = [Self::Today, Self::Week, Self::Month, Self::AllTime];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Week => "7 days",
+            Self::Month => "30 days",
+            Self::AllTime => "All time",
+        }
+    }
+
+    fn days(self) -> Option<i64> {
+        match self {
+            Self::Today => Some(1),
+            Self::Week => Some(7),
+            Self::Month => Some(30),
+            Self::AllTime => None,
+        }
+    }
+}
+
+/// Keep one extra day beyond `StatsRange::Month` so a timezone shift back doesn't drop day 30.
+const DAILY_RETENTION_DAYS: i64 = 31;
 
 /// How long dictations stay in history.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +181,12 @@ impl Totals {
         self.words += entry.words();
         self.seconds += entry.seconds;
     }
+
+    fn merge(&mut self, other: Self) {
+        self.dictations += other.dictations;
+        self.words += other.words;
+        self.seconds += other.seconds;
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -153,8 +197,12 @@ pub struct History {
     /// Oldest first.
     entries: Vec<Entry>,
     total: Totals,
-    /// The local day `today` counts.
+    /// Per-local-day dictation totals for the last month.
+    daily: BTreeMap<Date, Totals>,
+    /// Legacy single-day fields, migrated into `daily` on load.
+    #[serde(skip_serializing)]
     day: Option<Date>,
+    #[serde(skip_serializing)]
     today: Totals,
 }
 
@@ -172,6 +220,7 @@ impl History {
             Err(err) => return Err(err.into()),
         };
         history.dir = dir.into();
+        history.migrate_daily(ZonedDateTime::now().date());
         history.remove_orphans()?;
         Ok(history)
     }
@@ -249,12 +298,20 @@ impl History {
         &self.dir
     }
 
-    pub fn today(&self) -> Totals {
-        if self.day == Some(ZonedDateTime::now().date()) {
-            self.today
-        } else {
-            Totals::default()
+    pub fn totals(&self, range: StatsRange) -> Totals {
+        self.totals_on(range, ZonedDateTime::now().date())
+    }
+
+    fn totals_on(&self, range: StatsRange, today: Date) -> Totals {
+        let Some(days) = range.days() else {
+            return self.total;
+        };
+        let start = today.saturating_sub(SignedDuration::from_hours((days - 1) * 24));
+        let mut sum = Totals::default();
+        for (_, day_totals) in self.daily.range(start..=today) {
+            sum.merge(*day_totals);
         }
+        sum
     }
 
     /// The recording of entry `id`, as 16 kHz mono PCM.
@@ -276,12 +333,45 @@ impl History {
             return;
         }
         let today = ZonedDateTime::now().date();
-        if self.day != Some(today) {
-            self.day = Some(today);
-            self.today = Totals::default();
-        }
-        self.today.add(entry);
+        self.daily
+            .entry(local_date(entry.at))
+            .or_default()
+            .add(entry);
+        self.prune_daily(today);
         self.total.add(entry);
+    }
+
+    fn prune_daily(&mut self, today: Date) {
+        let oldest = today.saturating_sub(SignedDuration::from_hours(DAILY_RETENTION_DAYS * 24));
+        self.daily.retain(|&day, _| day >= oldest);
+    }
+
+    /// Backfills `daily` from saved entries and legacy `day`/`today` fields when loading an older
+    /// `history.json`.
+    fn migrate_daily(&mut self, today: Date) {
+        let legacy_day = self.day.take();
+        let legacy_today = std::mem::take(&mut self.today);
+        if !self.daily.is_empty() {
+            return;
+        }
+        for entry in &self.entries {
+            if entry.kind == EntryKind::Dictation && matches!(entry.transcript, Transcript::Text(_))
+            {
+                self.daily
+                    .entry(local_date(entry.at))
+                    .or_default()
+                    .add(entry);
+            }
+        }
+        if let Some(day) = legacy_day
+            && legacy_today.dictations > 0
+            && self.daily.get(&day).is_none_or(|existing| {
+                legacy_today.dictations > existing.dictations || legacy_today.words > existing.words
+            })
+        {
+            self.daily.insert(day, legacy_today);
+        }
+        self.prune_daily(today);
     }
 
     /// Returns the entry's id.
@@ -397,6 +487,10 @@ impl History {
     }
 }
 
+fn local_date(at: Timestamp) -> Date {
+    at.to_zoned_datetime(TimeZone::system()).date()
+}
+
 fn data_dir() -> Result<PathBuf, Error> {
     let dirs = ProjectDirs::from("", "", "typeaway").ok_or(Error::NoHome)?;
     Ok(dirs.data_dir().into())
@@ -503,9 +597,10 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use jiff::civil::Date;
     use jiff::{SignedDuration, Timestamp};
 
-    use super::{Entry, EntryKind, History, Retention, SaveAudio, Transcript};
+    use super::{Entry, EntryKind, History, Retention, SaveAudio, StatsRange, Totals, Transcript};
     use crate::audio::wav;
 
     /// A fresh history in its own temporary folder.
@@ -610,14 +705,14 @@ mod tests {
         history.count(&entry(1, failed(), 0));
         assert_eq!(history.total.dictations, 0);
         assert_eq!(history.total.words, 0);
-        assert_eq!(history.today().dictations, 0);
-        assert_eq!(history.today().words, 0);
+        assert_eq!(history.totals(StatsRange::Today).dictations, 0);
+        assert_eq!(history.totals(StatsRange::Today).words, 0);
 
         history.count(&entry(2, text("one two three"), 0));
         assert_eq!(history.total.dictations, 1);
         assert_eq!(history.total.words, 3);
-        assert_eq!(history.today().dictations, 1);
-        assert_eq!(history.today().words, 3);
+        assert_eq!(history.totals(StatsRange::Today).dictations, 1);
+        assert_eq!(history.totals(StatsRange::Today).words, 3);
     }
 
     #[test]
@@ -695,9 +790,9 @@ mod tests {
             .retried(1, text("hello there"), SaveAudio::Always)
             .expect("first retry succeeds");
         assert_eq!(history.total.dictations, 1);
-        assert_eq!(history.today().dictations, 1);
+        assert_eq!(history.totals(StatsRange::Today).dictations, 1);
         assert_eq!(history.total.words, 2);
-        assert_eq!(history.today().words, 2);
+        assert_eq!(history.totals(StatsRange::Today).words, 2);
 
         history
             .retried(1, failed(), SaveAudio::Always)
@@ -706,13 +801,13 @@ mod tests {
         assert_eq!(entry.transcript, text("hello there"));
         assert!(entry.has_audio);
         assert_eq!(history.total.dictations, 1);
-        assert_eq!(history.today().dictations, 1);
+        assert_eq!(history.totals(StatsRange::Today).dictations, 1);
 
         history
             .retried(1, text("hello again world"), SaveAudio::Always)
             .expect("second retry succeeds");
         assert_eq!(history.total.dictations, 1);
-        assert_eq!(history.today().dictations, 1);
+        assert_eq!(history.totals(StatsRange::Today).dictations, 1);
     }
 
     #[test]
@@ -749,7 +844,91 @@ mod tests {
             .expect("added caption");
         assert_eq!(loaded.waiting().map(|e| e.id), Some(100));
         assert_eq!(loaded.total.dictations, 0);
-        assert_eq!(loaded.today().words, 0);
+        assert_eq!(loaded.totals(StatsRange::Today).words, 0);
         assert!(!loaded.entries().next().expect("newest").has_audio);
+    }
+
+    #[test]
+    fn stats_ranges_aggregate_inclusive_windows_and_survive_clear() {
+        let mut history = history("stats-ranges");
+        let today = Date::constant(2026, 12, 31);
+        let day = |days_ago: i64| today.saturating_sub(SignedDuration::from_hours(days_ago * 24));
+        let bucket = |words: u64, seconds: f64| Totals {
+            dictations: 1,
+            words,
+            seconds,
+        };
+
+        // Inside each rolling boundary and just outside it.
+        history.daily.insert(day(0), bucket(10, 5.)); // Today, 7d, 30d
+        history.daily.insert(day(6), bucket(20, 10.)); // 7d, 30d
+        history.daily.insert(day(7), bucket(40, 20.)); // 30d only
+        history.daily.insert(day(29), bucket(80, 40.)); // 30d only
+        history.daily.insert(day(30), bucket(160, 80.)); // outside 30d
+        history.total = Totals {
+            dictations: 6,
+            words: 1000,
+            seconds: 500.,
+        };
+        history.save().expect("saved");
+
+        let mut reloaded = History::load_from(history.dir()).expect("reloaded");
+        reloaded.remove(|_| false).expect("cleared entries");
+
+        assert_eq!(reloaded.totals_on(StatsRange::Today, today).words, 10);
+        assert_eq!(reloaded.totals_on(StatsRange::Week, today).words, 30);
+        assert_eq!(reloaded.totals_on(StatsRange::Month, today).words, 150);
+        assert_eq!(reloaded.totals_on(StatsRange::AllTime, today).words, 1000);
+        assert!((reloaded.totals_on(StatsRange::Week, today).seconds - 15.).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn legacy_history_migrates_daily_buckets_and_preserves_higher_today() {
+        let mut history = history("legacy-daily-migration");
+        let today_entry = entry(1, text("one two"), 0);
+        let week_entry = entry(2, text("three four five"), 3);
+        let caption = Entry {
+            id: 3,
+            at: Timestamp::now(),
+            seconds: 60.,
+            kind: EntryKind::Captions,
+            transcript: text("ignored caption words"),
+            has_audio: false,
+        };
+        let today = super::local_date(today_entry.at);
+
+        history.entries = vec![week_entry, today_entry, caption];
+        history.day = Some(today);
+        // Simulate a deleted entry from today so legacy `today` is higher than surviving entries.
+        history.today = Totals {
+            dictations: 2,
+            words: 9,
+            seconds: 12.,
+        };
+        history.total = Totals {
+            dictations: 10,
+            words: 500,
+            seconds: 250.,
+        };
+
+        history.migrate_daily(today);
+        assert_eq!(history.totals_on(StatsRange::Today, today).words, 9);
+        assert_eq!(history.totals_on(StatsRange::Week, today).words, 12);
+        assert_eq!(history.totals_on(StatsRange::AllTime, today).words, 500);
+
+        // Once saved, `daily` persists and legacy `day`/`today` are no longer written.
+        history.save().expect("saved");
+        let raw = fs::read_to_string(history.dir().join("history.json")).expect("read");
+        assert!(raw.contains("\"daily\""));
+        assert!(!raw.contains("\"today\""));
+        assert!(!raw.contains("\"day\""));
+
+        // Clearing entries after migration does not lose daily totals on reload.
+        history.remove(|_| false).expect("cleared");
+        history.save().expect("saved cleared");
+        let reloaded = History::load_from(history.dir()).expect("reloaded");
+        assert_eq!(reloaded.totals_on(StatsRange::Today, today).words, 9);
+        assert_eq!(reloaded.totals_on(StatsRange::Week, today).words, 12);
+        assert_eq!(reloaded.totals_on(StatsRange::AllTime, today).words, 500);
     }
 }

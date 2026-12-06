@@ -1,11 +1,12 @@
 //! The Home screen, once set up: the icon's wave, moving with the voice while recording; the
-//! shortcut; today's numbers; a failed dictation, if any; and the latest dictations.
+//! shortcut; usage stats; a failed dictation, if any; and the latest dictations.
 
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -20,7 +21,7 @@ use super::{MainView, Screen, list_microphones};
 use crate::WAVE_LARGE;
 use crate::app::Activity;
 use crate::config::{self, Config};
-use crate::history::{EntryKind, History};
+use crate::history::{EntryKind, History, StatsRange};
 
 /// How many dictations Home lists.
 const RECENT: usize = 3;
@@ -32,7 +33,7 @@ pub(super) fn render(view: &WeakEntity<MainView>, state: &MainView, cx: &App) ->
     v_flex()
         .gap_8()
         .child(hero(cx))
-        .child(today(cx))
+        .child(stats(cx))
         .when_some(waiting(history, state), |this, entry| {
             this.child(banner(entry, view.clone(), cx))
         })
@@ -149,10 +150,32 @@ pub(super) fn keycap(key: String, down: bool, cx: &App) -> impl IntoElement {
         .child(key)
 }
 
-/// Words, time spoken, and the typing that saved, for today.
-fn today(cx: &App) -> impl IntoElement {
+/// Words, time spoken, and typing saved, switchable by time range.
+fn stats(cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    let today = cx.global::<History>().today();
+    let range = cx.global::<Config>().stats_range;
+    let totals = cx.global::<History>().totals(range);
+    let selected = StatsRange::ALL
+        .iter()
+        .position(|&r| r == range)
+        .unwrap_or(0);
+    let switcher = TabBar::new("stats-range")
+        .segmented()
+        .xsmall()
+        .w(px(300.))
+        .selected_index(selected)
+        .on_click(|&ix, _, cx| {
+            if let Some(&picked) = StatsRange::ALL.get(ix)
+                && cx.global::<Config>().stats_range != picked
+            {
+                config::update(cx, |c| c.stats_range = picked);
+            }
+        })
+        .children(
+            StatsRange::ALL
+                .into_iter()
+                .map(|r| Tab::new().flex_1().label(r.label())),
+        );
     let stat = |value: String, label: &'static str| {
         v_flex()
             .flex_1()
@@ -165,17 +188,17 @@ fn today(cx: &App) -> impl IntoElement {
                     .child(label),
             )
     };
-    h_flex().justify_center().child(
+    v_flex().items_center().gap_3().child(switcher).child(
         h_flex()
             .w(px(440.))
-            .child(stat(grouped(today.words), "words today"))
+            .child(stat(grouped(totals.words), "words"))
             .child(
-                stat(minutes(today.seconds), "spoken")
+                stat(minutes(totals.seconds), "spoken")
                     .border_x_1()
                     .border_color(theme.border),
             )
             .child(stat(
-                minutes(typing_saved(today.words, today.seconds)),
+                minutes(typing_saved(totals.words, totals.seconds)),
                 "typing saved",
             )),
     )
@@ -183,10 +206,7 @@ fn today(cx: &App) -> impl IntoElement {
 
 /// Seconds that typing `words` would have taken beyond the `spoken` seconds it took to say them.
 fn typing_saved(words: u64, spoken: f64) -> f64 {
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "a day's words are far below 2^52"
-    )]
+    #[allow(clippy::cast_precision_loss, reason = "total words are far below 2^52")]
     let typing = words as f64 / TYPED_WORDS_PER_MINUTE * 60.;
     (typing - spoken).max(0.)
 }

@@ -7,7 +7,7 @@ use gpui_kit::{App, BorrowAppContext as _, Global};
 use keytap::Key;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::history::{Retention, SaveAudio};
+use crate::history::{Retention, SaveAudio, StatsRange};
 use crate::hotkeys::Shortcut;
 use crate::keys::ApiKey;
 use crate::provider;
@@ -214,6 +214,8 @@ pub struct Config {
     pub keep_history: bool,
     pub save_audio: SaveAudio,
     pub history_retention: Retention,
+    /// Time window shown for Home's usage totals.
+    pub stats_range: StatsRange,
     pub debug_logging: bool,
     /// The current provider's key, loaded from the OS keychain and never written to the settings file.
     #[serde(skip)]
@@ -249,6 +251,7 @@ impl Default for Config {
             keep_history: true,
             save_audio: SaveAudio::default(),
             history_retention: Retention::default(),
+            stats_range: StatsRange::default(),
             debug_logging: false,
             key: None,
         }
@@ -531,14 +534,17 @@ captions_translate_to = \"ar\"
     #[test]
     fn debug_logging_defaults_false_and_round_trips() {
         assert!(!Config::default().debug_logging);
+        assert_eq!(Config::default().stats_range, super::StatsRange::Today);
 
         let legacy: Config = toml::from_str("smart = false\n").expect("parses legacy config");
         assert!(!legacy.debug_logging);
+        assert_eq!(legacy.stats_range, super::StatsRange::Today);
         assert_eq!(legacy.captions_output_device, "");
         assert_eq!(legacy.captions_output_device_name, "");
 
         let enabled = Config {
             debug_logging: true,
+            stats_range: super::StatsRange::AllTime,
             captions_output_device: "wasapi:headset-1".into(),
             captions_output_device_name: "Headphones".into(),
             ..Config::default()
@@ -546,6 +552,7 @@ captions_translate_to = \"ar\"
         let encoded = toml::to_string(&enabled).expect("serializes");
         let decoded: Config = toml::from_str(&encoded).expect("deserializes");
         assert!(decoded.debug_logging);
+        assert_eq!(decoded.stats_range, super::StatsRange::AllTime);
         assert_eq!(decoded.captions_output_device, "wasapi:headset-1");
         assert_eq!(decoded.captions_output_device_name, "Headphones");
     }
