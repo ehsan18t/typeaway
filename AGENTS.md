@@ -85,7 +85,18 @@ place. If a crate or a framework feature already does it, we use it.
   obvious items.
 - `TODO` only with a concrete reason, e.g. `// TODO(M2): Wayland portal`.
 
-## 5. Tests that earn their place
+## 5. UI copy & settings layout
+
+- **Naming:** Use standard desktop terms (1–3 words, sentence case, US English)—no conversational
+  phrases, invented labels, or jargon. Use one accurate term per concept everywhere, and keep both
+  titles and option values concise rather than sentence-like.
+- **Descriptions:** Omit on self-explanatory controls. Put non-obvious behavior, limits, or side
+  effects in a one-sentence `?` hover tooltip (never restating the title). Use inline text only
+  for dynamic selection state or instructions needed without hovering.
+- **Layout:** Keep setting rows flex-safe (`min_w_0` on labels, non-shrinking controls) so nothing
+  overflows its card at minimum window width.
+
+## 6. Tests that earn their place
 
 Write a test when a bug would be likely, costly or hard to see by hand:
 - session state machine transitions (including cancel and error paths)
@@ -97,7 +108,7 @@ Don't write tests for: trivial getters, things the compiler already guarantees, 
 behaviour that just forwards to a crate. No mocking frameworks; use a small fake (e.g. a local
 WebSocket server) when a boundary needs one. Tests live next to the code (`#[cfg(test)] mod tests`).
 
-## 6. Cargo setup
+## 7. Cargo setup
 
 Use this in `Cargo.toml` when the crate is created:
 
@@ -130,7 +141,7 @@ strip = true
 Allow a pedantic lint locally (`#[allow(clippy::...)]`) only with a short reason. Don't loosen
 the lints globally to make warnings go away.
 
-## 7. Before calling a change done
+## 8. Before calling a change done
 
 ```
 cargo fmt --all
