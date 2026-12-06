@@ -126,9 +126,9 @@ pub fn show(
         os_window::frameless(window);
         cx.new(|cx| {
             // Like any menu, it goes away when something else is clicked.
-            cx.observe_window_activation(window, |_, window, _| {
+            cx.observe_window_activation(window, |_, window, cx| {
                 if !window.is_window_active() {
-                    os_window::hide(window);
+                    os_window::hide(window, cx);
                 }
             })
             .detach();
@@ -229,14 +229,14 @@ impl TrayMenu {
                         });
                     }
                     Some(List::Translate) => {
-                        os_window::hide(window);
+                        os_window::hide(window, cx);
                         let to = (!code.is_empty()).then_some(code);
                         config::update(cx, |c| c.set_translate_to(to));
                     }
                     _ => {}
                 }
             }
-            ListEvent::Cancel => os_window::hide(window),
+            ListEvent::Cancel => os_window::hide(window, cx),
             ListEvent::Select(_) => {}
         }
     }
@@ -418,13 +418,15 @@ impl Render for TrayMenu {
         });
         div()
             .track_focus(&self.focus)
-            .on_key_down(|event: &KeyDownEvent, window, _| {
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    os_window::hide(window);
+                    os_window::hide(window, cx);
                 }
             })
             // The window's empty part counts as outside the menu.
-            .on_mouse_down(MouseButton::Left, |_, window, _| os_window::hide(window))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                os_window::hide(window, cx);
+            })
             .size_full()
             .relative()
             .text_size(px(12.))
@@ -578,7 +580,7 @@ fn closing(
     action: impl Fn(&mut App) + 'static,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     move |_, window, cx| {
-        os_window::hide(window);
+        os_window::hide(window, cx);
         action(cx);
     }
 }

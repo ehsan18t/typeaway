@@ -276,7 +276,7 @@ fn place(
 ) {
     let Some(current) = os_window::rect(window) else {
         if show {
-            os_window::show_inactive(window);
+            os_window::show_inactive(window, cx);
         }
         return;
     };
@@ -304,16 +304,16 @@ fn place(
     match (needs_move, show) {
         (true, true) => os_window::move_to_and_show_inactive(window, target_x, target_y, cx),
         (true, false) => os_window::move_to(window, target_x, target_y, cx),
-        (false, true) => os_window::show_inactive(window),
+        (false, true) => os_window::show_inactive(window, cx),
         (false, false) => {}
     }
 }
 
 /// Hides the pill; it is reused for the next dictation rather than recreated.
 pub fn hide(handle: WindowHandle<Pill>, cx: &mut App) -> bool {
-    match handle.update(cx, |pill, window, _| {
+    match handle.update(cx, |pill, window, cx| {
         pill.visible = false;
-        os_window::hide(window);
+        os_window::hide(window, cx);
     }) {
         Ok(()) => true,
         Err(err) => {

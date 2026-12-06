@@ -505,7 +505,7 @@ pub fn show(handle: WindowHandle<Captions>, state: ViewState, cx: &mut App) -> b
         if let Some((x, y, width, height)) = saved_rect(window, cx) {
             os_window::move_resize_and_show_inactive(window, x, y, width, height, cx);
         } else {
-            os_window::show_inactive(window);
+            os_window::show_inactive(window, cx);
         }
         cx.notify();
     }) {
@@ -547,7 +547,7 @@ pub fn hide(handle: WindowHandle<Captions>, cx: &mut App) -> bool {
         }
         captions.save_task = None;
         if os_window::can_hide(window) {
-            os_window::hide(window);
+            os_window::hide(window, cx);
             true
         } else {
             // Native Wayland has no client-side withdraw/unmap; close the overlay so the old

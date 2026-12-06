@@ -53,8 +53,7 @@ pub fn show(window: Option<AnyWindowHandle>, cx: &mut App) -> anyhow::Result<Any
             {
                 view.update(cx, MainView::refresh);
             }
-            os_window::show(window);
-            window.activate_window();
+            os_window::show(window, cx);
         });
         if shown.is_ok() {
             return Ok(handle);
@@ -339,7 +338,7 @@ impl MainView {
         self.recorder.update(cx, ShortcutRecorder::cancel);
         self.key_saver
             .update(cx, |saver, cx| saver.flush(Some(window), cx));
-        os_window::hide(window);
+        os_window::hide(window, cx);
         if !cx.global::<CaptionsActive>().0 {
             os_window::release_idle_memory();
         }

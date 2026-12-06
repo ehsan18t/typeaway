@@ -15,14 +15,18 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    SetActiveWindow, SetFocus, VK_MENU,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindow,
-    LWA_ALPHA, MA_NOACTIVATE, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    LWA_ALPHA, MA_NOACTIVATE, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETCURSOR, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETCURSOR, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TRANSPARENT,
 };
 
@@ -38,6 +42,13 @@ thread_local! {
     static VISIBILITY_SEQ: RefCell<Vec<(isize, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
+#[derive(Clone, Copy)]
+enum Visibility {
+    Hide,
+    Show,
+    ShowInactive,
+}
+
 /// Whether [`hide`] can actually withdraw this window on the active display backend.
 #[must_use]
 pub fn can_hide(_: &Window) -> bool {
@@ -45,13 +56,13 @@ pub fn can_hide(_: &Window) -> bool {
 }
 
 /// Hides the window and its taskbar button.
-pub fn hide(window: &Window) {
-    set(window, SW_HIDE);
+pub fn hide(window: &Window, cx: &App) {
+    set(window, Visibility::Hide, cx);
 }
 
-pub fn show(window: &Window) {
-    set(window, SW_SHOW);
-    sync_pointer(hwnd(window));
+/// Shows the window, restoring it if minimized, and brings it to the foreground.
+pub fn show(window: &Window, cx: &App) {
+    set(window, Visibility::Show, cx);
 }
 
 fn sync_pointer(handle: HWND) {
@@ -79,8 +90,8 @@ fn sync_pointer(handle: HWND) {
 }
 
 /// Shows the window without taking focus from the app the user is typing in.
-pub fn show_inactive(window: &Window) {
-    set(window, SW_SHOWNOACTIVATE);
+pub fn show_inactive(window: &Window, cx: &App) {
+    set(window, Visibility::ShowInactive, cx);
 }
 
 /// Stops Windows drawing a frame, shadow and square backdrop around the window, so a window that
@@ -179,7 +190,7 @@ pub fn move_to_and_show_inactive(window: &Window, x: i32, y: i32, cx: &App) {
     if let Some(current) = rect(window) {
         move_resize_impl(window, x, y, current.width(), current.height(), true, cx);
     } else {
-        show_inactive(window);
+        show_inactive(window, cx);
     }
 }
 
@@ -215,7 +226,7 @@ fn move_resize_impl(
     };
     let Some((_, area)) = monitor_work_area(center) else {
         if show_inactive_after {
-            show_inactive(window);
+            show_inactive(window, cx);
         }
         return;
     };
@@ -231,7 +242,7 @@ fn move_resize_impl(
     };
     if rect(window) == Some(target) {
         if show_inactive_after {
-            show_inactive(window);
+            show_inactive(window, cx);
         }
         return;
     }
@@ -337,14 +348,78 @@ pub fn is_minimized(window: &Window) -> bool {
     unsafe { IsIconic(hwnd(window)) }.as_bool()
 }
 
-fn set(window: &Window, command: SHOW_WINDOW_CMD) {
+fn set(window: &Window, target: Visibility, cx: &App) {
     let handle = hwnd(window);
-    bump_visibility_seq(handle);
-    // Async, because we're called while GPUI holds the app: a synchronous ShowWindow would run
-    // the window's message handler inside that, and GPUI would drop the messages and frames.
-    // SAFETY: the handle belongs to a live GPUI window. The return value is the previous
-    // visibility, not an error.
-    let _ = unsafe { ShowWindowAsync(handle, command) };
+    let raw = handle.0 as isize;
+    let seq = bump_visibility_seq(handle);
+    cx.foreground_executor()
+        .spawn(async move {
+            let handle = HWND(raw as *mut _);
+            // SAFETY: `raw` came from a live GPUI window and `IsWindow` confirms it still exists.
+            // Dispatching synchronous `ShowWindow` on the foreground executor avoids Win32
+            // re-entrancy while GPUI holds an `AppCell` borrow and serializes every hide, show,
+            // and move-and-show on one FIFO queue.
+            unsafe {
+                if !IsWindow(Some(handle)).as_bool() || !is_current_visibility_seq(handle, seq) {
+                    return;
+                }
+                match target {
+                    Visibility::Hide => {
+                        let _ = ShowWindow(handle, SW_HIDE);
+                    }
+                    Visibility::ShowInactive => {
+                        let _ = ShowWindow(handle, SW_SHOWNOACTIVATE);
+                    }
+                    Visibility::Show => {
+                        let command = if IsIconic(handle).as_bool() {
+                            SW_RESTORE
+                        } else {
+                            SW_SHOW
+                        };
+                        let _ = ShowWindow(handle, command);
+                        let _ = SetActiveWindow(handle);
+                        let _ = SetFocus(Some(handle));
+                        if !SetForegroundWindow(handle).as_bool() {
+                            // GPUI's `activate_window` spawns an unguarded task that can call
+                            // `ShowWindowAsync(SW_RESTORE)` after a newer `hide`, so we keep
+                            // activation under `VISIBILITY_SEQ` and mirror its Alt-tap fallback
+                            // only when Windows blocks `SetForegroundWindow` across processes.
+                            let inputs = [
+                                INPUT {
+                                    r#type: INPUT_KEYBOARD,
+                                    Anonymous: INPUT_0 {
+                                        ki: KEYBDINPUT {
+                                            wVk: VK_MENU,
+                                            dwFlags: KEYBD_EVENT_FLAGS(0),
+                                            ..Default::default()
+                                        },
+                                    },
+                                },
+                                INPUT {
+                                    r#type: INPUT_KEYBOARD,
+                                    Anonymous: INPUT_0 {
+                                        ki: KEYBDINPUT {
+                                            wVk: VK_MENU,
+                                            dwFlags: KEYEVENTF_KEYUP,
+                                            ..Default::default()
+                                        },
+                                    },
+                                },
+                            ];
+                            let _ = SendInput(
+                                &inputs,
+                                i32::try_from(size_of::<INPUT>()).expect("INPUT fits in i32"),
+                            );
+                            let _ = SetForegroundWindow(handle);
+                        }
+                    }
+                }
+            }
+            if matches!(target, Visibility::Show) {
+                sync_pointer(handle);
+            }
+        })
+        .detach();
 }
 
 fn bump_visibility_seq(handle: HWND) -> u64 {
@@ -515,4 +590,425 @@ fn hwnd(window: &Window) -> HWND {
         unreachable!("Windows windows have Win32 handles");
     };
     HWND(handle.hwnd.get() as *mut _)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::AssertUnwindSafe;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use futures_util::FutureExt as _;
+    use gpui_kit::{
+        AppContext as _, AsyncApp, Bounds, Context, IntoElement, QuitMode, Render, Window,
+        WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point, px, size,
+    };
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, SW_MINIMIZE, ShowWindow,
+    };
+
+    use super::{
+        hide, hwnd, is_minimized, move_resize_and_show_inactive, move_to_and_show_inactive,
+        place_menu_and_show, rect, show, show_inactive,
+    };
+
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    fn popup_options() -> WindowOptions {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(120.), px(120.)),
+                size(px(200.), px(48.)),
+            ))),
+            titlebar: None,
+            focus: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..WindowOptions::default()
+        }
+    }
+
+    fn normal_options() -> WindowOptions {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(140.), px(140.)),
+                size(px(320.), px(200.)),
+            ))),
+            focus: true,
+            ..WindowOptions::default()
+        }
+    }
+
+    fn is_visible(handle: HWND) -> bool {
+        // SAFETY: `handle` belongs to a live GPUI test window.
+        unsafe { IsWindowVisible(handle) }.as_bool()
+    }
+
+    fn owned_by_this_process(handle: HWND) -> bool {
+        if handle.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        // SAFETY: `handle` is non-null and `pid` is a valid out pointer.
+        unsafe { GetWindowThreadProcessId(handle, Some(&raw mut pid)) };
+        pid == std::process::id()
+    }
+
+    /// Drains queued foreground tasks and lets the Win32 message queue finish processing.
+    async fn settle(cx: &AsyncApp) {
+        cx.foreground_executor().spawn(async {}).await;
+        cx.background_executor()
+            .timer(Duration::from_millis(30))
+            .await;
+        cx.foreground_executor().spawn(async {}).await;
+    }
+
+    async fn verify_hide_then_show_ends_visible(
+        handle: WindowHandle<Blank>,
+        raw: HWND,
+        cx: &mut AsyncApp,
+    ) {
+        let initial = handle
+            .update(cx, |_, window, _| rect(window))
+            .expect("window alive")
+            .expect("window rect");
+
+        handle
+            .update(cx, |_, window, cx| {
+                hide(window, cx);
+                show_inactive(window, cx);
+            })
+            .expect("hide then show_inactive");
+        settle(cx).await;
+        assert!(
+            is_visible(raw),
+            "window should stay visible after hide -> show_inactive"
+        );
+
+        let moved_x = initial.left + 40;
+        let moved_y = initial.top + 30;
+        handle
+            .update(cx, |_, window, cx| {
+                hide(window, cx);
+                move_to_and_show_inactive(window, moved_x, moved_y, cx);
+            })
+            .expect("hide then move_to_and_show_inactive");
+        settle(cx).await;
+        assert!(
+            is_visible(raw),
+            "window should stay visible after hide -> move_to_and_show_inactive"
+        );
+        let moved = handle
+            .update(cx, |_, window, _| rect(window))
+            .expect("window alive")
+            .expect("moved rect");
+        assert_eq!((moved.left, moved.top), (moved_x, moved_y));
+
+        let resized_x = initial.left + 20;
+        let resized_y = initial.top + 20;
+        let resized_w = initial.width() + 24;
+        let resized_h = initial.height() + 12;
+        handle
+            .update(cx, |_, window, cx| {
+                hide(window, cx);
+                move_resize_and_show_inactive(
+                    window, resized_x, resized_y, resized_w, resized_h, cx,
+                );
+            })
+            .expect("hide then move_resize_and_show_inactive");
+        settle(cx).await;
+        assert!(
+            is_visible(raw),
+            "window should stay visible after hide -> move_resize_and_show_inactive"
+        );
+        let resized = handle
+            .update(cx, |_, window, _| rect(window))
+            .expect("window alive")
+            .expect("resized rect");
+        assert_eq!(
+            (resized.left, resized.top, resized.width(), resized.height()),
+            (resized_x, resized_y, resized_w, resized_h)
+        );
+
+        handle
+            .update(cx, |_, window, cx| {
+                hide(window, cx);
+                place_menu_and_show(window, size(px(200.), px(48.)), cx);
+            })
+            .expect("hide then place_menu_and_show");
+        settle(cx).await;
+        assert!(
+            is_visible(raw),
+            "window should stay visible after hide -> place_menu_and_show"
+        );
+    }
+
+    async fn verify_show_then_hide_ends_hidden(
+        handle: WindowHandle<Blank>,
+        raw: HWND,
+        cx: &mut AsyncApp,
+    ) {
+        let initial = handle
+            .update(cx, |_, window, _| rect(window))
+            .expect("window alive")
+            .expect("window rect");
+
+        handle
+            .update(cx, |_, window, cx| hide(window, cx))
+            .expect("initial hide");
+        settle(cx).await;
+        assert!(!is_visible(raw), "window should start hidden");
+
+        handle
+            .update(cx, |_, window, cx| {
+                show_inactive(window, cx);
+                hide(window, cx);
+            })
+            .expect("show_inactive then hide");
+        settle(cx).await;
+        assert!(
+            !is_visible(raw),
+            "window should stay hidden after show_inactive -> hide"
+        );
+
+        handle
+            .update(cx, |_, window, cx| {
+                move_to_and_show_inactive(window, initial.left + 50, initial.top + 40, cx);
+                hide(window, cx);
+            })
+            .expect("move_to_and_show_inactive then hide");
+        settle(cx).await;
+        assert!(
+            !is_visible(raw),
+            "window should stay hidden after move_to_and_show_inactive -> hide"
+        );
+
+        handle
+            .update(cx, |_, window, cx| {
+                move_resize_and_show_inactive(
+                    window,
+                    initial.left + 10,
+                    initial.top + 10,
+                    initial.width() + 20,
+                    initial.height() + 10,
+                    cx,
+                );
+                hide(window, cx);
+            })
+            .expect("move_resize_and_show_inactive then hide");
+        settle(cx).await;
+        assert!(
+            !is_visible(raw),
+            "window should stay hidden after move_resize_and_show_inactive -> hide"
+        );
+
+        handle
+            .update(cx, |_, window, cx| {
+                show(window, cx);
+                hide(window, cx);
+            })
+            .expect("show then hide");
+        settle(cx).await;
+        assert!(
+            !is_visible(raw),
+            "window should stay hidden after show -> hide"
+        );
+
+        handle
+            .update(cx, |_, window, cx| {
+                place_menu_and_show(window, size(px(200.), px(48.)), cx);
+                hide(window, cx);
+            })
+            .expect("place_menu_and_show then hide");
+        settle(cx).await;
+        assert!(
+            !is_visible(raw),
+            "window should stay hidden after place_menu_and_show -> hide"
+        );
+    }
+
+    async fn verify_show_reopens_and_restores_focus(
+        handle: WindowHandle<Blank>,
+        raw: HWND,
+        cx: &mut AsyncApp,
+    ) {
+        handle
+            .update(cx, |_, window, cx| hide(window, cx))
+            .expect("hide normal window");
+        settle(cx).await;
+        assert!(!is_visible(raw), "window should be hidden before reopen");
+
+        handle
+            .update(cx, |_, window, cx| show(window, cx))
+            .expect("reopen normal window");
+        settle(cx).await;
+        assert!(is_visible(raw), "show should reveal a hidden window");
+        assert!(
+            !handle
+                .update(cx, |_, window, _| is_minimized(window))
+                .expect("window alive"),
+            "reopened window should not be minimized"
+        );
+        // When the test process holds Windows foreground permission, `show` must also activate and
+        // foreground the window. In locked/background runners Windows blocks cross-process
+        // `SetForegroundWindow`, so only assert foreground/active when our process owns foreground.
+        // SAFETY: querying current foreground and thread-active windows takes no pointers.
+        let (foreground, active) = unsafe { (GetForegroundWindow(), GetActiveWindow()) };
+        if owned_by_this_process(foreground) {
+            assert_eq!(foreground, raw, "reopened window should take foreground");
+            assert_eq!(active, raw, "reopened window should be active");
+        }
+
+        // Minimize then hide (matching MainView's minimize-to-tray), then reopen via `show`.
+        // SAFETY: `raw` belongs to the live test window and we are outside any `AppCell` borrow.
+        let _ = unsafe { ShowWindow(raw, SW_MINIMIZE) };
+        handle
+            .update(cx, |_, window, cx| hide(window, cx))
+            .expect("hide minimized window");
+        settle(cx).await;
+        assert!(!is_visible(raw), "minimized window should be hidden");
+        assert!(
+            handle
+                .update(cx, |_, window, _| is_minimized(window))
+                .expect("window alive"),
+            "hidden minimized window stays iconic"
+        );
+
+        handle
+            .update(cx, |_, window, cx| show(window, cx))
+            .expect("reopen minimized hidden window");
+        settle(cx).await;
+        assert!(
+            is_visible(raw),
+            "show should reveal minimized hidden window"
+        );
+        assert!(
+            !handle
+                .update(cx, |_, window, _| is_minimized(window))
+                .expect("window alive"),
+            "show should restore a minimized window"
+        );
+
+        // Minimized + hidden `show` -> `hide` in one tick must stay hidden (no unguarded
+        // `SW_RESTORE` running after `SW_HIDE`).
+        // SAFETY: `raw` belongs to the live test window and we are outside any `AppCell` borrow.
+        let _ = unsafe { ShowWindow(raw, SW_MINIMIZE) };
+        handle
+            .update(cx, |_, window, cx| hide(window, cx))
+            .expect("hide minimized window before show -> hide");
+        settle(cx).await;
+        assert!(!is_visible(raw), "minimized window should be hidden");
+        assert!(
+            handle
+                .update(cx, |_, window, _| is_minimized(window))
+                .expect("window alive"),
+            "hidden minimized window stays iconic"
+        );
+
+        handle
+            .update(cx, |_, window, cx| {
+                show(window, cx);
+                hide(window, cx);
+            })
+            .expect("minimized-hidden show then hide");
+        settle(cx).await;
+        assert!(
+            !is_visible(raw),
+            "minimized hidden window must stay hidden after show -> hide"
+        );
+
+        handle
+            .update(cx, |_, window, cx| {
+                hide(window, cx);
+                show(window, cx);
+            })
+            .expect("hide then show");
+        settle(cx).await;
+        assert!(
+            is_visible(raw),
+            "window should stay visible after hide -> show"
+        );
+    }
+
+    /// Runs all Windows visibility-ordering checks inside a single GPUI `Application` lifecycle
+    /// (GPUI's Windows platform is process-singleton and cannot be torn down and restarted twice).
+    #[test]
+    fn visibility_ordering_and_reopen_restore_expected_state() {
+        let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let failure_out = failure.clone();
+        gpui_kit::application()
+            .with_quit_mode(QuitMode::Explicit)
+            .run(move |cx| {
+                let popup = cx
+                    .open_window(popup_options(), |_, cx| cx.new(|_| Blank))
+                    .expect("open popup test window");
+                let popup_raw = popup
+                    .update(cx, |_, window, _| hwnd(window).0 as isize)
+                    .expect("read popup HWND");
+                let normal = cx
+                    .open_window(normal_options(), |_, cx| cx.new(|_| Blank))
+                    .expect("open normal test window");
+                let normal_raw = normal
+                    .update(cx, |_, window, _| hwnd(window).0 as isize)
+                    .expect("read normal HWND");
+                cx.spawn(async move |cx| {
+                    let result = AssertUnwindSafe(async {
+                        let mut app = cx.clone();
+                        settle(&app).await;
+                        verify_hide_then_show_ends_visible(
+                            popup,
+                            HWND(popup_raw as *mut _),
+                            &mut app,
+                        )
+                        .await;
+                        verify_show_then_hide_ends_hidden(
+                            popup,
+                            HWND(popup_raw as *mut _),
+                            &mut app,
+                        )
+                        .await;
+                        verify_show_reopens_and_restores_focus(
+                            normal,
+                            HWND(normal_raw as *mut _),
+                            &mut app,
+                        )
+                        .await;
+                    })
+                    .catch_unwind()
+                    .await;
+                    if let Err(payload) = result {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_owned())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "test panicked".to_owned());
+                        *failure_out
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg);
+                    }
+                    let _ = popup.update(cx, |_, window, _| window.remove_window());
+                    let _ = normal.update(cx, |_, window, _| window.remove_window());
+                    settle(cx).await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        if let Some(msg) = failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            panic!("{msg}");
+        }
+    }
 }

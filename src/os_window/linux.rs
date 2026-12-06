@@ -22,7 +22,7 @@ pub fn can_hide(window: &Window) -> bool {
 }
 
 /// Hides the window and, for WM-managed windows, withdraws it from the taskbar.
-pub fn hide(window: &Window) {
+pub fn hide(window: &Window, _: &App) {
     let Some(xid) = xid(window) else {
         return;
     };
@@ -50,12 +50,13 @@ pub fn hide(window: &Window) {
     });
 }
 
-pub fn show(window: &Window) {
+pub fn show(window: &Window, _: &App) {
     map(window);
+    window.activate_window();
 }
 
 /// Shows the window without taking focus (`override_redirect` popups don't steal focus on map).
-pub fn show_inactive(window: &Window) {
+pub fn show_inactive(window: &Window, _: &App) {
     map(window);
 }
 
@@ -134,14 +135,14 @@ pub fn rect(_: &Window) -> Option<PhysicalRect> {
 
 pub fn move_to(_: &Window, _: i32, _: i32, _: &App) {}
 
-pub fn move_to_and_show_inactive(window: &Window, _: i32, _: i32, _: &App) {
-    show_inactive(window);
+pub fn move_to_and_show_inactive(window: &Window, _: i32, _: i32, cx: &App) {
+    show_inactive(window, cx);
 }
 
 pub fn move_resize(_: &Window, _: i32, _: i32, _: i32, _: i32, _: &App) {}
 
-pub fn move_resize_and_show_inactive(window: &Window, _: i32, _: i32, _: i32, _: i32, _: &App) {
-    show_inactive(window);
+pub fn move_resize_and_show_inactive(window: &Window, _: i32, _: i32, _: i32, _: i32, cx: &App) {
+    show_inactive(window, cx);
 }
 
 pub fn resizable(_: &Window) {}
@@ -155,6 +156,6 @@ pub fn is_minimized(_: &Window) -> bool {
 }
 
 // The tray reports no clicks on Linux, so its own menu, which this places, never opens there.
-pub fn place_menu_and_show(window: &Window, _: Size<Pixels>, _: &App) {
-    show(window);
+pub fn place_menu_and_show(window: &Window, _: Size<Pixels>, cx: &App) {
+    show(window, cx);
 }
