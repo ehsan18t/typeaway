@@ -92,7 +92,7 @@ fn search_row(search: &Entity<InputState>, cx: &App) -> impl IntoElement {
                 .tooltip("More")
                 .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, _| {
                     menu.item(
-                        PopupMenuItem::new("Clear all history…")
+                        PopupMenuItem::new("Clear all history")
                             .icon(Icon::new(Lucide::Trash))
                             .on_click(|_, window, cx| confirm_clear(window, cx)),
                     )

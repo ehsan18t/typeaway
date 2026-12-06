@@ -124,7 +124,7 @@ pub(super) fn select(
             window,
             cx,
         );
-        div().w_56().child(
+        div().w_64().child(
             Combobox::new(&combobox)
                 .with_size(field.size())
                 .disabled(field.is_disabled())
@@ -252,7 +252,7 @@ pub(super) fn translate_picker(
         window,
         cx,
     );
-    div().w_56().child(
+    div().w_64().child(
         Combobox::new(&combobox)
             .with_size(size)
             .disabled(disabled)

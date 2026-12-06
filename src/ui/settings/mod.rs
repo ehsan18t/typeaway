@@ -86,7 +86,7 @@ fn page_header() -> StyleRefinement {
 
 /// A flex-safe setting row with an optional `?` hover tooltip and optional inline note.
 /// Using `SettingItem::render` directly avoids `gpui-kit`'s stock `max_w_3_5()` label column
-/// (which lacks `min_w_0()` and overflows cards when paired with `w_56()` dropdowns at 760 px).
+/// (which lacks `min_w_0()` and overflows cards when paired with fixed-width dropdowns at 760 px).
 fn setting_row<E: IntoElement + 'static>(
     title: &'static str,
     tip: Option<(&'static str, &'static str)>,
@@ -149,7 +149,7 @@ fn help_tip(id: &'static str, tip: SharedString, cx: &App) -> impl IntoElement {
                 .px_2p5()
                 .build(window, cx)
         })
-        .child(Icon::new(Lucide::CircleQuestionMark).xsmall())
+        .child(Icon::new(Lucide::CircleQuestionMark).small())
 }
 
 fn switch_control(
@@ -700,7 +700,7 @@ fn history_page(keep_history: bool) -> SettingPage {
             |_, _, cx| {
                 Button::new("clear-history-setting")
                     .icon(Icon::new(Lucide::Trash))
-                    .label("Clear all…")
+                    .label("Clear all")
                     .outline()
                     .disabled(cx.global::<History>().is_empty())
                     .on_click(|_, window, cx| super::history::confirm_clear(window, cx))
