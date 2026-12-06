@@ -237,9 +237,10 @@ pub fn set(
 ) -> bool {
     match handle.update(cx, |pill, window, cx| {
         let was_visible = pill.visible;
-        // A new dictation, or revealing the pill mid-dictation, shouldn't start with stale bars.
-        if state == State::Listening(SharedString::default())
-            || (!was_visible && matches!(state, State::Listening(_)))
+        // A new dictation, or revealing the pill mid-dictation, shouldn't start with stale bars;
+        // clearing interim text mid-dictation keeps the live waveform running.
+        if matches!(state, State::Listening(_))
+            && (!was_visible || !matches!(pill.state, State::Listening(_)))
         {
             pill.levels = [0.; BARS];
         }
