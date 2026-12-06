@@ -32,15 +32,17 @@ use gpui_kit::{
 
 use super::MainView;
 use crate::autostart;
+use crate::choice::Choice;
 use crate::config::{
     self, CaptionsMaxDuration, Config, Formatting, LIVE_CAPTIONS_SUPPORTED, Overlay, SilenceTimeout,
 };
 use crate::history::{self, History, Retention, SaveAudio};
 use crate::logging;
-use crate::provider::{self, DEFAULT_FORMATTING_RULES};
+use crate::provider::{self, DEFAULT_FORMATTING_RULES, Model};
 use key_saver::set_provider;
 use pickers::{
-    formatting_rules_input, languages_picker, select, translate_picker, vocabulary_input,
+    formatting_rules_input, languages_picker, select, select_choices, translate_picker,
+    vocabulary_input,
 };
 use shortcuts::{HotkeyTarget, hotkey_field};
 
@@ -91,12 +93,11 @@ fn page_header() -> StyleRefinement {
 /// (which lacks `min_w_0()` and overflows cards when paired with fixed-width dropdowns at 760 px).
 fn setting_row<E: IntoElement + 'static>(
     title: &'static str,
-    tip: Option<(&'static str, &'static str)>,
+    tip: Option<(&'static str, SharedString)>,
     note: Option<SharedString>,
     layout: Axis,
     control: impl Fn(&RenderOptions, &mut Window, &mut App) -> E + 'static,
 ) -> SettingItem {
-    let tip = tip.map(|(id, text)| (id, SharedString::from(text)));
     SettingItem::render(move |options, window, cx| {
         let title_row = h_flex()
             .min_w_0()
@@ -218,6 +219,17 @@ fn captions_output_options(
     options
 }
 
+fn model_choices(models: &[Model]) -> Vec<Choice> {
+    models
+        .iter()
+        .map(|m| Choice {
+            value: m.id.into(),
+            label: m.name.into(),
+            detail: m.free_limit.map(Into::into),
+        })
+        .collect()
+}
+
 fn captions_page(
     config: &Config,
     output_devices: Option<Vec<(SharedString, SharedString)>>,
@@ -225,12 +237,12 @@ fn captions_page(
     view: WeakEntity<MainView>,
 ) -> SettingPage {
     let translating = config.captions_translate_to.is_some();
-    let translate_models: Vec<(SharedString, SharedString)> = config
-        .provider()
-        .translate_models()
-        .iter()
-        .map(|m| (m.id.into(), m.name.into()))
-        .collect();
+    let provider = config.provider();
+    let translate_models = model_choices(provider.translate_models());
+    let translate_note = provider
+        .translate_model(&config.translate_model)
+        .and_then(Model::note)
+        .map(SharedString::from);
     let output_devices = captions_output_options(config, output_devices);
     let mut main_items = Vec::new();
     if let Some(reason) = unavailable {
@@ -244,7 +256,7 @@ fn captions_page(
             "Audio output",
             Some((
                 "tip-captions-output",
-                "Follow the system default playback device, or pin a specific output.",
+                "Follow the system default playback device, or pin a specific output.".into(),
             )),
             None,
             Axis::Horizontal,
@@ -280,7 +292,8 @@ fn captions_page(
             Some((
                 "tip-translate-to",
                 "Keep Off to caption in the spoken language, or pick a target language for live \
-                 translation.",
+                 translation."
+                    .into(),
             )),
             None,
             Axis::Horizontal,
@@ -291,11 +304,13 @@ fn captions_page(
         setting_row(
             "Translation model",
             None,
-            None,
+            translate_note,
             Axis::Horizontal,
-            select(
+            select_choices(
                 "select-translate-models",
                 translate_models,
+                Some(px(360.)),
+                false,
                 |cx| {
                     let config = cx.global::<Config>();
                     config
@@ -329,7 +344,7 @@ fn captions_limits_group() -> SettingGroup {
             "Max session duration",
             Some((
                 "tip-max-duration",
-                "Automatically stops live captions after this duration.",
+                "Automatically stops live captions after this duration.".into(),
             )),
             None,
             Axis::Horizontal,
@@ -350,7 +365,7 @@ fn captions_limits_group() -> SettingGroup {
             "Silence timeout",
             Some((
                 "tip-silence-timeout",
-                "Automatically stops live captions after continuous silence.",
+                "Automatically stops live captions after continuous silence.".into(),
             )),
             None,
             Axis::Horizontal,
@@ -380,11 +395,7 @@ fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
         .iter()
         .map(|p| (p.id().into(), p.name().into()))
         .collect();
-    let models = provider
-        .models()
-        .iter()
-        .map(|m| (m.id.into(), m.name.into()))
-        .collect();
+    let models = model_choices(provider.models());
     let provider_saver = key_saver.clone();
     let model_note = provider.model(&config.model).note().map(SharedString::from);
     let service = [
@@ -405,9 +416,11 @@ fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
             None,
             model_note,
             Axis::Horizontal,
-            select(
+            select_choices(
                 "select-models",
                 models,
+                Some(px(360.)),
+                false,
                 |cx| {
                     let config = cx.global::<Config>();
                     config.provider().model(&config.model).id.into()
@@ -440,7 +453,8 @@ fn recognition_group(config: &Config) -> SettingGroup {
         "Smart formatting",
         Some((
             "tip-smart-formatting",
-            "Auto uses built-in cleanup. Custom formats verbatim speech with your own rules.",
+            "Auto uses built-in cleanup. Custom formats verbatim speech with your own rules."
+                .into(),
         )),
         None,
         Axis::Horizontal,
@@ -461,12 +475,24 @@ fn recognition_group(config: &Config) -> SettingGroup {
         ),
     )];
     if config.formatting == Formatting::Custom {
+        let rules_tip = match config.provider().format_model_for(&config.model) {
+            Some(formatter) => match formatter.free_limit {
+                Some(limit) => format!(
+                    "Runs a separate {} pass after verbatim transcription (free tier: {limit}; \
+                     falls back to verbatim if limited). Does not affect Auto.",
+                    formatter.name
+                ),
+                None => format!(
+                    "Runs a separate {} pass after verbatim transcription (falls back to verbatim \
+                     if unavailable). Does not affect Auto.",
+                    formatter.name
+                ),
+            },
+            None => "Applied directly by the selected model. Does not affect Auto.".into(),
+        };
         items.push(setting_row(
             "Formatting rules",
-            Some((
-                "tip-formatting-rules",
-                "Instructions for cleaning up dictated text. Does not affect Auto.",
-            )),
+            Some(("tip-formatting-rules", rules_tip.into())),
             None,
             Axis::Vertical,
             formatting_rules_input,
@@ -478,7 +504,8 @@ fn recognition_group(config: &Config) -> SettingGroup {
             Some((
                 "tip-dictation-languages",
                 "Auto-detect supports 85+ languages, including mixed speech. Pick specific \
-                 languages only to bias dictation.",
+                 languages only to bias dictation."
+                    .into(),
             )),
             None,
             Axis::Vertical,
@@ -490,7 +517,7 @@ fn recognition_group(config: &Config) -> SettingGroup {
             "Custom vocabulary",
             Some((
                 "tip-custom-vocabulary",
-                "Comma-separated names, acronyms, and terms to recognize.",
+                "Comma-separated names, acronyms, and terms to recognize.".into(),
             )),
             None,
             Axis::Vertical,
@@ -509,7 +536,7 @@ fn input_page(
             "Push to talk",
             Some((
                 "tip-push-to-talk",
-                "Hold to dictate, release to paste at your cursor.",
+                "Hold to dictate, release to paste at your cursor.".into(),
             )),
             None,
             Axis::Horizontal,
@@ -519,7 +546,7 @@ fn input_page(
             "Toggle dictation",
             Some((
                 "tip-toggle-dictation",
-                "Press once to start dictating, press again to stop. Esc cancels.",
+                "Press once to start dictating, press again to stop. Esc cancels.".into(),
             )),
             None,
             Axis::Horizontal,
@@ -601,7 +628,7 @@ fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) ->
             ),
             setting_row(
                 "Dictation overlay",
-                Some(("tip-dictation-overlay", overlay_tip)),
+                Some(("tip-dictation-overlay", overlay_tip.into())),
                 None,
                 Axis::Horizontal,
                 select(
@@ -657,7 +684,7 @@ fn history_page(keep_history: bool) -> SettingPage {
             "Save history",
             Some((
                 "tip-save-history",
-                "Stores dictation and live caption transcripts locally on this device.",
+                "Stores dictation and live caption transcripts locally on this device.".into(),
             )),
             None,
             Axis::Horizontal,
@@ -673,7 +700,8 @@ fn history_page(keep_history: bool) -> SettingPage {
             Some((
                 "tip-save-recordings",
                 "Keeps dictation audio as WAV files so failed or past entries can be \
-                 re-transcribed.",
+                 re-transcribed."
+                    .into(),
             )),
             None,
             Axis::Horizontal,
@@ -693,7 +721,7 @@ fn history_page(keep_history: bool) -> SettingPage {
             "Retention",
             Some((
                 "tip-retention",
-                "Automatically deletes history entries and recordings older than this.",
+                "Automatically deletes history entries and recordings older than this.".into(),
             )),
             None,
             Axis::Horizontal,
@@ -725,7 +753,7 @@ fn history_page(keep_history: bool) -> SettingPage {
             "Clear history",
             Some((
                 "tip-clear-history",
-                "Deletes all saved transcripts and recordings. Usage totals are kept.",
+                "Deletes all saved transcripts and recordings. Usage totals are kept.".into(),
             )),
             None,
             Axis::Horizontal,
@@ -759,7 +787,8 @@ fn diagnostics_group() -> SettingGroup {
             Some((
                 "tip-debug-logging",
                 "Writes extra diagnostic detail to log files. Never logs API keys, audio, or \
-                 transcripts.",
+                 transcripts."
+                    .into(),
             )),
             None,
             Axis::Horizontal,

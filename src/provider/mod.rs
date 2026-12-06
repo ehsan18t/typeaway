@@ -80,6 +80,11 @@ pub trait Provider: Sync {
     fn translate_models(&self) -> &'static [Model] {
         &[]
     }
+    /// Secondary model used to apply `Formatting::Custom` rules for `model_id`, if any.
+    /// Returns `None` when `model_id` applies custom rules directly in its own prompt.
+    fn format_model_for(&self, _model_id: &str) -> Option<&'static Model> {
+        None
+    }
     /// Asks the provider whether it accepts `key`, without sending any audio.
     fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Error>>;
     /// Streams `audio` until its sender is dropped and returns the final transcript.
@@ -135,12 +140,19 @@ pub struct Model {
     pub name: &'static str,
     /// Streams text while the user speaks; otherwise the whole recording is sent at the end.
     pub live: bool,
+    /// Approximate free-tier rate limits shown in model pickers and tooltips.
+    pub free_limit: Option<&'static str>,
 }
 
 impl Model {
-    /// What sets the model apart, shown on hover where it's picked.
-    pub fn note(&self) -> Option<&'static str> {
-        self.live.then_some("Streams words as you speak.")
+    /// Summary shown under Settings' model picker and on hover in Home's footer.
+    pub fn note(&self) -> Option<String> {
+        match (self.live, self.free_limit) {
+            (true, Some(limit)) => Some(format!("Streams as you speak · Free tier: {limit}")),
+            (true, None) => Some("Streams words as you speak.".into()),
+            (false, Some(limit)) => Some(format!("Free tier: {limit}")),
+            (false, None) => None,
+        }
     }
 }
 

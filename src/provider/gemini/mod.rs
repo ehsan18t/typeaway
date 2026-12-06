@@ -34,19 +34,60 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The first is the default: it transcribes the whole recording once the user stops. A 7 s clip
 /// took about 5 s with Transcribe and 4 s with Flash-Lite, but 45-50 s with the Flash models even
-/// at their lowest thinking level (free tier, 2026-12-04), hence their labels.
+/// at their lowest thinking level (free tier, 2026-12-04), hence their labels. Free-tier limits
+/// reflect Google AI Studio's rate-limit dashboard on 2026-12-06.
 static MODELS: &[Model] = &[
-    model("gemini-3.5-transcribe", "Gemini 3.5 Transcribe", false),
-    model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", false),
-    model("gemini-3.6-flash", "Gemini 3.6 Flash (slow)", false),
-    model("gemini-3.8-flash", "Gemini 3.8 Flash (slow)", false),
-    model(LIVE_MODEL, "Gemini 3.5 Transcribe Live", true),
+    model(
+        "gemini-3.5-transcribe",
+        "Gemini 3.5 Transcribe",
+        false,
+        Some("3 RPM · 25/day"),
+    ),
+    model(
+        "gemini-3.5-flash-lite",
+        "Gemini 3.5 Flash-Lite",
+        false,
+        Some("15 RPM · 500/day"),
+    ),
+    model(
+        "gemini-3.6-flash",
+        "Gemini 3.6 Flash (slow)",
+        false,
+        Some("5 RPM · 20/day"),
+    ),
+    model(
+        "gemini-3.8-flash",
+        "Gemini 3.8 Flash (slow)",
+        false,
+        Some("5 RPM · 20/day"),
+    ),
+    model(
+        LIVE_MODEL,
+        "Gemini 3.5 Transcribe Live",
+        true,
+        Some("Unlimited · 20K TPM"),
+    ),
 ];
 
-static TRANSLATE_MODELS: &[Model] = &[model(TRANSLATE_MODEL, "Gemini 4 Live Translate", true)];
+static TRANSLATE_MODELS: &[Model] = &[model(
+    TRANSLATE_MODEL,
+    "Gemini 4 Live Translate",
+    true,
+    Some("Unlimited · 20K TPM"),
+)];
 
-const fn model(id: &'static str, name: &'static str, live: bool) -> Model {
-    Model { id, name, live }
+const fn model(
+    id: &'static str,
+    name: &'static str,
+    live: bool,
+    free_limit: Option<&'static str>,
+) -> Model {
+    Model {
+        id,
+        name,
+        live,
+        free_limit,
+    }
 }
 
 pub struct Gemini;
@@ -78,6 +119,12 @@ impl Provider for Gemini {
 
     fn translate_models(&self) -> &'static [Model] {
         TRANSLATE_MODELS
+    }
+
+    fn format_model_for(&self, model_id: &str) -> Option<&'static Model> {
+        let id = (self as &dyn Provider).model(model_id).id;
+        (id == LIVE_MODEL || id == TRANSCRIBE_MODEL)
+            .then(|| (self as &dyn Provider).model(batch::FORMAT_MODEL))
     }
 
     fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Error>> {
@@ -334,5 +381,30 @@ mod test_support {
             Some("Formatting skipped · Used verbatim (empty response)")
         );
         handle.await.expect("server");
+    }
+
+    #[test]
+    fn format_model_and_limits_come_from_model_table() {
+        let gemini: &dyn crate::provider::Provider = &super::Gemini;
+        // Default empty id resolves to TRANSCRIBE_MODEL and uses Flash-Lite for Custom formatting.
+        let fmt_default = gemini.format_model_for("").expect("default uses formatter");
+        assert_eq!(fmt_default.id, "gemini-3.5-flash-lite");
+        assert_eq!(fmt_default.free_limit, Some("15 RPM · 500/day"));
+        assert_eq!(
+            gemini.format_model_for(super::LIVE_MODEL).map(|m| m.id),
+            Some("gemini-3.5-flash-lite")
+        );
+        // General batch models apply rules in their own prompt and don't use a secondary formatter.
+        assert!(gemini.format_model_for("gemini-3.5-flash-lite").is_none());
+        assert!(gemini.format_model_for("gemini-3.8-flash").is_none());
+
+        assert_eq!(
+            gemini.model(super::LIVE_MODEL).note().as_deref(),
+            Some("Streams as you speak · Free tier: Unlimited · 20K TPM")
+        );
+        assert_eq!(
+            gemini.model("gemini-3.8-flash").note().as_deref(),
+            Some("Free tier: 5 RPM · 20/day")
+        );
     }
 }

@@ -12,7 +12,7 @@ use gpui_kit::{
     Subscription, Task, Window, div, px,
 };
 
-use crate::choice::{Choice, choices, language_values, recent_first, resolve_language_selection};
+use crate::choice::{Choice, language_values, recent_first, resolve_language_selection};
 use crate::config::{self, Config};
 use crate::languages;
 use crate::provider::DEFAULT_FORMATTING_RULES;
@@ -113,13 +113,34 @@ pub(super) fn select(
     current: impl Fn(&App) -> SharedString + 'static,
     set: impl Fn(SharedString, &mut App) + Clone + 'static,
 ) -> impl Fn(&RenderOptions, &mut Window, &mut App) -> gpui_kit::Div + 'static {
+    let items = options
+        .into_iter()
+        .map(|(value, label)| Choice {
+            value,
+            label,
+            detail: None,
+        })
+        .collect();
+    select_choices(key, items, None, true, current, set)
+}
+
+/// A select box backed by explicit [`Choice`] rows (supporting secondary detail text and wider
+/// dropdown menus).
+pub(super) fn select_choices(
+    key: &'static str,
+    options: Vec<Choice>,
+    menu_width: Option<gpui_kit::Pixels>,
+    highlight_matches: bool,
+    current: impl Fn(&App) -> SharedString + 'static,
+    set: impl Fn(SharedString, &mut App) + Clone + 'static,
+) -> impl Fn(&RenderOptions, &mut Window, &mut App) -> gpui_kit::Div + 'static {
     move |field, window, cx| {
         let set = set.clone();
         let combobox = picker(
             key,
             false,
             (options.clone(), current(cx)),
-            |(options, current)| (SearchableVec::new(choices(options)), vec![current.clone()]),
+            |(options, current)| (SearchableVec::new(options.clone()), vec![current.clone()]),
             move |next, cx| {
                 if let Some(value) = next.first() {
                     set(value.clone(), cx);
@@ -134,9 +155,10 @@ pub(super) fn select(
                 .with_size(field.size())
                 .disabled(field.is_disabled())
                 .cleanable(false)
+                .when_some(menu_width, Combobox::menu_width)
                 .menu_max_h(px(260.))
                 .search_placeholder("Search…")
-                .highlight_matches(true),
+                .highlight_matches(highlight_matches),
         )
     }
 }

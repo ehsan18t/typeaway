@@ -558,7 +558,9 @@ impl TrayMenu {
                             cx,
                         )
                         .when_some(model.note(), |this, note| {
-                            this.tooltip(move |window, cx| Tooltip::new(note).build(window, cx))
+                            this.tooltip(move |window, cx| {
+                                Tooltip::new(note.clone()).build(window, cx)
+                            })
                         })
                         .on_click(closing(move |cx| {
                             config::update(cx, |c| c.model = id.into());

@@ -312,12 +312,32 @@ pub(super) fn footer(view: &WeakEntity<MainView>, state: &MainView, cx: &App) ->
                             let current = provider.model(&config.model).id;
                             provider.models().iter().fold(menu, |menu, model| {
                                 let id = model.id;
+                                let name = model.name;
+                                let limit = model.free_limit;
                                 menu.item(
-                                    PopupMenuItem::new(model.name)
-                                        .checked(id == current)
-                                        .on_click(move |_, _, cx| {
+                                    PopupMenuItem::element(move |_, cx| {
+                                        h_flex()
+                                            .flex_1()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_4()
+                                            .child(name)
+                                            .when_some(limit, |this, limit| {
+                                                this.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(limit),
+                                                )
+                                            })
+                                    })
+                                    .accessibility_label(name)
+                                    .checked(id == current)
+                                    .on_click(
+                                        move |_, _, cx| {
                                             config::update(cx, |c| c.model = id.into());
-                                        }),
+                                        },
+                                    ),
                                 )
                             })
                         },

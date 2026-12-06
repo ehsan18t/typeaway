@@ -1,15 +1,18 @@
 //! The options of a select box or list, found by name or code.
 
-use gpui_kit::SharedString;
 use gpui_kit::component::searchable_list::{SearchableGroup, SearchableListItem};
+use gpui_kit::component::{ActiveTheme as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{App, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div};
 
 use crate::languages;
 
-/// An option: the value saved, and the label shown.
+/// An option: the value saved, the label shown, and an optional muted detail (e.g. rate limit).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Choice {
     pub value: SharedString,
     pub label: SharedString,
+    pub detail: Option<SharedString>,
 }
 
 impl SearchableListItem for Choice {
@@ -17,6 +20,23 @@ impl SearchableListItem for Choice {
 
     fn title(&self) -> SharedString {
         self.label.clone()
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        h_flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(div().min_w_0().truncate().child(self.label.clone()))
+            .when_some(self.detail.clone(), |this, detail| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(detail),
+                )
+            })
     }
 
     fn value(&self) -> &Self::Value {
@@ -36,6 +56,7 @@ pub fn choices(options: &[(SharedString, SharedString)]) -> Vec<Choice> {
         .map(|(value, label)| Choice {
             value: value.clone(),
             label: label.clone(),
+            detail: None,
         })
         .collect()
 }
