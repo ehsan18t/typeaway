@@ -93,11 +93,32 @@ impl Model {
 pub type OnInterim = Box<dyn Fn(String) + Send + Sync>;
 pub type OnCaptionUpdate = Box<dyn Fn(CaptionUpdate) + Send + Sync>;
 
+/// How a provider cleans up dictated text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Formatting {
+    /// Verbatim: keep every word as spoken.
+    Off,
+    /// Built-in smart cleanup (e.g. Gemini `SMART` mode).
+    Auto,
+    /// Transcribe verbatim and apply the user's non-empty formatting rules.
+    Custom(String),
+}
+
+impl Formatting {
+    /// Static tag for structured logs; never includes user rules.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Custom(_) => "custom",
+        }
+    }
+}
+
 pub struct Request {
     pub key: ApiKey,
     pub model: &'static str,
-    /// Clean up filler words and format the text, where the provider supports it.
-    pub smart: bool,
+    pub formatting: Formatting,
     pub languages: Vec<String>,
     pub vocabulary: Vec<String>,
 }
@@ -234,7 +255,7 @@ mod tests {
     use futures_util::future::BoxFuture;
     use tokio::sync::mpsc::{self, UnboundedReceiver};
 
-    use super::{Error, KeySource, Model, OnInterim, Provider, Request, transcribe};
+    use super::{Error, Formatting, KeySource, Model, OnInterim, Provider, Request, transcribe};
     use crate::audio::Chunk;
     use crate::keys::ApiKey;
 
@@ -291,7 +312,7 @@ mod tests {
         Request {
             key: ApiKey::new(String::new()),
             model: "",
-            smart: false,
+            formatting: Formatting::Off,
             languages: Vec::new(),
             vocabulary: Vec::new(),
         }

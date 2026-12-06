@@ -33,13 +33,16 @@ use gpui_kit::{
 use super::MainView;
 use crate::autostart;
 use crate::config::{
-    self, CaptionsMaxDuration, Config, LIVE_CAPTIONS_SUPPORTED, Overlay, SilenceTimeout,
+    self, CaptionsMaxDuration, Config, DEFAULT_FORMATTING_RULES, Formatting,
+    LIVE_CAPTIONS_SUPPORTED, Overlay, SilenceTimeout,
 };
 use crate::history::{self, History, Retention, SaveAudio};
 use crate::logging;
 use crate::provider;
 use key_saver::set_provider;
-use pickers::{languages_picker, select, translate_picker, vocabulary_input};
+use pickers::{
+    formatting_rules_input, languages_picker, select, translate_picker, vocabulary_input,
+};
 use shortcuts::{HotkeyTarget, hotkey_field};
 
 pub(super) struct Props {
@@ -426,46 +429,76 @@ fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
         .group(heading("Service", None))
         .group(SettingGroup::new().items(service))
         .group(heading("Recognition", None))
-        .group(SettingGroup::new().items([
-            setting_row(
-                "Smart formatting",
-                Some((
-                    "tip-smart-formatting",
-                    "Removes filler words, applies self-corrections, and adds punctuation.",
-                )),
-                None,
-                Axis::Horizontal,
-                switch_control(
-                    "switch-smart-formatting",
-                    "Smart formatting",
-                    |cx| cx.global::<Config>().smart,
-                    |on, cx| config::update(cx, |c| c.smart = on),
-                ),
-            ),
-            setting_row(
-                "Dictation languages",
-                Some((
-                    "tip-dictation-languages",
-                    "Auto-detect supports 85+ languages, including mixed speech. Pick specific \
-                         languages only to bias dictation.",
-                )),
-                None,
-                Axis::Vertical,
-                |options, window, cx| {
-                    languages_picker(options.size(), options.is_disabled(), window, cx)
-                },
-            ),
-            setting_row(
-                "Custom vocabulary",
-                Some((
-                    "tip-custom-vocabulary",
-                    "Comma-separated names, acronyms, and terms to recognize.",
-                )),
-                None,
-                Axis::Vertical,
-                vocabulary_input,
-            ),
-        ]))
+        .group(recognition_group(config))
+}
+
+fn recognition_group(config: &Config) -> SettingGroup {
+    let formatting: Vec<(SharedString, SharedString)> = Formatting::ALL
+        .iter()
+        .map(|f| (f.label().into(), f.label().into()))
+        .collect();
+    let mut items = vec![setting_row(
+        "Smart formatting",
+        Some((
+            "tip-smart-formatting",
+            "Auto uses built-in cleanup. Custom formats verbatim speech with your own rules.",
+        )),
+        None,
+        Axis::Horizontal,
+        select(
+            "select-formatting",
+            formatting,
+            |cx| cx.global::<Config>().formatting.label().into(),
+            |value, cx| {
+                if let Some(&next) = Formatting::ALL.iter().find(|f| value == f.label()) {
+                    config::update(cx, |c| {
+                        c.formatting = next;
+                        if next == Formatting::Custom && c.formatting_rules.trim().is_empty() {
+                            c.formatting_rules = DEFAULT_FORMATTING_RULES.into();
+                        }
+                    });
+                }
+            },
+        ),
+    )];
+    if config.formatting == Formatting::Custom {
+        items.push(setting_row(
+            "Formatting rules",
+            Some((
+                "tip-formatting-rules",
+                "Applied after verbatim transcription. Leave blank to keep verbatim text.",
+            )),
+            None,
+            Axis::Vertical,
+            formatting_rules_input,
+        ));
+    }
+    items.extend([
+        setting_row(
+            "Dictation languages",
+            Some((
+                "tip-dictation-languages",
+                "Auto-detect supports 85+ languages, including mixed speech. Pick specific \
+                 languages only to bias dictation.",
+            )),
+            None,
+            Axis::Vertical,
+            |options, window, cx| {
+                languages_picker(options.size(), options.is_disabled(), window, cx)
+            },
+        ),
+        setting_row(
+            "Custom vocabulary",
+            Some((
+                "tip-custom-vocabulary",
+                "Comma-separated names, acronyms, and terms to recognize.",
+            )),
+            None,
+            Axis::Vertical,
+            vocabulary_input,
+        ),
+    ]);
+    SettingGroup::new().items(items)
 }
 
 fn input_page(

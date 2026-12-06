@@ -19,8 +19,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use super::{
-    CaptionAudio, CaptionRequest, Error, KeySource, Model, OnCaptionUpdate, OnInterim, Provider,
-    Request,
+    CaptionAudio, CaptionRequest, Error, Formatting, KeySource, Model, OnCaptionUpdate, OnInterim,
+    Provider, Request,
 };
 use crate::audio::Chunk;
 use crate::keys::ApiKey;
@@ -91,11 +91,19 @@ impl Provider for Gemini {
         on_interim: OnInterim,
     ) -> BoxFuture<'static, Result<String, Error>> {
         async move {
-            if request.model == LIVE_MODEL {
-                live::run(&request, audio, &on_interim).await
+            let text = if request.model == LIVE_MODEL {
+                live::run(&request, audio, &on_interim).await?
             } else {
-                batch::transcribe(&request, audio).await
+                batch::transcribe(&request, audio).await?
+            };
+            if (request.model == LIVE_MODEL || request.model == TRANSCRIBE_MODEL)
+                && let Formatting::Custom(rules) = &request.formatting
+                && !text.trim().is_empty()
+            {
+                return batch::format_transcript(&request.key, &text, rules, &request.vocabulary)
+                    .await;
             }
+            Ok(text)
         }
         .boxed()
     }
@@ -112,8 +120,12 @@ impl Provider for Gemini {
 
 /// The dedicated transcription models take these settings as config; general models get a prompt.
 fn transcription_config(request: &Request) -> Value {
+    let mode = match request.formatting {
+        Formatting::Auto => "SMART",
+        Formatting::Off | Formatting::Custom(_) => "VERBATIM",
+    };
     json!({
-        "mode": if request.smart { "SMART" } else { "VERBATIM" },
+        "mode": mode,
         "languageCodes": request.languages,
         "customVocabulary": request.vocabulary,
     })
@@ -148,7 +160,7 @@ mod test_support {
     use tokio::sync::mpsc;
 
     use crate::keys::ApiKey;
-    use crate::provider::Request;
+    use crate::provider::{Formatting, Request};
 
     pub(super) const END: &str =
         r#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"1s"}}"#;
@@ -165,12 +177,12 @@ mod test_support {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
-    pub(super) fn test_request(model: &'static str, key: &str, smart: bool) -> Request {
+    pub(super) fn test_request(model: &'static str, key: &str, formatting: Formatting) -> Request {
         install_crypto_provider();
         Request {
             key: ApiKey::new(key.into()),
             model,
-            smart,
+            formatting,
             languages: Vec::new(),
             vocabulary: Vec::new(),
         }

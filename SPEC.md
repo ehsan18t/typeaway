@@ -104,9 +104,12 @@ doesn't work on Linux), **Slint / iced** (no advantage here over gpui-kit's comp
 | Translate-to-type & translated live captions | `gemini-4-live-translate` | Live API, WebSocket | Stable, released 2026-12-02. Speech-to-speech across 70+ languages (including Arabic, Bengali, English) with automatic source detection and code-switching support. Config goes in `setup.generationConfig.translationConfig` (`targetLanguageCode`, `echoTargetLanguage: true`) alongside `outputAudioTranscription: {}`. `outputTranscription` arrives as incremental text chunks (we discard `modelTurn` audio). |
 
 Features we get from the API instead of building them:
-- **Cleanup:** `inputAudioTranscription.mode = "SMART"` removes filler words and false starts,
-  handles self-corrections, and formats punctuation, numbers, dates and lists. The default is
-  `VERBATIM`.
+- **Cleanup:** Dictation smart formatting supports **Off** (`VERBATIM`), **Auto** (`SMART` on
+  dedicated transcribe models, or the immutable built-in formatting rules on general batch models —
+  unaffected by any Custom edits), and **Custom** (editable copy seeded from the built-in rules:
+  dedicated transcribe models run in `VERBATIM` followed by a fast text-only
+  `gemini-3.5-flash-lite` pass with `systemInstruction` guardrails; general batch models apply the
+  custom rules directly in their prompt).
 - **Custom vocabulary:** `customVocabulary`, up to 1,000 terms (best around 100).
 - **Languages:** `languageCodes` accepts one or more BCP-47 codes (e.g. `["bn-BD", "en-US"]` for
   mixed-language / code-switching speech), or empty (`[]`) for automatic detection across 85+

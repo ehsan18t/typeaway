@@ -219,7 +219,7 @@ impl Controller {
             kind = ?Job::Dictation,
             provider = provider.id(),
             model = request.model,
-            smart = request.smart,
+            formatting = request.formatting.tag(),
             vocab_count = request.vocabulary.len(),
             has_target = target.is_some(),
             "job started"
@@ -290,7 +290,7 @@ impl Controller {
             kind = ?job,
             provider = provider.id(),
             model = request.model,
-            smart = request.smart,
+            formatting = request.formatting.tag(),
             vocab_count = request.vocabulary.len(),
             has_target = false,
             "job started"
@@ -328,7 +328,7 @@ impl Controller {
         let request = provider::Request {
             key,
             model: provider.model(&config.model).id,
-            smart: config.smart,
+            formatting: config.dictation_formatting(),
             languages: config.languages.clone(),
             vocabulary: config.vocabulary(),
         };

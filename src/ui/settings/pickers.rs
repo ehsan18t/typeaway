@@ -1,15 +1,17 @@
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableVec};
 use gpui_kit::component::setting::RenderOptions;
+use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Entity, Focusable as _, ParentElement as _, SharedString, Styled as _,
     Subscription, Window, div, px,
 };
 
 use crate::choice::{Choice, choices, language_values, recent_first, resolve_language_selection};
-use crate::config::{self, Config};
+use crate::config::{self, Config, DEFAULT_FORMATTING_RULES};
 use crate::languages;
 
 struct Picker<T, D: SearchableListDelegate<Item = Choice> + 'static> {
@@ -180,6 +182,75 @@ pub(super) fn vocabulary_input(
         .disabled(options.is_disabled())
         .with_size(options.size())
         .w_full()
+}
+
+struct SyncedTextarea {
+    input: Entity<TextareaState>,
+    _subscription: Subscription,
+}
+
+/// Full-width multi-line text area synced with `Config::formatting_rules`, with a quiet reset
+/// action whenever the user's copy differs from the built-in default.
+pub(super) fn formatting_rules_input(
+    options: &RenderOptions,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Div {
+    let value: SharedString = cx.global::<Config>().formatting_rules.clone().into();
+    let modified = value.as_ref() != DEFAULT_FORMATTING_RULES;
+    let state = window.use_keyed_state("speech-formatting-rules", cx, {
+        let value = value.clone();
+        |window, cx| {
+            let input = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(6, 12)
+                    .placeholder("Describe how to clean up and format transcripts")
+                    .default_value(value)
+            });
+            let subscription = cx.subscribe(&input, |_, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let next = input.read(cx).value();
+                    config::update(cx, |c| c.formatting_rules = next.into());
+                }
+            });
+            SyncedTextarea {
+                input,
+                _subscription: subscription,
+            }
+        }
+    });
+    state.update(cx, |synced, cx| {
+        if synced.input.read(cx).value() != value {
+            synced.input.update(cx, |input, cx| {
+                input.set_value(value.clone(), window, cx);
+            });
+        }
+    });
+    let textarea = Textarea::new(&state.read(cx).input)
+        .aria_label("Formatting rules")
+        .disabled(options.is_disabled())
+        .with_size(options.size())
+        .w_full();
+    v_flex()
+        .w_full()
+        .gap_1p5()
+        .child(textarea)
+        .when(modified, |this| {
+            this.child(
+                h_flex().justify_end().child(
+                    Button::new("reset-formatting-rules")
+                        .label("Reset to default")
+                        .ghost()
+                        .xsmall()
+                        .disabled(options.is_disabled())
+                        .on_click(|_, _, cx| {
+                            config::update(cx, |c| {
+                                c.formatting_rules = DEFAULT_FORMATTING_RULES.into();
+                            });
+                        }),
+                ),
+            )
+        })
 }
 
 pub(super) fn languages_picker(

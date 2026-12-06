@@ -28,6 +28,68 @@ pub enum Error {
     Serialize(#[from] toml::ser::Error),
 }
 
+/// Built-in smart formatting rules. Immutable: always used by general batch models in `Auto` mode
+/// and copied into `Config::formatting_rules` as a starting template when first switching to
+/// `Custom`.
+pub const DEFAULT_FORMATTING_RULES: &str = r#"Rewrite spoken dictation into the clean, natural message the speaker would have typed by hand.
+
+CORE REWRITE RULES
+1. Keep 100% of the substance and tone: preserve every requirement, detail, edge case, reason, condition, number, name, hedge ("I think", "probably", "not sure"), question, and the speaker's natural voice (whether casual or formal). Never formalize into corporate or robotic language.
+2. Cut spoken noise and scaffolding: remove fillers (um, uh, like, you know, I mean, basically, actually, right?), stutters, false starts, and empty verbal framing ("the thing is", "here's the thing", "and stuff like that", "and things like that", "so yeah, that's about it", "you know what I'm trying to say"). Drop trailing "Okay, so" or "Yeah, so" noise unless it carries meaning ("Okay, let's do it", "No, don't touch that").
+3. Fix grammar errors: fix subject-verb agreement, tense and modal slips, question word order, missing articles and prepositions, awkward verb patterns, and uncountable plurals while keeping the speaker's natural tone.
+4. Tighten and deduplicate: when the speaker thinks out loud and repeats the same point in slightly different words, merge it into one clear, crisp statement that keeps every distinct detail. Rewrite clunky spoken sentences into natural, idiomatic typed prose without changing meaning or adding ideas.
+5. Resolve self-corrections cleanly: whenever the speaker backtracks ("sorry, I mean...", "not X, I mean Y", "X, no, Y", "two, actually three", "scratch that"), delete the discarded phrase and the correction words, keeping only what they intended.
+6. Multilingual speech: if the speaker mixes languages, keep words in the languages spoken without translating them.
+
+FORMATTING AND OUTPUT HYGIENE
+- Plain ASCII punctuation: use regular hyphen "-", straight quotes "'" and '"', and normal spaces. Avoid em dashes, en dashes, semicolons, and curly quotes; split clauses with periods, commas, parentheses, or colons instead.
+- Normal paragraphs: group related sentences into regular paragraphs rather than putting every sentence on a new line. Start a new paragraph only on a clear topic shift.
+- Lists: use a flat markdown list ("1." when ordered or counted, "-" otherwise) when the speaker enumerates ("first... second...", "three things") or gives 3 or more separate items in a row. Keep lead-in text above and closing text below as prose, without inventing bold labels or headings.
+- Minimal Markdown: use only list markers, plus backticks for explicit filenames, CLI flags, or commands (or when dictated). No bold, italics, headings, or tables unless requested.
+- Numbers: use digits for counts, quantities, sizes, percentages, ports, versions, and durations (5 minutes, 3 items, 10%, $5, port 3000). Keep natural idioms as words ("one by one", "first").
+- Spoken formatting commands ("new paragraph", "as a list", "in backticks", "comma", "question mark") become their effect and the command words disappear.
+
+EXAMPLES
+
+<example>
+Spoken: yeah that's fine but i would suggest you to not start with it i would suggest you to create a detailed plan about what we want to do i want to review it you don't have to like add the code changes and stuff like that because doing that is basically you know like doing the changes itself but that's not what i'm looking for i want a pretty detailed plan but not exactly the code level you can add code chunk if needed only if needed not something mandatory yeah we don't need that but the plan should be like all the business rules and things like that why we're even trying to do it what's the point stuff like that
+Output:
+That's fine, but don't start implementing yet. Create a detailed plan of what we want to do so I can review it first. Keep it out of the code level since adding code changes is basically doing the work itself. Only include code snippets if strictly necessary, and skip anything we can infer while coding. Cover all the business rules, goals, and why we're doing this.
+</example>
+
+<example>
+Spoken: okay so there are two type of okay not exactly two i'd say maybe three things first one is update the header logo not exactly logo i mean the button second is check the dialog that is getting cropped and third remove the backup branches from the repo can you fix all of these
+Output:
+There are 3 things to handle:
+1. Update the header button.
+2. Check the dialog that is getting cropped.
+3. Remove the backup branches from the repo.
+
+Can you fix all of these?
+</example>"#;
+
+/// How Typeaway cleans up dictated text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Formatting {
+    Off,
+    #[default]
+    Auto,
+    Custom,
+}
+
+impl Formatting {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Auto, Self::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Auto => "Auto",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
 /// What the overlay shows while the user speaks. It hides once they stop; errors show either way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -182,7 +244,9 @@ pub struct Config {
     pub toggle_keys: Shortcut,
     #[serde(with = "optional_shortcut", skip_serializing_if = "skip_captions_keys")]
     pub captions_keys: Option<Shortcut>,
-    pub smart: bool,
+    pub formatting: Formatting,
+    /// User-written rules applied when `formatting` is `Formatting::Custom`.
+    pub formatting_rules: String,
     /// BCP-47 language codes, or empty for automatic detection.
     pub languages: Vec<String>,
     /// Comma-separated terms Gemini should recognise.
@@ -232,7 +296,8 @@ impl Default for Config {
             toggle_keys: Shortcut::new([Key::ControlLeft, Key::AltLeft, Key::J])
                 .expect("Ctrl+Alt+J is a valid shortcut"),
             captions_keys: default_captions_keys(),
-            smart: true,
+            formatting: Formatting::default(),
+            formatting_rules: String::new(),
             languages: Vec::new(),
             vocabulary: String::new(),
             captions_translate_to: None,
@@ -296,6 +361,13 @@ impl Config {
                 "languages".into(),
                 toml::Value::Array(vec![toml::Value::String(code)]),
             );
+        }
+        // Migrate the legacy boolean `smart` key only when `formatting` is absent.
+        if !table.contains_key("formatting")
+            && let Some(smart) = table.remove("smart").and_then(|v| v.as_bool())
+        {
+            let value = if smart { "auto" } else { "off" };
+            table.insert("formatting".into(), toml::Value::String(value.into()));
         }
         let mut config: Self = table.try_into()?;
         config.captions_keys = if LIVE_CAPTIONS_SUPPORTED {
@@ -381,6 +453,22 @@ impl Config {
 
     pub fn provider(&self) -> &'static dyn provider::Provider {
         provider::find(&self.provider)
+    }
+
+    /// Resolves the formatting mode passed to providers, treating blank custom rules as verbatim.
+    pub fn dictation_formatting(&self) -> provider::Formatting {
+        match self.formatting {
+            Formatting::Off => provider::Formatting::Off,
+            Formatting::Auto => provider::Formatting::Auto,
+            Formatting::Custom => {
+                let rules = self.formatting_rules.trim();
+                if rules.is_empty() {
+                    provider::Formatting::Off
+                } else {
+                    provider::Formatting::Custom(rules.to_owned())
+                }
+            }
+        }
     }
 
     pub fn vocabulary(&self) -> Vec<String> {
@@ -470,14 +558,14 @@ captions_translate_to = \"ar\"
         let dir = test_dir("atomic-save");
         let path = dir.join("config.toml");
         let first = Config {
-            smart: false,
+            formatting: super::Formatting::Off,
             languages: vec!["en-US".into(), "bn-BD".into()],
             ..Config::default()
         };
         first.save_to(&path).expect("first save");
         assert!(!path.with_added_extension("tmp").exists());
         let loaded = Config::load_from(&path).expect("loads saved");
-        assert!(!loaded.smart);
+        assert_eq!(loaded.formatting, super::Formatting::Off);
         assert_eq!(loaded.languages, ["en-US", "bn-BD"]);
 
         let second = Config {
@@ -536,7 +624,8 @@ captions_translate_to = \"ar\"
         assert!(!Config::default().debug_logging);
         assert_eq!(Config::default().stats_range, super::StatsRange::Today);
 
-        let legacy: Config = toml::from_str("smart = false\n").expect("parses legacy config");
+        let legacy = Config::parse("smart = false\n").expect("parses legacy config");
+        assert_eq!(legacy.formatting, super::Formatting::Off);
         assert!(!legacy.debug_logging);
         assert_eq!(legacy.stats_range, super::StatsRange::Today);
         assert_eq!(legacy.captions_output_device, "");
@@ -573,11 +662,58 @@ captions_translate_to = \"ar\"
         // Legacy configs with removed free-tier keys still load cleanly.
         let legacy = Config::parse("free_tier = true\ncaptions_free_tier_acknowledged = true\n")
             .expect("ignores removed free-tier keys");
-        assert!(legacy.smart);
+        assert_eq!(legacy.formatting, super::Formatting::Auto);
 
         // An upgraded config whose dictation toggle already uses Ctrl+Alt+K must not break dictation.
         let clashing = Config::parse("toggle_keys = [\"ControlLeft\", \"AltLeft\", \"K\"]\n")
             .expect("loads clashing upgrade");
         assert_eq!(clashing.captions_keys, None);
+    }
+
+    #[test]
+    fn legacy_smart_migrates_and_custom_rules_resolve() {
+        let off = Config::parse("smart = false\n").expect("parses smart=false");
+        assert_eq!(off.formatting, super::Formatting::Off);
+
+        let auto = Config::parse("smart = true\n").expect("parses smart=true");
+        assert_eq!(auto.formatting, super::Formatting::Auto);
+
+        // Explicit `formatting` wins over a stale `smart` key.
+        let explicit = Config::parse(
+            "formatting = \"custom\"\nformatting_rules = \" Keep it literal. \"\nsmart = false\n",
+        )
+        .expect("parses explicit formatting");
+        assert_eq!(explicit.formatting, super::Formatting::Custom);
+        assert_eq!(
+            explicit.dictation_formatting(),
+            crate::provider::Formatting::Custom("Keep it literal.".into())
+        );
+
+        // Switching back to Auto ignores saved custom rules without erasing them.
+        let switched_to_auto = Config {
+            formatting: super::Formatting::Auto,
+            ..explicit
+        };
+        assert_eq!(
+            switched_to_auto.dictation_formatting(),
+            crate::provider::Formatting::Auto
+        );
+        assert_eq!(switched_to_auto.formatting_rules, " Keep it literal. ");
+
+        // Blank custom rules fall back to verbatim rather than sending an empty rule pass.
+        let blank = Config {
+            formatting: super::Formatting::Custom,
+            formatting_rules: "   \n ".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            blank.dictation_formatting(),
+            crate::provider::Formatting::Off
+        );
+
+        let encoded = toml::to_string(&switched_to_auto).expect("serializes");
+        assert!(encoded.contains("formatting = \"auto\""));
+        assert!(encoded.contains("formatting_rules = \" Keep it literal. \""));
+        assert!(!encoded.contains("\nsmart ="));
     }
 }

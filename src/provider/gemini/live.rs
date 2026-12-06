@@ -6,7 +6,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::ws::{self, ActivityKind, ServerMessage, connect_socket, receive, send, send_audio};
 use super::{SETUP_TIMEOUT, elapsed_ms, transcription_config};
 use crate::audio::{self, Chunk};
-use crate::provider::{Error, Request};
+use crate::provider::{Error, Formatting, Request};
 
 const ACTIVITY_END_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -64,7 +64,7 @@ async fn run_at(
     speech.push(&first);
     send_audio(&mut socket, &first, "stream").await?;
 
-    let mut transcript = Transcript::new(request.smart);
+    let mut transcript = Transcript::new(matches!(request.formatting, Formatting::Auto));
     loop {
         tokio::select! {
             chunk = audio.recv() => match chunk {
@@ -204,7 +204,7 @@ mod tests {
     };
     use super::super::ws::ServerMessage;
     use super::{Transcript, run_at};
-    use crate::provider::Error;
+    use crate::provider::{Error, Formatting};
 
     const INTERIM: &str = r#"{"serverContent":{"interimInputTranscription":{"text":"Hel"}}}"#;
 
@@ -396,7 +396,7 @@ mod tests {
         let interims_cb = Arc::clone(&interims);
         let text = run_at(
             &format!("ws://{addr}/ws"),
-            &test_request(LIVE_MODEL, "secret-live-key", true),
+            &test_request(LIVE_MODEL, "secret-live-key", Formatting::Auto),
             audio_channel(vec![vec![1, 2, 3, 4]]),
             &move |s| interims_cb.lock().expect("lock").push(s),
             Duration::from_secs(2),
@@ -417,7 +417,7 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let text = run_at(
             &format!("ws://{addr}/ws"),
-            &test_request(LIVE_MODEL, "secret", true),
+            &test_request(LIVE_MODEL, "secret", Formatting::Auto),
             audio_channel(vec![vec![]]),
             &|_| {},
             Duration::from_secs(1),
@@ -437,7 +437,7 @@ mod tests {
     async fn live_invalid_header_key_returns_auth_rejected() {
         let err = run_at(
             "ws://127.0.0.1:1/ws",
-            &test_request(LIVE_MODEL, "bad\nkey", true),
+            &test_request(LIVE_MODEL, "bad\nkey", Formatting::Auto),
             audio_channel(vec![vec![1, 2]]),
             &|_| {},
             Duration::from_secs(1),
@@ -468,7 +468,7 @@ mod tests {
 
         let err = run_at(
             &format!("ws://{addr}/ws"),
-            &test_request(LIVE_MODEL, "secret", true),
+            &test_request(LIVE_MODEL, "secret", Formatting::Auto),
             audio_channel(vec![vec![1, 2]]),
             &|_| {},
             Duration::from_millis(50),
@@ -502,7 +502,7 @@ mod tests {
             });
             let err = run_at(
                 &format!("ws://{addr}/ws"),
-                &test_request(LIVE_MODEL, "secret", true),
+                &test_request(LIVE_MODEL, "secret", Formatting::Auto),
                 audio_channel(vec![vec![1, 2]]),
                 &|_| {},
                 Duration::from_secs(1),
@@ -555,7 +555,7 @@ mod tests {
         let ws_url = http_url.replacen("http://", "ws://", 1);
         let err = run_at(
             &ws_url,
-            &test_request(LIVE_MODEL, "secret", true),
+            &test_request(LIVE_MODEL, "secret", Formatting::Auto),
             audio_channel(vec![vec![1, 2]]),
             &|_| {},
             Duration::from_secs(1),
@@ -572,7 +572,7 @@ mod tests {
         let ws_url = http_url.replacen("http://", "ws://", 1);
         let err = run_at(
             &ws_url,
-            &test_request(LIVE_MODEL, "secret", true),
+            &test_request(LIVE_MODEL, "secret", Formatting::Auto),
             audio_channel(vec![vec![1, 2]]),
             &|_| {},
             Duration::from_secs(1),
@@ -583,5 +583,58 @@ mod tests {
             matches!(err, Error::Refused(ref msg) if msg.contains("Bad model")),
             "got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn live_custom_formatting_streams_verbatim_segments() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let setup_msg = ws.next().await.expect("setup").expect("msg");
+            let setup: serde_json::Value =
+                serde_json::from_str(setup_msg.to_text().expect("text")).expect("json");
+            assert_eq!(
+                setup
+                    .pointer("/setup/inputAudioTranscription/mode")
+                    .and_then(serde_json::Value::as_str),
+                Some("VERBATIM")
+            );
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.into()))
+                .await
+                .expect("setupComplete");
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg.to_text().is_ok_and(|t| t.contains("activityEnd")) {
+                    break;
+                }
+            }
+            ws.send(Message::Text(final_text("um hello ").into()))
+                .await
+                .expect("seg 1");
+            ws.send(Message::Text(final_text("world").into()))
+                .await
+                .expect("seg 2");
+            ws.send(Message::Text(END.into())).await.expect("end");
+            ws.close(None).await.ok();
+        });
+
+        let text = run_at(
+            &format!("ws://{addr}"),
+            &test_request(
+                LIVE_MODEL,
+                "secret",
+                Formatting::Custom("Remove fillers.".into()),
+            ),
+            audio_channel(vec![vec![1, 2]]),
+            &|_| {},
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("live custom verbatim");
+        assert_eq!(text, "um hello world");
+        server.await.expect("server");
     }
 }
