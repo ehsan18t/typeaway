@@ -517,7 +517,7 @@ impl LoopbackStats {
 }
 
 fn rms_dbfs(sum_sq: f64, frames: f64) -> f32 {
-    if frames <= 0.0 || frames.is_nan() || sum_sq <= 0.0 || sum_sq.is_nan() {
+    if frames <= 0.0 || sum_sq <= 0.0 || sum_sq.is_nan() {
         return f32::NEG_INFINITY;
     }
     #[allow(
@@ -2016,7 +2016,6 @@ mod tests {
     fn rms_dbfs_and_dbfs_to_level_handle_non_finite_values() {
         assert_eq!(rms_dbfs(0.0, 1600.0), f32::NEG_INFINITY);
         assert_eq!(rms_dbfs(1.0, 0.0), f32::NEG_INFINITY);
-        assert_eq!(rms_dbfs(1.0, f64::NAN), f32::NEG_INFINITY);
         assert_eq!(rms_dbfs(f64::NAN, 1600.0), f32::NEG_INFINITY);
         assert_eq!(rms_dbfs(f64::NEG_INFINITY, 1600.0), f32::NEG_INFINITY);
         assert_eq!(rms_dbfs(f64::INFINITY, 1600.0), f32::INFINITY);

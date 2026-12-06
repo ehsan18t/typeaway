@@ -379,18 +379,19 @@ impl TranscribeEvidence {
     fn on_final(
         &mut self,
         now: tokio::time::Instant,
+        ended_at: tokio::time::Instant,
         delta: &[String],
         current_interim: &str,
     ) -> Option<FinalAcceptance> {
-        if self.has_live_ended(now) && self.has_any_current_activity(now) {
+        if self.has_live_ended(ended_at) && self.has_any_current_activity(now) {
             if current_interim.is_empty() {
-                self.consume_ended(now, delta);
+                self.consume_ended(ended_at, delta);
                 return Some(FinalAcceptance::PreserveInterim);
             }
             let current_tokens = normalized_tokens(current_interim);
             if let Some(last_token) = delta.last()
                 && !current_tokens.iter().any(|tok| tok == last_token)
-                && let Some(matched) = self.last_matching_live_ended_tail(now, last_token)
+                && let Some(matched) = self.last_matching_live_ended_tail(ended_at, last_token)
                 && self.ended_explains_current_overlap(matched, delta, &current_tokens)
             {
                 self.ended.drain(..=matched);
@@ -411,8 +412,8 @@ impl TranscribeEvidence {
             self.ended.clear();
             return Some(FinalAcceptance::ClearInterim);
         }
-        if self.has_live_ended(now) {
-            self.consume_ended(now, delta);
+        if self.has_live_ended(ended_at) {
+            self.consume_ended(ended_at, delta);
             return Some(FinalAcceptance::ClearInterim);
         }
         None
@@ -649,8 +650,8 @@ impl CaptionState {
         metrics: &mut DeliveryStats,
         on_update: &impl Fn(CaptionUpdate),
     ) -> MessageBoundary {
-        // Keep drafts that were live at `drain_start` intact until drain finishes, while still
-        // checking evidence expiry against `now`.
+        // Keep ended utterances that were live at `drain_start` eligible for both delayed finals
+        // and fallback draft commits until drain finishes.
         self.apply_inner(message, now, drain_start, metrics, on_update)
     }
 
@@ -669,7 +670,7 @@ impl CaptionState {
         &mut self,
         message: ServerMessage,
         now: tokio::time::Instant,
-        prune_at: tokio::time::Instant,
+        ended_at: tokio::time::Instant,
         metrics: &mut DeliveryStats,
         on_update: &impl Fn(CaptionUpdate),
     ) -> MessageBoundary {
@@ -680,7 +681,7 @@ impl CaptionState {
         let mut boundary = MessageBoundary::None;
         match &mut self.mode {
             StreamMode::Transcribe(ev) => {
-                ev.prune_ended(prune_at);
+                ev.prune_ended(ended_at);
                 if message
                     .voice_activity
                     .as_ref()
@@ -700,12 +701,12 @@ impl CaptionState {
                     if let Some(segment) = content.input_transcription
                         && !segment.text.trim().is_empty()
                     {
-                        let delta = if ev.has_live_ended(now) {
+                        let delta = if ev.has_live_ended(ended_at) {
                             delta_tokens(&self.socket_final, &segment.text)
                         } else {
                             Vec::new()
                         };
-                        match ev.on_final(now, &delta, &self.interim) {
+                        match ev.on_final(now, ended_at, &delta, &self.interim) {
                             Some(FinalAcceptance::ClearInterim) => {
                                 metrics.final_events += 1;
                                 self.socket_final = segment.text;
@@ -5064,6 +5065,57 @@ mod tests {
             updates.lock().expect("lock").last(),
             Some(&CaptionUpdate::Live {
                 committed: "Final translation.".into(),
+                interim: String::new(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn captions_transcribe_drain_accepts_final_for_ended_utterance_live_at_drain_start() {
+        use super::{CaptionState, DeliveryStats};
+        use crate::provider::gemini::ws::ServerMessage;
+
+        let mut state = CaptionState::new(&CaptionMode::Transcribe {
+            languages: Vec::new(),
+            vocabulary: Vec::new(),
+        });
+        let mut metrics = DeliveryStats::default();
+        let emitted = Mutex::new(Vec::new());
+        let t0 = tokio::time::Instant::now();
+
+        let interim: ServerMessage = serde_json::from_str(
+            r#"{"serverContent":{"interimInputTranscription":{"text":"draft words"}}}"#,
+        )
+        .expect("valid interim");
+        state.apply_at(interim, t0, &mut metrics, &|u| {
+            emitted.lock().expect("lock").push(u);
+        });
+        let end: ServerMessage = serde_json::from_str(END).expect("valid end");
+        state.apply_at(end, t0, &mut metrics, &|u| {
+            emitted.lock().expect("lock").push(u);
+        });
+
+        // Drain starts at t0 + 1.5 s (while the 2 s ended window is live), and Gemini's corrected
+        // final arrives at t0 + 2.2 s (past t0 + 2 s, still within the 1 s drain window).
+        let drain_start = t0 + Duration::from_millis(1_500);
+        let msg_now = t0 + Duration::from_millis(2_200);
+        state.prune_ended(drain_start);
+        let final_msg: ServerMessage =
+            serde_json::from_str(&final_text("Corrected words.")).expect("valid final");
+        state.apply_draining(final_msg, msg_now, drain_start, &mut metrics, &|u| {
+            emitted.lock().expect("lock").push(u);
+        });
+        state.commit_interim_at(drain_start, &|u| {
+            emitted.lock().expect("lock").push(u);
+        });
+
+        assert_eq!(metrics.final_events, 1);
+        assert_eq!(metrics.discarded_finals, 0);
+        assert_eq!(state.socket_final, "Corrected words.");
+        assert_eq!(
+            emitted.lock().expect("lock").last(),
+            Some(&CaptionUpdate::Live {
+                committed: "Corrected words.".into(),
                 interim: String::new(),
             })
         );

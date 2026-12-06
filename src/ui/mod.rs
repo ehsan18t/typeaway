@@ -140,7 +140,9 @@ struct MainView {
     /// Tracks `Config::microphone` so unrelated config edits don't re-enumerate devices.
     last_microphone: String,
     /// `(id, name)` playback outputs, refreshed off the UI thread when opening Settings/Captions.
-    output_devices: Vec<(SharedString, SharedString)>,
+    /// `None` until the initial background scan finishes so a pinned device isn't briefly shown as
+    /// disconnected.
+    output_devices: Option<Vec<(SharedString, SharedString)>>,
     /// Actionable message when the captions capture backend (e.g. `PipeWire` on Linux) is absent.
     captions_unavailable: Option<SharedString>,
     /// Tracks `Config::captions_output_device` so unrelated config edits don't re-enumerate outputs.
@@ -237,7 +239,7 @@ impl MainView {
             search,
             microphones: list_microphones(),
             last_microphone: cx.global::<Config>().microphone.clone(),
-            output_devices: vec![(SharedString::default(), "Follow system default".into())],
+            output_devices: None,
             captions_unavailable: None,
             last_output_device: cx.global::<Config>().captions_output_device.clone(),
             output_devices_task: None,
@@ -272,7 +274,7 @@ impl MainView {
         self.output_devices_task = Some(cx.spawn(async move |this, cx| {
             if let Ok((devices, unavailable)) = scan.await {
                 let _ = this.update(cx, |main, cx| {
-                    main.output_devices = devices;
+                    main.output_devices = Some(devices);
                     main.captions_unavailable = unavailable;
                     main.output_devices_task = None;
                     cx.notify();
@@ -304,10 +306,11 @@ impl MainView {
         if let Some(out) = out_changed {
             self.last_output_device = out;
             if !self.last_output_device.is_empty()
-                && !self
-                    .output_devices
-                    .iter()
-                    .any(|(id, _)| id.as_ref() == self.last_output_device.as_str())
+                && self.output_devices.as_ref().is_none_or(|devices| {
+                    !devices
+                        .iter()
+                        .any(|(id, _)| id.as_ref() == self.last_output_device.as_str())
+                })
             {
                 self.refresh_output_devices(cx);
             }
@@ -329,6 +332,7 @@ impl MainView {
 
     pub(super) fn output_device_name(&self, id: &str) -> Option<&str> {
         self.output_devices
+            .as_deref()?
             .iter()
             .find(|(dev_id, _)| dev_id.as_ref() == id)
             .map(|(_, name)| name.as_ref())

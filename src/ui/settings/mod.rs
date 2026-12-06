@@ -41,7 +41,7 @@ use shortcuts::{HotkeyTarget, hotkey_field};
 pub(super) struct Props {
     pub(super) view: WeakEntity<MainView>,
     pub(super) microphones: Vec<(SharedString, SharedString)>,
-    pub(super) output_devices: Vec<(SharedString, SharedString)>,
+    pub(super) output_devices: Option<Vec<(SharedString, SharedString)>>,
     pub(super) captions_unavailable: Option<SharedString>,
     pub(super) autostart: bool,
     pub(super) recorder: Entity<ShortcutRecorder>,
@@ -102,7 +102,7 @@ fn pages(props: Props, cx: &App) -> Vec<SettingPage> {
 
 fn captions_page(
     config: &Config,
-    mut output_devices: Vec<(SharedString, SharedString)>,
+    output_devices: Option<Vec<(SharedString, SharedString)>>,
     unavailable: Option<SharedString>,
     view: WeakEntity<MainView>,
 ) -> SettingPage {
@@ -113,19 +113,23 @@ fn captions_page(
         .iter()
         .map(|m| (m.id.into(), m.name.into()))
         .collect();
+    let loaded = output_devices.is_some();
+    let mut output_devices = output_devices
+        .unwrap_or_else(|| vec![(SharedString::default(), "Follow system default".into())]);
     if !config.captions_output_device.is_empty()
         && !output_devices
             .iter()
             .any(|(id, _)| id.as_ref() == config.captions_output_device.as_str())
     {
-        let label = if config.captions_output_device_name.trim().is_empty() {
-            "Selected output device (disconnected)".into()
+        let base = if config.captions_output_device_name.trim().is_empty() {
+            "Selected output device"
         } else {
-            format!(
-                "{} (disconnected)",
-                config.captions_output_device_name.trim()
-            )
-            .into()
+            config.captions_output_device_name.trim()
+        };
+        let label = if loaded {
+            format!("{base} (disconnected)").into()
+        } else {
+            base.to_owned().into()
         };
         output_devices.push((config.captions_output_device.clone().into(), label));
     }
