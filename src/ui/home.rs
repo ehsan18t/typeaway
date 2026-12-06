@@ -7,7 +7,6 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::spring;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
@@ -37,28 +36,24 @@ pub(super) fn render(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    let usage = stats(window, cx);
+    let toggle = theme_toggle(window, cx);
     let history = cx.global::<History>();
     v_flex()
         .relative()
         .gap_8()
         .child(hero(cx))
-        .child(stats(cx))
+        .child(usage)
         .when_some(waiting(history, state), |this, entry| {
             this.child(banner(entry, view.clone(), cx))
         })
         .child(recent(view, state, cx))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .right_0()
-                .child(theme_toggle(window, cx)),
-        )
+        .child(div().absolute().top_0().right_0().child(toggle))
         .into_any_element()
 }
 
 /// Animated sun/moon pill toggle for quick light/dark switching from Home.
-fn theme_toggle(window: &mut Window, cx: &mut App) -> impl IntoElement {
+fn theme_toggle(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
     // Every dimension is a multiple of 4 so 100%, 125%, 150%, and 200% DPI all land on exact
     // integer pixels with zero top/bottom rounding drift.
     const TRACK_W: f32 = 56.;
@@ -279,31 +274,11 @@ pub(super) fn keycap(key: String, down: bool, cx: &App) -> impl IntoElement {
 }
 
 /// Words, time spoken, and typing saved, switchable by time range.
-fn stats(cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
+fn stats(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
     let range = cx.global::<Config>().stats_range;
     let totals = cx.global::<History>().totals(range);
-    let selected = StatsRange::ALL
-        .iter()
-        .position(|&r| r == range)
-        .unwrap_or(0);
-    let switcher = TabBar::new("stats-range")
-        .segmented()
-        .xsmall()
-        .w(px(300.))
-        .selected_index(selected)
-        .on_click(|&ix, _, cx| {
-            if let Some(&picked) = StatsRange::ALL.get(ix)
-                && cx.global::<Config>().stats_range != picked
-            {
-                config::update(cx, |c| c.stats_range = picked);
-            }
-        })
-        .children(
-            StatsRange::ALL
-                .into_iter()
-                .map(|r| Tab::new().flex_1().label(r.label())),
-        );
+    let switcher = range_switcher(range, window, cx);
+    let theme = cx.theme();
     let stat = |value: String, label: &'static str| {
         v_flex()
             .flex_1()
@@ -330,6 +305,101 @@ fn stats(cx: &App) -> impl IntoElement {
                 "typing saved",
             )),
     )
+}
+
+/// Custom segmented pill switcher for `StatsRange`. `gpui-kit`'s stock `TabBar::segmented()`
+/// hardcodes its active pill to `theme.background`, which looks sunken darker than its track in
+/// dark mode; drawing the 4-slot pill directly keeps the active segment elevated in both themes
+/// and aligns every dimension to the 4 px DPI grid.
+fn range_switcher(
+    selected: StatsRange,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
+    const TAB_W: f32 = 72.;
+    const TAB_H: f32 = 24.;
+    const INSET: f32 = 4.;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "StatsRange has four fixed variants"
+    )]
+    const TRACK_W: f32 = TAB_W * StatsRange::ALL.len() as f32 + INSET * 2.;
+    const TRACK_H: f32 = TAB_H + INSET * 2.;
+
+    let selected_ix = StatsRange::ALL
+        .iter()
+        .position(|&r| r == selected)
+        .unwrap_or(0);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "selected_ix is at most StatsRange::ALL.len() - 1 (3)"
+    )]
+    let target = selected_ix as f32;
+    let policy = cx.theme().motion_tokens().spring_move.with_epsilon(0.002);
+    let active_pos = spring("home-stats-range", target, policy, window, cx);
+
+    let theme = cx.theme();
+    let (track_bg, pill_bg) = if theme.is_dark() {
+        (theme.muted, theme.secondary_active)
+    } else {
+        (theme.secondary, theme.popover)
+    };
+    let active_fg = theme.foreground;
+    let muted_fg = theme.muted_foreground;
+
+    div()
+        .w(px(TRACK_W))
+        .h(px(TRACK_H))
+        .p(px(INSET))
+        .rounded_full()
+        .bg(track_bg)
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(active_pos * TAB_W))
+                        .w(px(TAB_W))
+                        .h(px(TAB_H))
+                        .rounded_full()
+                        .bg(pill_bg),
+                )
+                .child(
+                    h_flex()
+                        .relative()
+                        .size_full()
+                        .children(StatsRange::ALL.into_iter().map(|range| {
+                            let is_active = range == selected;
+                            div()
+                                .id(range.label())
+                                .w(px(TAB_W))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .text_xs()
+                                .cursor_pointer()
+                                .map(|this| {
+                                    if is_active {
+                                        this.font_medium().text_color(active_fg)
+                                    } else {
+                                        this.text_color(muted_fg)
+                                            .hover(move |s| s.text_color(active_fg))
+                                    }
+                                })
+                                .on_click(move |_, _, cx| {
+                                    if cx.global::<Config>().stats_range != range {
+                                        config::update(cx, |c| c.stats_range = range);
+                                    }
+                                })
+                                .child(range.label())
+                        })),
+                ),
+        )
 }
 
 /// Seconds that typing `words` would have taken beyond the `spoken` seconds it took to say them.
