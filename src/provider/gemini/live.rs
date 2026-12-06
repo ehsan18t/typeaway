@@ -154,12 +154,14 @@ impl Transcript {
                 } else {
                     self.text.push_str(&segment.text);
                 }
-                if streaming
-                    && !showed_interim
-                    && (!self.cumulative || self.heard)
-                    && !self.text.trim().is_empty()
-                {
-                    on_interim(self.text.clone());
+                if streaming && !showed_interim && (!self.cumulative || self.heard) {
+                    if self.text.trim().is_empty() {
+                        if self.cumulative {
+                            on_interim(String::new());
+                        }
+                    } else {
+                        on_interim(self.text.clone());
+                    }
                 }
             }
         }
@@ -260,6 +262,56 @@ mod tests {
         apply(&mut t, &final_text("scratch"));
         apply(&mut t, r#"{"serverContent":{"inputTranscription":{}}}"#);
         assert_eq!(t.into_text(false), "");
+    }
+
+    #[test]
+    fn cleared_smart_transcript_clears_pill_during_streaming() {
+        let seen = Mutex::new(Vec::new());
+        let push = |text: String| seen.lock().expect("lock").push(text);
+        let parse = |raw: &str| serde_json::from_str::<ServerMessage>(raw).expect("valid");
+
+        // Silence withdrawal before any speech must not touch the pill.
+        let mut t = Transcript::new(true);
+        t.apply(
+            parse(r#"{"serverContent":{"inputTranscription":{}}}"#),
+            true,
+            &push,
+        );
+        assert!(seen.lock().expect("lock").is_empty());
+
+        // Withdrawing previously shown cumulative SMART text clears the pill immediately.
+        t.apply(parse(INTERIM), true, &push);
+        t.apply(parse(&final_text("scratch")), true, &push);
+        t.apply(
+            parse(r#"{"serverContent":{"inputTranscription":{}}}"#),
+            true,
+            &push,
+        );
+        assert_eq!(
+            seen.lock().expect("lock").as_slice(),
+            ["Hel", "scratch", ""]
+        );
+
+        // Whitespace-only SMART withdrawal directly after interim also clears the pill.
+        seen.lock().expect("lock").clear();
+        let mut direct = Transcript::new(true);
+        direct.apply(parse(INTERIM), true, &push);
+        direct.apply(
+            parse(r#"{"serverContent":{"inputTranscription":{"text":"   "}}}"#),
+            true,
+            &push,
+        );
+        assert_eq!(seen.lock().expect("lock").as_slice(), ["Hel", ""]);
+
+        // Empty VERBATIM segments do not emit synthetic empty clears.
+        seen.lock().expect("lock").clear();
+        let mut verbatim = Transcript::new(false);
+        verbatim.apply(
+            parse(r#"{"serverContent":{"inputTranscription":{}}}"#),
+            true,
+            &push,
+        );
+        assert!(seen.lock().expect("lock").is_empty());
     }
 
     #[test]
