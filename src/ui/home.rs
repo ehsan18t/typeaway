@@ -15,16 +15,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled,
-    Transformation, WeakEntity, Window, div, pulsating_between, px, radians, size, svg,
+    Transformation, WeakEntity, Window, div, linear_color_stop, linear_gradient, pulsating_between,
+    px, radians, size, svg,
 };
 
 use super::history::{Dated, banner, grouped, list, minutes, row, waiting};
 use super::segmented::{pill_shell, segmented};
-use super::theme::{accent_swatches, dark_palette_swatches, sync_theme};
+use super::theme::{accent_swatches, palette_swatches, sync_theme};
 use super::{MainView, Screen, list_microphones};
 use crate::WAVE_LARGE;
 use crate::app::Activity;
-use crate::config::{self, Config, DarkPalette, ThemePreference};
+use crate::config::{self, Config, Palette, ThemePreference};
 use crate::history::{EntryKind, History, StatsRange};
 
 /// How many dictations Home lists.
@@ -55,22 +56,22 @@ pub(super) fn render(
                 .right_0()
                 .items_center()
                 .gap_2()
-                .child(appearance_picker(cx))
+                .child(appearance_picker())
                 .child(toggle),
         )
         .into_any_element()
 }
 
-/// Compact palette trigger next to the theme toggle for quick dark palette and accent switching.
-fn appearance_picker(cx: &App) -> impl IntoElement {
+/// Compact palette trigger next to the theme toggle for quick palette and accent switching.
+fn appearance_picker() -> impl IntoElement {
     Popover::new("home-appearance")
         .anchor(Anchor::TopRight)
         .trigger(
             Button::new("home-appearance-trigger")
-                .icon(Icon::new(Lucide::Palette).size_4())
+                .icon(IconName::Palette)
                 .ghost()
                 .rounded(px(16.))
-                .text_color(cx.theme().muted_foreground)
+                .accessibility_label("Appearance")
                 .tooltip("Appearance"),
         )
         .content(|_, _, cx| appearance_popover(cx))
@@ -78,18 +79,67 @@ fn appearance_picker(cx: &App) -> impl IntoElement {
 
 fn appearance_popover(cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let current_palette = cx.global::<Config>().dark_palette;
+    let dark = theme.is_dark();
+    let current_palette = cx.global::<Config>().palette;
     let fg = theme.popover_foreground;
     let muted = theme.muted_foreground;
     let hover_bg = theme.list_hover;
     let primary = theme.primary;
     let border = theme.border;
+    let swatch_ring = theme.foreground.opacity(0.16);
 
     v_flex()
         .w(px(200.))
         .gap_3()
         .child(
             v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(muted)
+                        .child("Palette"),
+                )
+                .children(Palette::ALL.into_iter().enumerate().map(|(ix, palette)| {
+                    let selected = palette == current_palette;
+                    let (a, b) = palette_swatches(palette, dark);
+                    h_flex()
+                        .id(("home-palette", ix))
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(fg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(move |_, window, cx| {
+                            if !selected {
+                                config::update(cx, |c| c.set_palette(palette));
+                                sync_theme(Some(window), cx);
+                            }
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(palette_swatch(a, b, swatch_ring))
+                                .child(palette.label()),
+                        )
+                        .when(selected, |this| {
+                            this.child(Icon::new(IconName::Check).size_4().text_color(primary))
+                        })
+                })),
+        )
+        .child(div().h(px(1.)).w_full().bg(border))
+        .child(
+            v_flex()
+                .px_2()
                 .gap_2()
                 .child(
                     div()
@@ -100,72 +150,20 @@ fn appearance_popover(cx: &App) -> impl IntoElement + use<> {
                 )
                 .child(accent_swatches("home-accent", cx)),
         )
-        .child(div().h(px(1.)).w_full().bg(border))
-        .child(
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .pb_1()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(muted)
-                        .child("Dark palette"),
-                )
-                .children(
-                    DarkPalette::ALL
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ix, palette)| {
-                            let selected = palette == current_palette;
-                            let (bg, surface) = dark_palette_swatches(palette);
-                            h_flex()
-                                .id(("home-palette", ix))
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .px_2()
-                                .py_1p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_sm()
-                                .text_color(fg)
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_click(move |_, window, cx| {
-                                    let switch_to_dark = !cx.theme().is_dark();
-                                    config::update(cx, |c| {
-                                        c.dark_palette = palette;
-                                        if switch_to_dark {
-                                            c.theme = ThemePreference::Dark;
-                                        }
-                                    });
-                                    sync_theme(Some(window), cx);
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(palette_swatch(bg, surface))
-                                        .child(palette.label()),
-                                )
-                                .when(selected, |this| {
-                                    this.child(
-                                        Icon::new(IconName::Check).size_3p5().text_color(primary),
-                                    )
-                                })
-                        }),
-                ),
-        )
 }
 
-fn palette_swatch(bg: Hsla, surface: Hsla) -> impl IntoElement {
-    h_flex()
+fn palette_swatch(left: Hsla, right: Hsla, ring: Hsla) -> impl IntoElement {
+    div()
         .size_4()
         .flex_none()
         .rounded_full()
-        .overflow_hidden()
-        .child(div().w_2().h_full().bg(bg))
-        .child(div().w_2().h_full().bg(surface))
+        .border_1()
+        .border_color(ring)
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(left, 0.5),
+            linear_color_stop(right, 0.5),
+        ))
 }
 
 /// Animated sun/moon pill toggle for quick light/dark switching from Home.

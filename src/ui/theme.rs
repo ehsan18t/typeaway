@@ -1,4 +1,4 @@
-//! Bundled light/dark themes, dark surface palettes, and accent color overrides.
+//! Bundled paired Light/Dark palette families and accent color overrides.
 
 use std::rc::Rc;
 
@@ -12,15 +12,14 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, rgb,
 };
 
-use crate::config::{self, AccentColor, Config, DarkPalette, ThemePreference};
+use crate::config::{self, AccentColor, Config, Palette, ThemePreference};
 
-const LIGHT_THEME: &str = "Typeaway Light";
 const BUNDLED_THEMES: &str = include_str!("../../assets/theme.json");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AppliedAppearance {
     mode: ThemeMode,
-    dark_palette: DarkPalette,
+    palette: Palette,
     accent: AccentColor,
 }
 
@@ -44,37 +43,37 @@ const fn accent_tokens(accent: AccentColor, dark: bool) -> AccentTokens {
             0xf06438, 0xf77850, 0xdc5329, 0x170f0c, 0xf58c6a, 0xf9a488, 0xf06438,
         ),
         (AccentColor::Ember, false) => (
-            0xe84a1e, 0xd94116, 0xc23710, 0xffffff, 0xc93b13, 0xe84a1e, 0xa82f0d,
+            0xcf3b12, 0xbd350f, 0xa62e0c, 0xffffff, 0xb8320e, 0xcf3b12, 0x96280a,
         ),
         (AccentColor::Amber, true) => (
             0xf0a43c, 0xf6b55b, 0xdb912a, 0x1c1306, 0xf5bc69, 0xf8cd8c, 0xf0a43c,
         ),
         (AccentColor::Amber, false) => (
-            0xc86a05, 0xb45e04, 0x9a4f03, 0xffffff, 0xb45309, 0xc86a05, 0x92400e,
+            0xb45804, 0x9f4d03, 0x874102, 0xffffff, 0x9c4a03, 0xb45804, 0x7d3b02,
         ),
         (AccentColor::Coral, true) => (
             0xf26d6d, 0xf78383, 0xde5858, 0x1f0b0b, 0xf79393, 0xfaadad, 0xf26d6d,
         ),
         (AccentColor::Coral, false) => (
-            0xdc4646, 0xc93939, 0xb32e2e, 0xffffff, 0xc23535, 0xdc4646, 0xa12828,
+            0xce3737, 0xbb2f2f, 0xa32727, 0xffffff, 0xb52c2c, 0xce3737, 0x942222,
         ),
         (AccentColor::Indigo, true) => (
             0x728dff, 0x88a0ff, 0x5c79f2, 0x0e1326, 0x94aaff, 0xadc0ff, 0x728dff,
         ),
         (AccentColor::Indigo, false) => (
-            0x4f66f5, 0x4056e3, 0x3448cc, 0xffffff, 0x3f54db, 0x4f66f5, 0x3143b8,
+            0x475ee8, 0x3b51d6, 0x3044bf, 0xffffff, 0x384dcf, 0x475ee8, 0x2b3eb0,
         ),
         (AccentColor::Sky, true) => (
             0x47b0f5, 0x66bff8, 0x319ce0, 0x081824, 0x73c6f9, 0x93d4fb, 0x47b0f5,
         ),
         (AccentColor::Sky, false) => (
-            0x0284c7, 0x0374b0, 0x036396, 0xffffff, 0x0369a1, 0x0284c7, 0x075985,
+            0x0375b4, 0x02669e, 0x025685, 0xffffff, 0x02649a, 0x0375b4, 0x02507c,
         ),
         (AccentColor::Emerald, true) => (
             0x3ec995, 0x56d6a6, 0x2eb381, 0x0c1b15, 0x63d9ad, 0x83e3bf, 0x3ec995,
         ),
         (AccentColor::Emerald, false) => (
-            0x04875e, 0x037350, 0x036043, 0xffffff, 0x047857, 0x04875e, 0x065f46,
+            0x047c56, 0x036b4a, 0x02593e, 0xffffff, 0x036c4b, 0x047c56, 0x02563c,
         ),
     };
     AccentTokens {
@@ -125,20 +124,15 @@ fn with_accent(base: &ThemeConfig, accent: AccentColor) -> Rc<ThemeConfig> {
     Rc::new(config)
 }
 
-/// Loads the bundled light and dark palettes into `ThemeRegistry` and applies the defaults.
+/// Loads all bundled Light and Dark palettes into `ThemeRegistry`; `app::start` applies the
+/// saved theme via [`sync_theme`] before opening any window.
 pub(super) fn init(cx: &mut App) {
     ThemeRegistry::global_mut(cx)
         .load_themes_from_str(BUNDLED_THEMES)
         .expect("the bundled themes are valid");
-    let default = AppliedAppearance {
-        mode: ThemeMode::from(cx.window_appearance()),
-        dark_palette: DarkPalette::default(),
-        accent: AccentColor::default(),
-    };
-    apply_appearance(default, cx);
 }
 
-/// Applies the configured theme, dark palette, and accent across every open window.
+/// Applies the configured theme mode, palette family, and accent across every open window.
 pub fn sync_theme(window: Option<&Window>, cx: &mut App) {
     let config = cx.global::<Config>();
     let mode = match config.theme {
@@ -151,7 +145,7 @@ pub fn sync_theme(window: Option<&Window>, cx: &mut App) {
     };
     let wanted = AppliedAppearance {
         mode,
-        dark_palette: config.dark_palette,
+        palette: config.palette,
         accent: config.accent,
     };
     if cx.try_global::<AppliedAppearance>() == Some(&wanted) {
@@ -174,9 +168,12 @@ pub fn observe_system_theme(window: &Window, cx: &mut App) {
 
 fn apply_appearance(wanted: AppliedAppearance, cx: &mut App) {
     let themes = ThemeRegistry::global(cx).themes();
-    let light = with_accent(&themes[&SharedString::from(LIGHT_THEME)], wanted.accent);
+    let light = with_accent(
+        &themes[&SharedString::from(wanted.palette.theme_name(false))],
+        wanted.accent,
+    );
     let dark = with_accent(
-        &themes[&SharedString::from(wanted.dark_palette.label())],
+        &themes[&SharedString::from(wanted.palette.theme_name(true))],
         wanted.accent,
     );
     Theme::update(cx, |theme| {
@@ -188,17 +185,23 @@ fn apply_appearance(wanted: AppliedAppearance, cx: &mut App) {
     cx.set_global(wanted);
 }
 
-/// Representative `(background, surface)` preview colours for a dark palette swatch.
-pub(super) fn dark_palette_swatches(palette: DarkPalette) -> (Hsla, Hsla) {
+/// Representative `(surface, accent_surface)` preview colours for a palette swatch in the active
+/// mode (picked to stay distinct against both dark popovers and white light popovers).
+pub(super) fn palette_swatches(palette: Palette, dark: bool) -> (Hsla, Hsla) {
     #[allow(clippy::unreadable_literal, reason = "compact 0xRRGGBB colour table")]
-    let (bg, surface) = match palette {
-        DarkPalette::SoftGraphite => (0x1c1d21, 0x31343d),
-        DarkPalette::WarmCharcoal => (0x191816, 0x2f2c28),
-        DarkPalette::ObsidianNeutral => (0x141414, 0x2b2b2b),
-        DarkPalette::MidnightSlate => (0x12161d, 0x263042),
-        DarkPalette::DeepMineral => (0x141918, 0x293532),
+    let (a, b) = match (palette, dark) {
+        (Palette::Graphite, true) => (0x1c1d21, 0x3a3e49),
+        (Palette::Graphite, false) => (0xe8ebf0, 0xcbd1dd),
+        (Palette::WarmStone, true) => (0x191816, 0x38342f),
+        (Palette::WarmStone, false) => (0xefeae1, 0xd5cdc0),
+        (Palette::Neutral, true) => (0x141414, 0x343434),
+        (Palette::Neutral, false) => (0xebebeb, 0xcfcfcf),
+        (Palette::Slate, true) => (0x12161d, 0x2f3b50),
+        (Palette::Slate, false) => (0xe2eaf5, 0xc0cfe4),
+        (Palette::Mineral, true) => (0x141918, 0x32413d),
+        (Palette::Mineral, false) => (0xe2ede8, 0xbed4cc),
     };
-    (rgb(bg).into(), rgb(surface).into())
+    (rgb(a).into(), rgb(b).into())
 }
 
 /// Row of 4 px-grid circular accent swatches shared by Home's popover and Settings.
@@ -230,8 +233,10 @@ pub(super) fn accent_swatches(id: &'static str, cx: &App) -> impl IntoElement + 
                         this.child(Icon::new(IconName::Check).size_4().text_color(check))
                     })
                     .on_click(move |_, window, cx| {
-                        config::update(cx, |c| c.accent = accent);
-                        sync_theme(Some(window), cx);
+                        if !selected {
+                            config::update(cx, |c| c.accent = accent);
+                            sync_theme(Some(window), cx);
+                        }
                     })
             }),
     )
@@ -239,59 +244,84 @@ pub(super) fn accent_swatches(id: &'static str, cx: &App) -> impl IntoElement + 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use gpui_kit::component::{Theme, ThemeMode, ThemeSet};
     use gpui_kit::{Hsla, rgb};
 
-    use super::{BUNDLED_THEMES, LIGHT_THEME, accent_tokens, with_accent};
-    use crate::config::{AccentColor, DarkPalette};
+    use super::{BUNDLED_THEMES, accent_tokens, with_accent};
+    use crate::config::{AccentColor, Palette};
 
     #[test]
-    fn bundled_theme_file_defines_light_and_all_dark_palettes() {
+    fn bundled_theme_file_defines_light_and_dark_for_every_palette() {
         let set: ThemeSet = serde_json::from_str(BUNDLED_THEMES).expect("theme.json parses");
-        let light = set
-            .themes
-            .iter()
-            .find(|t| t.name == LIGHT_THEME)
-            .expect("Typeaway Light exists");
-        assert_eq!(light.mode, ThemeMode::Light);
-
-        for palette in DarkPalette::ALL {
-            let dark = set
-                .themes
-                .iter()
-                .find(|t| t.name == palette.label())
-                .unwrap_or_else(|| panic!("dark palette {} exists", palette.label()));
-            assert_eq!(dark.mode, ThemeMode::Dark);
+        for palette in Palette::ALL {
+            for (dark, expected_mode) in [(false, ThemeMode::Light), (true, ThemeMode::Dark)] {
+                let name = palette.theme_name(dark);
+                let found = set
+                    .themes
+                    .iter()
+                    .find(|t| t.name == name)
+                    .unwrap_or_else(|| panic!("theme {name} exists"));
+                assert_eq!(found.mode, expected_mode);
+            }
         }
     }
 
     #[test]
-    fn accent_overrides_apply_cleanly_to_light_and_dark_themes() {
-        let set: ThemeSet = serde_json::from_str(BUNDLED_THEMES).expect("theme.json parses");
-        let light = set
-            .themes
-            .iter()
-            .find(|t| t.name == LIGHT_THEME)
-            .expect("Typeaway Light exists");
-        let dark = set
-            .themes
-            .iter()
-            .find(|t| t.name == DarkPalette::default().label())
-            .expect("default dark palette exists");
+    fn bundled_theme_file_has_no_unknown_color_keys() {
+        let raw: serde_json::Value = serde_json::from_str(BUNDLED_THEMES).expect("valid JSON");
+        let parsed: ThemeSet = serde_json::from_str(BUNDLED_THEMES).expect("theme.json parses");
+        let raw_themes = raw["themes"].as_array().expect("themes array");
+        assert_eq!(raw_themes.len(), parsed.themes.len());
 
-        for accent in AccentColor::ALL {
-            for base in [light, dark] {
-                let expected = accent_tokens(accent, base.mode.is_dark());
-                let patched = with_accent(base, accent);
-                let mut theme = Theme::default();
-                theme.apply_config(&patched);
-                assert_eq!(theme.primary, Hsla::from(rgb(expected.primary)));
-                assert_eq!(
-                    theme.primary_foreground,
-                    Hsla::from(rgb(expected.foreground))
-                );
-                assert_eq!(theme.link, Hsla::from(rgb(expected.link)));
-                assert_eq!(theme.ring, Hsla::from(rgb(expected.primary)));
+        for (raw_theme, parsed_theme) in raw_themes.iter().zip(&parsed.themes) {
+            let raw_keys: BTreeSet<&str> = raw_theme["colors"]
+                .as_object()
+                .expect("colors object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let round_tripped = serde_json::to_value(&parsed_theme.colors).expect("serializes");
+            let parsed_keys: BTreeSet<&str> = round_tripped
+                .as_object()
+                .expect("serialized colors object")
+                .iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, _)| k.as_str())
+                .collect();
+            let dropped: Vec<&str> = raw_keys.difference(&parsed_keys).copied().collect();
+            assert!(
+                dropped.is_empty(),
+                "theme {} has unknown color keys dropped by ThemeConfigColors: {dropped:?}",
+                parsed_theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn accent_overrides_apply_cleanly_to_all_palettes() {
+        let set: ThemeSet = serde_json::from_str(BUNDLED_THEMES).expect("theme.json parses");
+        for palette in Palette::ALL {
+            for dark in [false, true] {
+                let base = set
+                    .themes
+                    .iter()
+                    .find(|t| t.name == palette.theme_name(dark))
+                    .expect("palette theme exists");
+                for accent in AccentColor::ALL {
+                    let expected = accent_tokens(accent, dark);
+                    let patched = with_accent(base, accent);
+                    let mut theme = Theme::default();
+                    theme.apply_config(&patched);
+                    assert_eq!(theme.primary, Hsla::from(rgb(expected.primary)));
+                    assert_eq!(
+                        theme.primary_foreground,
+                        Hsla::from(rgb(expected.foreground))
+                    );
+                    assert_eq!(theme.link, Hsla::from(rgb(expected.link)));
+                    assert_eq!(theme.ring, Hsla::from(rgb(expected.primary)));
+                }
             }
         }
     }

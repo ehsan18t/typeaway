@@ -35,7 +35,7 @@ use super::theme::{accent_swatches, sync_theme};
 use crate::autostart;
 use crate::choice::Choice;
 use crate::config::{
-    self, CaptionsMaxDuration, Config, DarkPalette, Formatting, LIVE_CAPTIONS_SUPPORTED, Overlay,
+    self, CaptionsMaxDuration, Config, Formatting, LIVE_CAPTIONS_SUPPORTED, Overlay, Palette,
     SilenceTimeout, ThemePreference,
 };
 use crate::history::{self, History, Retention, SaveAudio};
@@ -647,7 +647,7 @@ fn appearance_rows() -> [SettingItem; 3] {
         .iter()
         .map(|t| (t.label().into(), t.label().into()))
         .collect();
-    let palettes = DarkPalette::ALL
+    let palettes = Palette::ALL
         .iter()
         .map(|p| (p.label().into(), p.label().into()))
         .collect();
@@ -670,17 +670,17 @@ fn appearance_rows() -> [SettingItem; 3] {
             ),
         ),
         setting_row(
-            "Dark palette",
+            "Palette",
             None,
             None,
             Axis::Horizontal,
             select(
-                "select-dark-palette",
+                "select-palette",
                 palettes,
-                |cx| cx.global::<Config>().dark_palette.label().into(),
+                |cx| cx.global::<Config>().palette.label().into(),
                 |value, cx| {
-                    if let Some(&palette) = DarkPalette::ALL.iter().find(|p| value == p.label()) {
-                        config::update(cx, |c| c.dark_palette = palette);
+                    if let Some(&palette) = Palette::ALL.iter().find(|p| value == p.label()) {
+                        config::update(cx, |c| c.set_palette(palette));
                         sync_theme(None, cx);
                     }
                 },

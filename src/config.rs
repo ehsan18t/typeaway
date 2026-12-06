@@ -72,34 +72,67 @@ impl ThemePreference {
     }
 }
 
-/// Dark theme surface palette; names match the entries in `assets/theme.json`.
+/// Surface palette family; each has paired Light and Dark themes in `assets/theme.json` and a
+/// preset accent colour applied when switching palettes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DarkPalette {
+pub enum Palette {
     #[default]
-    SoftGraphite,
-    WarmCharcoal,
-    ObsidianNeutral,
-    MidnightSlate,
-    DeepMineral,
+    #[serde(alias = "soft_graphite")]
+    Graphite,
+    #[serde(alias = "warm_charcoal")]
+    WarmStone,
+    #[serde(alias = "obsidian_neutral")]
+    Neutral,
+    #[serde(alias = "midnight_slate")]
+    Slate,
+    #[serde(alias = "deep_mineral")]
+    Mineral,
 }
 
-impl DarkPalette {
+impl Palette {
     pub const ALL: [Self; 5] = [
-        Self::SoftGraphite,
-        Self::WarmCharcoal,
-        Self::ObsidianNeutral,
-        Self::MidnightSlate,
-        Self::DeepMineral,
+        Self::Graphite,
+        Self::WarmStone,
+        Self::Neutral,
+        Self::Slate,
+        Self::Mineral,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::SoftGraphite => "Soft Graphite",
-            Self::WarmCharcoal => "Warm Charcoal",
-            Self::ObsidianNeutral => "Obsidian Neutral",
-            Self::MidnightSlate => "Midnight Slate",
-            Self::DeepMineral => "Deep Mineral",
+            Self::Graphite => "Graphite",
+            Self::WarmStone => "Warm Stone",
+            Self::Neutral => "Neutral",
+            Self::Slate => "Slate",
+            Self::Mineral => "Mineral",
+        }
+    }
+
+    /// Name of this palette's Light or Dark entry in `assets/theme.json`.
+    pub fn theme_name(self, dark: bool) -> &'static str {
+        match (self, dark) {
+            (Self::Graphite, true) => "Graphite Dark",
+            (Self::Graphite, false) => "Graphite Light",
+            (Self::WarmStone, true) => "Warm Stone Dark",
+            (Self::WarmStone, false) => "Warm Stone Light",
+            (Self::Neutral, true) => "Neutral Dark",
+            (Self::Neutral, false) => "Neutral Light",
+            (Self::Slate, true) => "Slate Dark",
+            (Self::Slate, false) => "Slate Light",
+            (Self::Mineral, true) => "Mineral Dark",
+            (Self::Mineral, false) => "Mineral Light",
+        }
+    }
+
+    /// Signature accent colour applied when switching to this palette.
+    pub fn default_accent(self) -> AccentColor {
+        match self {
+            Self::Graphite => AccentColor::Ember,
+            Self::WarmStone => AccentColor::Amber,
+            Self::Neutral => AccentColor::Coral,
+            Self::Slate => AccentColor::Indigo,
+            Self::Mineral => AccentColor::Emerald,
         }
     }
 }
@@ -323,7 +356,8 @@ pub struct Config {
     /// Device id from `audio::microphones`, or empty for the system default.
     pub microphone: String,
     pub theme: ThemePreference,
-    pub dark_palette: DarkPalette,
+    #[serde(alias = "dark_palette")]
+    pub palette: Palette,
     pub accent: AccentColor,
     pub overlay: Overlay,
     /// Whether dictations are written to the history file.
@@ -365,8 +399,8 @@ impl Default for Config {
             captions_output_device_name: String::new(),
             microphone: String::new(),
             theme: ThemePreference::default(),
-            dark_palette: DarkPalette::default(),
-            accent: AccentColor::default(),
+            palette: Palette::default(),
+            accent: Palette::default().default_accent(),
             overlay: Overlay::default(),
             keep_history: true,
             save_audio: SaveAudio::default(),
@@ -404,6 +438,15 @@ impl Config {
         self.formatting = next;
         if next == Formatting::Custom && self.formatting_rules.trim().is_empty() {
             self.formatting_rules = provider::DEFAULT_FORMATTING_RULES.into();
+        }
+    }
+
+    /// Switches to `palette` and applies its preset accent; re-picking the active palette leaves
+    /// any custom accent intact.
+    pub fn set_palette(&mut self, palette: Palette) {
+        if self.palette != palette {
+            self.palette = palette;
+            self.accent = palette.default_accent();
         }
     }
 
@@ -795,5 +838,42 @@ captions_translate_to = \"ar\"
         seeded.set_formatting(super::Formatting::Auto);
         seeded.set_formatting(super::Formatting::Custom);
         assert_eq!(seeded.formatting_rules, "Custom only.");
+    }
+
+    #[test]
+    fn palette_preset_accent_and_legacy_alias() {
+        let mut config = Config::default();
+        assert_eq!(config.palette, super::Palette::Graphite);
+        assert_eq!(config.accent, super::AccentColor::Ember);
+
+        config.set_palette(super::Palette::Slate);
+        assert_eq!(config.palette, super::Palette::Slate);
+        assert_eq!(config.accent, super::AccentColor::Indigo);
+
+        // Customizing accent after choosing a palette persists when re-selecting the same palette.
+        config.accent = super::AccentColor::Sky;
+        config.set_palette(super::Palette::Slate);
+        assert_eq!(config.accent, super::AccentColor::Sky);
+
+        // Switching to another palette applies that palette's preset accent.
+        config.set_palette(super::Palette::Mineral);
+        assert_eq!(config.accent, super::AccentColor::Emerald);
+
+        for (legacy, expected) in [
+            ("soft_graphite", super::Palette::Graphite),
+            ("warm_charcoal", super::Palette::WarmStone),
+            ("obsidian_neutral", super::Palette::Neutral),
+            ("midnight_slate", super::Palette::Slate),
+            ("deep_mineral", super::Palette::Mineral),
+        ] {
+            let migrated = Config::parse(&format!("dark_palette = \"{legacy}\"\n"))
+                .expect("parses legacy alias");
+            assert_eq!(migrated.palette, expected);
+        }
+
+        let encoded = toml::to_string(&config).expect("serializes");
+        assert!(encoded.contains("palette = \"mineral\""));
+        assert!(encoded.contains("accent = \"emerald\""));
+        assert!(!encoded.contains("dark_palette"));
     }
 }

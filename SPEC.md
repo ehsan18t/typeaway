@@ -237,9 +237,9 @@ for apps that hand a developer's key to clients, so we don't need them.
   - Compact and readable: `480–640 px` wide (`50%` of display width, clamped), `108 px` tall
     (2–3 wrapped lines at `14 px` text), positioned bottom-center at the same `48 px` bottom
     offset as the dictation pill so it stays unobtrusive.
-  - Finalized lines appear in `#F3EEE4` above the softer in-progress live line with the orange
-    caret, anchored to the bottom so older lines scroll upward smoothly (clearing interim on each
-    finalization so finished text never renders twice).
+  - Finalized lines appear in the active theme's foreground colour above the softer in-progress
+    live line with the accent caret, anchored to the bottom so older lines scroll upward smoothly
+    (clearing interim on each finalization so finished text never renders twice).
   - A slim status strip shows the live waveform/dot, optional translation target badge, elapsed/max
     timer (e.g. `24:10 / 1h`), a quiet stop-shortcut hint, and a clickable `×` stop button kept out
     of the drag region.
@@ -328,11 +328,11 @@ Any failure goes to `Error`. The overlay shows the message, and the recording is
 One window, created the first time it opens and then reused: closing or minimizing hides it in the
 tray (GPUI keeps working for minimized windows and leaks memory for destroyed ones; see §11a).
 Three screens, Home, History and Settings, switched by plain text tabs centred in the title bar,
-the current one underlined in orange. The window
+the current one underlined in the accent colour. The window
 follows the controller's `Activity` global (idle, holding, toggled, writing, with the microphone
 level).
-- **Home** (opens first), centred: a compact appearance popover button (accent color and dark
-  palette) next to an animated sun/moon theme toggle in the top right, the icon's wave drawn large
+- **Home** (opens first), centred: a compact appearance popover button (palette and accent color)
+  next to an animated sun/moon theme toggle in the top right, the icon's wave drawn large
   with its accent cursor (grey at
   rest; while recording it turns light, grows and settles with the voice, and the cursor blinks;
   while writing it pulses), "Hold [Ctrl] [Win] and talk" with keycaps that light up while held,
@@ -352,7 +352,7 @@ level).
   shows for a moment); long ones fold to two lines with Show all. Copy and Remove show on
   hover; a failed one keeps its Retry visible. With history off it says so, with a switch to
   turn it on. Usage totals are kept even with history off, as numbers only.
-- **Settings:** a slim menu, General first (start with Windows, theme, dark palette, accent color,
+- **Settings:** a slim menu, General first (start with Windows, theme, palette, accent color,
   what shows while you talk;
   diagnostics), then Speech (provider, model, key; Smart Correction, searchable multi-select languages, vocabulary), Captions (translate-to
   language, translation model, max duration, silence timeout), Input (shortcuts, microphone),
@@ -360,10 +360,12 @@ level).
   panels, without outlines or a search box. Still to add: paste method.
 - **Theme:** System (default, follows OS light/dark changes live), Light, or Dark via
   `assets/theme.json` on top of gpui-kit's defaults, applied consistently across the main window,
-  tray menu, dictation pill, and live captions overlay. Five selectable dark palettes (Soft
-  Graphite [default], Warm Charcoal, Obsidian Neutral, Midnight Slate, Deep Mineral) pair with
-  alabaster paper Light surfaces and six selectable accent colors (Ember [default], Amber, Coral,
-  Indigo, Sky, Emerald) for the main action, focus, the text caret, and errors.
+  tray menu, dictation pill, and live captions overlay. Five selectable palette families — Graphite
+  (default), Warm Stone, Neutral, Slate, and Mineral — each include paired Light and Dark surface
+  variants plus a preset accent color (Ember, Amber, Coral, Indigo, Emerald); switching palettes
+  preserves the current Light/Dark mode and applies that palette's preset accent, which can then be
+  customized to any of six accent colors (adding Sky) for the main action, focus, the text caret,
+  and errors.
 
 ---
 
