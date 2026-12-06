@@ -32,11 +32,18 @@ const TRANSCRIBE_MODEL: &str = "gemini-3.5-transcribe";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The first is the default: it transcribes the whole recording once the user stops. A 7 s clip
-/// took about 5 s with Transcribe and 4 s with Flash-Lite, but 45-50 s with the Flash models even
-/// at their lowest thinking level (free tier, 2026-12-04), hence their labels. Free-tier limits
-/// reflect Google AI Studio's rate-limit dashboard on 2026-12-06.
+/// The first is the default: it streams text live with unlimited requests on the free tier. The
+/// first non-live model (`gemini-3.5-transcribe`) is used for History Retry. A 7 s clip took about
+/// 5 s with Transcribe and 4 s with Flash-Lite, but 45-50 s with the Flash models even at their
+/// lowest thinking level (free tier, 2026-12-04), hence their labels. Free-tier limits reflect
+/// Google AI Studio's rate-limit dashboard on 2026-12-06.
 static MODELS: &[Model] = &[
+    model(
+        LIVE_MODEL,
+        "Gemini 3.5 Transcribe Live",
+        true,
+        Some("Unlimited · 20K TPM"),
+    ),
     model(
         "gemini-3.5-transcribe",
         "Gemini 3.5 Transcribe",
@@ -66,12 +73,6 @@ static MODELS: &[Model] = &[
         "Gemini 4 Hydrogen",
         false,
         Some("5 RPM · 20/day"),
-    ),
-    model(
-        LIVE_MODEL,
-        "Gemini 3.5 Transcribe Live",
-        true,
-        Some("Unlimited · 20K TPM"),
     ),
 ];
 
@@ -392,12 +393,20 @@ mod test_support {
     #[test]
     fn format_model_and_limits_come_from_model_table() {
         let gemini: &dyn crate::provider::Provider = &super::Gemini;
-        // Default empty id resolves to TRANSCRIBE_MODEL and uses Flash-Lite for Custom formatting.
+        // Default empty id resolves to LIVE_MODEL, and the first non-live model (for Retry) is
+        // TRANSCRIBE_MODEL. Both use Flash-Lite for Custom formatting.
+        assert_eq!(gemini.model("").id, super::LIVE_MODEL);
+        assert_eq!(
+            gemini.models().iter().find(|m| !m.live).map(|m| m.id),
+            Some(super::TRANSCRIBE_MODEL)
+        );
         let fmt_default = gemini.format_model_for("").expect("default uses formatter");
         assert_eq!(fmt_default.id, "gemini-3.5-flash-lite");
         assert_eq!(fmt_default.free_limit, Some("15 RPM · 500/day"));
         assert_eq!(
-            gemini.format_model_for(super::LIVE_MODEL).map(|m| m.id),
+            gemini
+                .format_model_for(super::TRANSCRIBE_MODEL)
+                .map(|m| m.id),
             Some("gemini-3.5-flash-lite")
         );
         // General batch models apply rules in their own prompt and don't use a secondary formatter.
