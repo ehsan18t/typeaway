@@ -451,10 +451,10 @@ fn recognition_group(config: &Config) -> SettingGroup {
         .map(|f| (f.label().into(), f.label().into()))
         .collect();
     let mut items = vec![setting_row(
-        "Smart formatting",
+        "Smart Correction",
         Some((
             "tip-smart-formatting",
-            "Auto uses built-in cleanup. Custom formats verbatim speech with your own rules."
+            "Auto uses built-in cleanup. Custom corrects verbatim speech with your own rules."
                 .into(),
         )),
         None,
@@ -487,7 +487,7 @@ fn recognition_group(config: &Config) -> SettingGroup {
             None => "Applied directly by the selected model. Does not affect Auto.".into(),
         };
         items.push(setting_row(
-            "Formatting rules",
+            "Custom rules",
             Some(("tip-formatting-rules", rules_tip.into())),
             None,
             Axis::Vertical,

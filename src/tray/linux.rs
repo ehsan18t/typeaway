@@ -32,7 +32,7 @@ impl NativeMenu {
         items.push((captions.id().clone(), Action::ToggleCaptions));
         let microphones = Submenu::new("Microphone", true);
         let models = Submenu::new("Model", true);
-        let formatting = Submenu::new("Smart formatting", true);
+        let formatting = Submenu::new("Smart Correction", true);
         let languages = Submenu::new("Dictation languages", true);
         let quit = MenuItem::new("Exit", true, None);
         items.push((quit.id().clone(), Action::Quit));

@@ -295,7 +295,7 @@ pub(super) fn formatting_rules_input(
         }
     });
     let textarea = Textarea::new(&state.read(cx).input)
-        .aria_label("Formatting rules")
+        .aria_label("Custom rules")
         .disabled(options.is_disabled())
         .with_size(options.size())
         .w_full();

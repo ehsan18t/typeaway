@@ -352,7 +352,7 @@ fn area() -> Size<Pixels> {
 }
 
 /// Open, (Live captions, Click-through captions, Translate captions), Microphone, Model, Smart
-/// formatting, Dictation languages, and Exit, separated into sections by dividers.
+/// Correction, Dictation languages, and Exit, separated into sections by dividers.
 fn menu_height() -> Pixels {
     let (rows, dividers) = if LIVE_CAPTIONS_SUPPORTED {
         if os_window::CLICK_THROUGH_SUPPORTED {
@@ -565,7 +565,7 @@ impl TrayMenu {
             (
                 "formatting",
                 Icon::new(Lucide::Sparkles),
-                "Smart formatting",
+                "Smart Correction",
                 List::Formatting,
             ),
             (

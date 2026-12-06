@@ -104,7 +104,7 @@ doesn't work on Linux), **Slint / iced** (no advantage here over gpui-kit's comp
 | Translate-to-type & translated live captions | `gemini-4-live-translate` | Live API, WebSocket | Stable, released 2026-12-02. Speech-to-speech across 70+ languages (including Arabic, Bengali, English) with automatic source detection and code-switching support. Config goes in `setup.generationConfig.translationConfig` (`targetLanguageCode`, `echoTargetLanguage: true`) alongside `outputAudioTranscription: {}`. `outputTranscription` arrives as incremental text chunks (we discard `modelTurn` audio). |
 
 Features we get from the API instead of building them:
-- **Cleanup:** Dictation smart formatting supports **Off** (`VERBATIM`), **Auto** (`SMART` on
+- **Cleanup:** Dictation Smart Correction supports **Off** (`VERBATIM`), **Auto** (`SMART` on
   dedicated transcribe models, or the immutable built-in rewrite/grammar/list rules on general batch
   models — unaffected by any Custom edits), and **Custom** (editable copy seeded from the built-in
   rules: dedicated transcribe models run in `VERBATIM` followed by a second text-only
@@ -309,7 +309,7 @@ Any failure goes to `Error`. The overlay shows the message, and the recording is
 - **Tray:** the app icon. Left click opens the window; right click opens the app's own menu
   rising from the pointer, as Windows places one, drawn in its colours: Open, a live captions
   section (**Live captions** and **Click-through captions** switches, Translate captions ›), a
-  dictation section (Microphone ›, Model ›, Smart formatting ›, and Dictation languages › —
+  dictation section (Microphone ›, Model ›, Smart Correction ›, and Dictation languages › —
   hovering opens a submenu beside the menu, always on its right; near the screen's edge the whole
   menu moves left to make room; the current choice is ticked; a list longer than eight scrolls;
   Dictation languages › and Translate captions › list every language in the same searchable list
@@ -351,7 +351,7 @@ level).
   hover; a failed one keeps its Retry visible. With history off it says so, with a switch to
   turn it on. Usage totals are kept even with history off, as numbers only.
 - **Settings:** a slim menu, General first (start with Windows, theme, what shows while you talk;
-  diagnostics), then Speech (provider, model, key; smart formatting, searchable multi-select languages, vocabulary), Captions (translate-to
+  diagnostics), then Speech (provider, model, key; Smart Correction, searchable multi-select languages, vocabulary), Captions (translate-to
   language, translation model, max duration, silence timeout), Input (shortcuts, microphone),
   History (keep dictations, save recordings, how long, open folder, clear). Rows sit on soft
   panels, without outlines or a search box. Still to add: paste method.
