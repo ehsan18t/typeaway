@@ -132,6 +132,9 @@ pub fn output_devices() -> Result<Vec<(String, String)>, Error> {
 
 /// Maps a level in dBFS onto the 0..=1 UI meter range (`<= -50 dBFS` is 0, `0 dBFS` is 1).
 pub fn dbfs_to_level(dbfs: f32) -> f32 {
+    if dbfs.is_nan() {
+        return 0.;
+    }
     ((dbfs + 50.) / 50.).clamp(0., 1.)
 }
 
@@ -514,7 +517,7 @@ impl LoopbackStats {
 }
 
 fn rms_dbfs(sum_sq: f64, frames: f64) -> f32 {
-    if frames <= 0.0 || sum_sq <= 0.0 {
+    if frames <= 0.0 || frames.is_nan() || sum_sq <= 0.0 || sum_sq.is_nan() {
         return f32::NEG_INFINITY;
     }
     #[allow(
@@ -2007,5 +2010,29 @@ mod tests {
         assert!(verified.contains("alsa_output.usb-dac"));
         assert!(verified.contains("alsa_output.internal"));
         assert_eq!(verified.len(), 2);
+    }
+
+    #[test]
+    fn rms_dbfs_and_dbfs_to_level_handle_non_finite_values() {
+        assert_eq!(rms_dbfs(0.0, 1600.0), f32::NEG_INFINITY);
+        assert_eq!(rms_dbfs(1.0, 0.0), f32::NEG_INFINITY);
+        assert_eq!(rms_dbfs(1.0, f64::NAN), f32::NEG_INFINITY);
+        assert_eq!(rms_dbfs(f64::NAN, 1600.0), f32::NEG_INFINITY);
+        assert_eq!(rms_dbfs(f64::NEG_INFINITY, 1600.0), f32::NEG_INFINITY);
+        assert_eq!(rms_dbfs(f64::INFINITY, 1600.0), f32::INFINITY);
+
+        let (sum_sq, _) = mono_energy(&[0.5, f32::NAN, 0.25]);
+        assert!(sum_sq.is_nan());
+        assert_eq!(rms_dbfs(sum_sq, 3.0), f32::NEG_INFINITY);
+
+        let mut samples_with_nan = vec![0.1_f32; LEVELER_WINDOW_SAMPLES];
+        samples_with_nan[10] = f32::NAN;
+        let (chunks, _) = convert_loopback_for_test(16_000, 1, &samples_with_nan, true);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].raw_dbfs, f32::NEG_INFINITY);
+
+        assert_eq!(dbfs_to_level(f32::NAN), 0.0);
+        assert_eq!(dbfs_to_level(f32::NEG_INFINITY), 0.0);
+        assert_eq!(dbfs_to_level(f32::INFINITY), 1.0);
     }
 }
