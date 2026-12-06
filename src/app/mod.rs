@@ -315,10 +315,18 @@ impl Controller {
         if *cx.global::<Activity>() != activity {
             cx.set_global(activity);
         }
-        let captions_active = self.captions.is_some();
+        let captions_active = self.captions_active();
         if cx.global::<CaptionsActive>().0 != captions_active {
             cx.set_global(CaptionsActive(captions_active));
         }
+    }
+
+    fn captions_active(&self) -> bool {
+        self.captions.is_some()
+            || self
+                .pending_captions
+                .as_ref()
+                .is_some_and(PendingCaptionsStart::has_carry)
     }
 
     fn react(&mut self, event: Event, cx: &mut App) {
@@ -352,7 +360,11 @@ impl Controller {
             }
             Event::HistoryChanged => self.mark_waiting(cx),
             Event::Idle(id) => {
-                if id == self.idle_id && self.session.is_idle() && self.captions.is_none() {
+                if id == self.idle_id
+                    && self.session.is_idle()
+                    && self.captions.is_none()
+                    && self.pending_captions.is_none()
+                {
                     os_window::release_idle_memory();
                 }
             }
@@ -372,7 +384,7 @@ impl Controller {
             }
             Event::CaptionsTick(id) => self.on_captions_tick(id, cx),
             Event::CaptionsMoved => self.reposition_pill(cx),
-            Event::RetryCaptionsDevice => self.retry_captions_device(),
+            Event::RetryCaptionsDevice => self.retry_captions_device(cx),
             Event::UseDefaultCaptionsDevice => self.use_default_captions_device(cx),
         }
     }
@@ -402,7 +414,9 @@ impl Controller {
     }
 
     fn visible_captions_rect(&self, cx: &mut App) -> Option<PhysicalRect> {
-        self.captions.as_ref()?;
+        if !self.captions_active() {
+            return None;
+        }
         self.captions_window
             .and_then(|h| captions_overlay::rect(h, cx))
     }
@@ -472,7 +486,7 @@ impl Controller {
         .detach();
     }
 
-    /// Shows the current microphone, model and tier in the tray, listing microphones afresh when
+    /// Shows the current microphone and model in the tray, listing microphones afresh when
     /// `refresh` is set.
     fn show_choices(&mut self, refresh: bool, cx: &App) {
         if refresh {
@@ -495,7 +509,10 @@ impl Controller {
             Some(Action::Quit) => self.request_quit(cx),
             Some(Action::ToggleCaptions) => {
                 self.toggle_captions(cx);
-                let _ = self.tray.set_captions_active(self.captions.is_some());
+                let _ = self.tray.set_captions_active(
+                    self.captions.as_ref().is_some_and(|s| !s.is_stopping())
+                        || self.pending_captions.is_some(),
+                );
             }
             Some(Action::Microphone(id)) => config::update(cx, |c| c.microphone = id),
             Some(Action::Model(id)) => config::update(cx, |c| c.model = id.into()),

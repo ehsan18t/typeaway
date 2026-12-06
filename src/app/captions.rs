@@ -51,12 +51,12 @@ fn format_capture_status(status: CaptureStatus, device_name: &str) -> String {
 
 fn pinned_device_label(id: &str, saved_name: &str) -> String {
     let trimmed = saved_name.trim();
-    if !trimmed.is_empty() {
-        trimmed.to_owned()
-    } else if !id.is_empty() {
+    if id.is_empty() {
+        "system audio".into()
+    } else if trimmed.is_empty() {
         "Selected output device".into()
     } else {
-        "system audio".into()
+        trimmed.to_owned()
     }
 }
 
@@ -185,9 +185,8 @@ impl DeviceTracker {
     fn begin_switch(&mut self, new_device_id: String, saved_name: &str) -> u64 {
         self.recorder_gen += 1;
         self.output_device_id = new_device_id;
-        if self.is_pinned() {
-            self.device_name = pinned_device_label(&self.output_device_id, saved_name);
-        }
+        self.device_name = pinned_device_label(&self.output_device_id, saved_name);
+        self.issue = None;
         self.loopback_retries = 0;
         self.recorder_gen
     }
@@ -359,6 +358,10 @@ pub(super) struct PendingCaptionsStart {
 }
 
 impl PendingCaptionsStart {
+    pub(super) fn has_carry(&self) -> bool {
+        self.carry.is_some()
+    }
+
     fn matches_config(&self, config: &Config) -> bool {
         config.captions_output_device == self.output_device_id
             && ActiveCaptionConfig::from_config(config) == self.active_config
@@ -485,6 +488,8 @@ impl CaptionsSession {
         monitor: CaptureMonitor,
         device: DeviceTracker,
         carry_over: String,
+        notice: Option<String>,
+        warning_soon: bool,
         active_config: ActiveCaptionConfig,
         audio_tx: UnboundedSender<CaptionAudio>,
         recorder: Option<Recorder>,
@@ -500,8 +505,8 @@ impl CaptionsSession {
             carry_over,
             stream_committed: String::new(),
             interim: String::new(),
-            notice: None,
-            warning_soon: false,
+            notice,
+            warning_soon,
             active_config,
             audio_tx: Some(audio_tx),
             recorder,
@@ -511,6 +516,10 @@ impl CaptionsSession {
             drain_timer: None,
             stopping: None,
         }
+    }
+
+    pub(super) fn is_stopping(&self) -> bool {
+        self.stopping.is_some()
     }
 
     fn combined_committed(&self) -> String {
@@ -564,9 +573,7 @@ impl Controller {
         if self.captions.is_some() {
             self.begin_captions_stop(CaptionsStopReason::User, cx);
         } else if let Some(pending) = self.pending_captions.take() {
-            if let Some(carry) = pending.carry {
-                self.finish_captions_session(&carry.text, carry.started_at, cx);
-            }
+            self.abort_pending_start(pending.carry, cx);
         } else {
             self.start_captions(None, cx);
         }
@@ -574,9 +581,7 @@ impl Controller {
 
     pub(super) fn stop_captions_for_quit(&mut self, cx: &mut App) {
         if let Some(pending) = self.pending_captions.take() {
-            if let Some(carry) = pending.carry {
-                self.finish_captions_session(&carry.text, carry.started_at, cx);
-            }
+            self.abort_pending_start(pending.carry, cx);
             cx.quit();
             return;
         }
@@ -584,7 +589,7 @@ impl Controller {
     }
 
     pub(super) fn on_captions_config_changed(&mut self, cx: &mut App) {
-        if self.captions.is_none() {
+        let Some(session) = self.captions.as_ref() else {
             if let Some(pending) = self.pending_captions.as_ref() {
                 let config = cx.global::<Config>();
                 if config.key.is_none() {
@@ -607,9 +612,6 @@ impl Controller {
                 }
             }
             return;
-        }
-        let Some(session) = self.captions.as_ref() else {
-            return;
         };
         if session.stopping.is_some() {
             return;
@@ -626,7 +628,7 @@ impl Controller {
         } else if config.captions_output_device != session.device.output_device_id {
             let new_id = config.captions_output_device.clone();
             let saved_name = config.captions_output_device_name.clone();
-            self.switch_captions_device(&new_id, &saved_name);
+            self.switch_captions_device(&new_id, &saved_name, cx);
         } else if !self.check_captions_guardrails(cx) {
             self.refresh_captions_window(cx);
         }
@@ -642,9 +644,7 @@ impl Controller {
             return;
         }
         let Some((provider, request, active_config)) = self.prepare_captions_request(cx) else {
-            if let Some(carry) = carry {
-                self.finish_captions_session(&carry.text, carry.started_at, cx);
-            }
+            self.abort_pending_start(carry, cx);
             return;
         };
         let id = self.allocate_captions_id();
@@ -666,6 +666,8 @@ impl Controller {
     fn abort_pending_start(&mut self, carry: Option<CaptionsCarryOver>, cx: &mut App) {
         if let Some(carry) = carry {
             self.finish_captions_session(&carry.text, carry.started_at, cx);
+        } else if let Err(err) = self.tray.set_captions_active(false) {
+            tracing::warn!(error = %err, "can't update the tray icon");
         }
     }
 
@@ -686,6 +688,7 @@ impl Controller {
         let carry = pending.carry.take();
         if key_missing {
             self.abort_pending_start(carry, cx);
+            self.captions_message("Live captions stopped — API key removed".into(), cx);
         } else {
             self.start_captions(carry, cx);
         }
@@ -722,11 +725,18 @@ impl Controller {
         };
 
         let now = Instant::now();
+        let has_carry = pending.carry.is_some();
         let (started_at, last_activity_at, carry_over) =
             pending.carry.map_or((now, now, String::new()), |c| {
                 (c.started_at, c.last_activity_at, c.text)
             });
         let monitor = CaptureMonitor::new(now, last_activity_at);
+        let config = cx.global::<Config>();
+        let (warning_soon, notice) = initial_warning_state(
+            has_carry,
+            now.saturating_duration_since(started_at),
+            config.captions_max_duration,
+        );
         let initial_view = build_captions_view(
             &pending.active_config,
             &device,
@@ -734,10 +744,10 @@ impl Controller {
             &carry_over,
             "",
             "",
-            None,
-            false,
+            notice.as_deref(),
+            warning_soon,
             started_at,
-            cx.global::<Config>(),
+            config,
             now,
         );
         if let Err(err) = self.show_captions_window(initial_view, cx) {
@@ -780,6 +790,8 @@ impl Controller {
             monitor,
             device,
             carry_over,
+            notice,
+            warning_soon,
             pending.active_config,
             stream_tx,
             recorder,
@@ -1199,7 +1211,7 @@ impl Controller {
         }
     }
 
-    pub(super) fn retry_captions_device(&mut self) {
+    pub(super) fn retry_captions_device(&mut self, cx: &mut App) {
         let Some((device_id, saved_name)) = self
             .captions
             .as_ref()
@@ -1213,7 +1225,7 @@ impl Controller {
         else {
             return;
         };
-        self.switch_captions_device(&device_id, &saved_name);
+        self.switch_captions_device(&device_id, &saved_name, cx);
     }
 
     pub(super) fn use_default_captions_device(&mut self, cx: &mut App) {
@@ -1224,10 +1236,10 @@ impl Controller {
             c.captions_output_device.clear();
             c.captions_output_device_name.clear();
         });
-        self.switch_captions_device("", "");
+        self.switch_captions_device("", "", cx);
     }
 
-    fn switch_captions_device(&mut self, new_device_id: &str, saved_name: &str) {
+    fn switch_captions_device(&mut self, new_device_id: &str, saved_name: &str, cx: &mut App) {
         let (id, next_gen, has_stream) = {
             let Some(session) = self.captions.as_mut().filter(|s| s.stopping.is_none()) else {
                 return;
@@ -1241,6 +1253,7 @@ impl Controller {
         if has_stream {
             self.spawn_loopback_open(id, next_gen, new_device_id.to_owned());
         }
+        self.refresh_captions_window(cx);
     }
 
     fn stop_captions_after_error(&mut self, id: u64, message: String, cx: &mut App) {
@@ -1369,6 +1382,19 @@ impl Controller {
         self.reposition_pill(cx);
         self.release_when_idle(cx);
     }
+}
+
+fn initial_warning_state(
+    has_carry: bool,
+    elapsed: Duration,
+    max_duration: CaptionsMaxDuration,
+) -> (bool, Option<String>) {
+    let warning_soon =
+        has_carry && max_duration.duration().saturating_sub(elapsed) <= CAPTIONS_WARNING_BEFORE;
+    (
+        warning_soon,
+        warning_soon.then(|| WARNING_NOTICE.to_owned()),
+    )
 }
 
 fn eval_guardrails(
@@ -2147,5 +2173,88 @@ mod tests {
         assert!(banner.starts_with("Studio Monitor: "), "{banner}");
         assert!(banner.contains("audio resources invalidated"), "{banner}");
         assert!(!banner.contains("disconnected"), "{banner}");
+    }
+
+    #[test]
+    fn begin_switch_while_paused_clears_issue_and_updates_device_label() {
+        // Switching while paused back to default output ("") clears the stale issue immediately
+        // and resets device_name to "system audio" instead of keeping the old pinned label.
+        let mut to_default =
+            DeviceTracker::paused("dev-1".into(), "Headphones", 1, DeviceIssue::Disconnected);
+        assert!(to_default.is_paused());
+        assert!(to_default.banner_message().is_some());
+
+        let next_gen = to_default.begin_switch(String::new(), "");
+        assert_eq!(next_gen, 2);
+        assert!(!to_default.is_pinned());
+        assert!(!to_default.is_paused());
+        assert_eq!(to_default.banner_message(), None);
+        assert_eq!(to_default.device_name, "system audio");
+        assert!(!to_default.accepts_open(1));
+        assert!(to_default.accepts_open(2));
+
+        // Switching while paused to a different pinned device clears the stale issue immediately
+        // and adopts the new device's label.
+        let mut to_pinned = DeviceTracker::paused(
+            "dev-1".into(),
+            "Headphones",
+            1,
+            DeviceIssue::CaptureError("device busy".into()),
+        );
+        assert!(to_pinned.is_paused());
+        assert!(to_pinned.banner_message().is_some());
+
+        let pinned_gen = to_pinned.begin_switch("dev-2".into(), "USB DAC");
+        assert_eq!(pinned_gen, 2);
+        assert!(to_pinned.is_pinned());
+        assert!(!to_pinned.is_paused());
+        assert_eq!(to_pinned.banner_message(), None);
+        assert_eq!(to_pinned.device_name, "USB DAC");
+        assert!(!to_pinned.accepts_open(1));
+        assert!(to_pinned.accepts_open(2));
+
+        // Empty saved_name for a pinned device falls back to "Selected output device".
+        let unnamed_gen = to_pinned.begin_switch("dev-3".into(), "  ");
+        assert_eq!(unnamed_gen, 3);
+        assert_eq!(to_pinned.device_name, "Selected output device");
+        assert!(!to_pinned.is_paused());
+    }
+
+    #[test]
+    fn initial_warning_state_preserves_stopping_notice_on_restart() {
+        use super::initial_warning_state;
+
+        assert_eq!(
+            initial_warning_state(
+                false,
+                Duration::from_secs(29 * 60 + 30),
+                CaptionsMaxDuration::Minutes30
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            initial_warning_state(
+                true,
+                Duration::from_mins(28),
+                CaptionsMaxDuration::Minutes30
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            initial_warning_state(
+                true,
+                Duration::from_mins(29),
+                CaptionsMaxDuration::Minutes30
+            ),
+            (true, Some(WARNING_NOTICE.to_owned()))
+        );
+        assert_eq!(
+            initial_warning_state(
+                true,
+                Duration::from_secs(30 * 60 + 5),
+                CaptionsMaxDuration::Minutes30
+            ),
+            (true, Some(WARNING_NOTICE.to_owned()))
+        );
     }
 }
