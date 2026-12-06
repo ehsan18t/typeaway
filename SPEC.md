@@ -331,7 +331,7 @@ Three screens, Home, History and Settings, switched by plain text tabs centred i
 the current one underlined in orange. The window
 follows the controller's `Activity` global (idle, holding, toggled, writing, with the microphone
 level).
-- **Home** (opens first), centred: the icon's wave drawn large with its orange cursor (grey at
+- **Home** (opens first), centred: an animated sun/moon theme toggle in the top right, the icon's wave drawn large with its orange cursor (grey at
   rest; while recording it turns light, grows and settles with the voice, and the cursor blinks;
   while writing it pulses), "Hold [Ctrl] [Win] and talk" with keycaps that light up while held,
   a line on the toggle shortcut, then usage totals (words, time spoken, and typing saved at 40

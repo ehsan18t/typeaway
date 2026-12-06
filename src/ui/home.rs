@@ -4,23 +4,26 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::spring;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, Animation, AnimationExt as _, AnyElement, App, IntoElement, ParentElement as _,
-    SharedString, Styled, Transformation, WeakEntity, div, pulsating_between, px, size, svg,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled,
+    Transformation, WeakEntity, Window, div, pulsating_between, px, radians, size, svg,
 };
 
 use super::history::{Dated, banner, grouped, list, minutes, row, waiting};
-use super::{MainView, Screen, list_microphones};
+use super::{MainView, Screen, list_microphones, sync_theme};
 use crate::WAVE_LARGE;
 use crate::app::Activity;
-use crate::config::{self, Config};
+use crate::config::{self, Config, ThemePreference};
 use crate::history::{EntryKind, History, StatsRange};
 
 /// How many dictations Home lists.
@@ -28,9 +31,15 @@ const RECENT: usize = 3;
 /// A typical typing speed, for how much time dictating saved.
 const TYPED_WORDS_PER_MINUTE: f64 = 40.;
 
-pub(super) fn render(view: &WeakEntity<MainView>, state: &MainView, cx: &App) -> AnyElement {
+pub(super) fn render(
+    view: &WeakEntity<MainView>,
+    state: &MainView,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let history = cx.global::<History>();
     v_flex()
+        .relative()
         .gap_8()
         .child(hero(cx))
         .child(stats(cx))
@@ -38,7 +47,126 @@ pub(super) fn render(view: &WeakEntity<MainView>, state: &MainView, cx: &App) ->
             this.child(banner(entry, view.clone(), cx))
         })
         .child(recent(view, state, cx))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .child(theme_toggle(window, cx)),
+        )
         .into_any_element()
+}
+
+/// Animated sun/moon pill toggle for quick light/dark switching from Home.
+fn theme_toggle(window: &mut Window, cx: &mut App) -> impl IntoElement {
+    // Every dimension is a multiple of 4 so 100%, 125%, 150%, and 200% DPI all land on exact
+    // integer pixels with zero top/bottom rounding drift.
+    const TRACK_W: f32 = 56.;
+    const TRACK_H: f32 = 32.;
+    const THUMB: f32 = 24.;
+    const INSET: f32 = 4.;
+    const TRAVEL: f32 = 24.;
+
+    let is_dark = cx.theme().is_dark();
+    let policy = cx.theme().motion_tokens().spring_move.with_epsilon(0.002);
+    let progress = spring(
+        "home-theme-toggle",
+        if is_dark { 1.0_f32 } else { 0.0_f32 },
+        policy,
+        window,
+        cx,
+    );
+    let clamped = progress.clamp(0., 1.);
+    let sun_scale = 1.0 - 0.15 * clamped;
+    let moon_scale = 0.85 + 0.15 * clamped;
+
+    let theme = cx.theme();
+    let (track_bg, hover_bg, thumb_bg) = if is_dark {
+        (theme.muted, theme.accent, theme.secondary_active)
+    } else {
+        (theme.secondary, theme.secondary_hover, theme.popover)
+    };
+    let sun_color = if is_dark {
+        theme.muted_foreground.opacity(0.6)
+    } else {
+        theme.primary
+    };
+    let moon_color = if is_dark {
+        theme.foreground
+    } else {
+        theme.muted_foreground.opacity(0.6)
+    };
+    let tip = if is_dark {
+        "Switch to light theme"
+    } else {
+        "Switch to dark theme"
+    };
+
+    div()
+        .id("home-theme-toggle")
+        .w(px(TRACK_W))
+        .h(px(TRACK_H))
+        .p(px(INSET))
+        .rounded_full()
+        .bg(track_bg)
+        .hover(move |this| this.bg(hover_bg))
+        .cursor_pointer()
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .on_click(|_, _, cx| {
+            let next = if cx.theme().is_dark() {
+                ThemePreference::Light
+            } else {
+                ThemePreference::Dark
+            };
+            config::update(cx, |c| c.theme = next);
+            sync_theme(None, cx);
+        })
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(progress * TRAVEL))
+                        .size(px(THUMB))
+                        .rounded_full()
+                        .bg(thumb_bg),
+                )
+                .child(
+                    h_flex()
+                        .relative()
+                        .size_full()
+                        .child(toggle_icon(
+                            IconName::Sun,
+                            sun_color,
+                            sun_scale,
+                            progress * 0.7,
+                        ))
+                        .child(toggle_icon(
+                            IconName::Moon,
+                            moon_color,
+                            moon_scale,
+                            (1.0 - progress) * -0.6,
+                        )),
+                ),
+        )
+}
+
+fn toggle_icon(icon: IconName, color: Hsla, scale: f32, angle: f32) -> impl IntoElement {
+    div()
+        .flex_1()
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            Icon::new(icon)
+                .size_4()
+                .text_color(color)
+                .transform(Transformation::scale(size(scale, scale)).with_rotation(radians(angle))),
+        )
 }
 
 /// The wave and how to dictate, saying what's happening while it does.

@@ -499,7 +499,7 @@ impl Render for MainView {
                         div()
                             .flex_1()
                             .min_h_0()
-                            .child(page(home::render(&view, self, cx))),
+                            .child(page(home::render(&view, self, window, cx))),
                     )
                     .child(home::footer(&view, self, cx))
                     .into_any_element(),
