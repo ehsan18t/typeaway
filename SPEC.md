@@ -350,14 +350,16 @@ level).
   shows for a moment); long ones fold to two lines with Show all. Copy and Remove show on
   hover; a failed one keeps its Retry visible. With history off it says so, with a switch to
   turn it on. Usage totals are kept even with history off, as numbers only.
-- **Settings:** a slim menu, General first (start with Windows, what shows while you talk;
+- **Settings:** a slim menu, General first (start with Windows, theme, what shows while you talk;
   diagnostics), then Speech (provider, model, key; smart formatting, searchable multi-select languages, vocabulary), Captions (translate-to
   language, translation model, max duration, silence timeout), Input (shortcuts, microphone),
   History (keep dictations, save recordings, how long, open folder, clear). Rows sit on soft
   panels, without outlines or a search box. Still to add: paste method.
-- **Theme:** always dark, `assets/theme.json` on top of gpui-kit's dark defaults, in the icon's
-  colours: ink background, warm off-white text, and its orange-red only for the main action,
-  focus, the text caret and errors.
+- **Theme:** System (default, follows OS light/dark changes live), Light, or Dark via
+  `assets/theme.json` on top of gpui-kit's defaults, applied consistently across the main window,
+  tray menu, dictation pill, and live captions overlay: warm ink or alabaster paper surfaces, high-
+  contrast neutral text, and the icon's orange-red for the main action, focus, the text caret, and
+  errors.
 
 ---
 

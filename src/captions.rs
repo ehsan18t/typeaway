@@ -6,32 +6,22 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, App, AppContext as _, Bounds, Context, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Task, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle,
-    WindowKind, WindowOptions, div, point, pulsating_between, px, rgb, rgba, size,
+    Animation, AnimationExt as _, App, AppContext as _, Bounds, Context, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Task, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowHandle, WindowKind, WindowOptions, div, point,
+    pulsating_between, px, size,
 };
 
 use crate::app::{Event, Events};
 use crate::config::{self, Config};
 use crate::os_window::{self, PhysicalRect};
+use crate::ui;
 
 const BARS: usize = 5;
-const TEXT: u32 = 0xf3_ee_e4;
-const INTERIM: u32 = 0xba_b5_ac;
-const MUTED: u32 = 0x8f_8b_84;
-const ACCENT: u32 = 0xff_5b_2e;
-const LIVE: u32 = 0x34_d3_99;
-const BACKGROUND: u32 = 0x17_17_1c;
-const BORDER: u32 = 0x2e_2e_36;
-/// The same colours, faded so the app underneath shows through while clicks pass to it. The text
-/// keeps full strength, and 60% of the dark background stays behind it to keep it readable.
-const BACKGROUND_THROUGH: u32 = 0x17_17_1c_99;
-const BORDER_THROUGH: u32 = 0x2e_2e_36_66;
-const BADGE_BG: u32 = 0x24_24_2c;
 
 const WINDOW_HEIGHT: f32 = 108.;
 const MAX_WIDTH: f32 = 640.;
@@ -76,9 +66,28 @@ pub struct Captions {
 }
 
 impl Render for Captions {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let has_text = !self.state.committed.is_empty() || !self.state.interim.is_empty();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let text = theme.popover_foreground;
+        let interim = text.opacity(0.75);
+        let muted = theme.muted_foreground;
         let click_through = effective_click_through(&self.state);
+        // Light surfaces need higher opacity under click-through so dark text stays legible over
+        // dark video or apps underneath.
+        let (bg, border) = if click_through {
+            let (bg_alpha, border_alpha) = if theme.is_dark() {
+                (0.6, 0.4)
+            } else {
+                (0.78, 0.55)
+            };
+            (
+                theme.popover.opacity(bg_alpha),
+                theme.input.opacity(border_alpha),
+            )
+        } else {
+            (theme.popover, theme.input)
+        };
+        let has_text = !self.state.committed.is_empty() || !self.state.interim.is_empty();
         let device_issue = self.state.device_issue.clone();
         let viewport_width = f32::from(window.viewport_size().width);
 
@@ -102,13 +111,13 @@ impl Render for Captions {
                             .capture_status
                             .clone()
                             .unwrap_or_else(|| "Listening to system audio…".into());
-                        this.child(div().w_full().text_color(rgb(MUTED)).child(empty_label))
+                        this.child(div().w_full().text_color(muted).child(empty_label))
                     })
                     .when(!self.state.committed.is_empty(), |this| {
                         this.child(
                             div()
                                 .w_full()
-                                .text_color(rgb(TEXT))
+                                .text_color(text)
                                 .child(self.state.committed.clone()),
                         )
                     })
@@ -116,7 +125,7 @@ impl Render for Captions {
                         this.child(
                             div()
                                 .w_full()
-                                .text_color(rgb(INTERIM))
+                                .text_color(interim)
                                 .child(format!("{}▍", self.state.interim)),
                         )
                     }),
@@ -128,21 +137,15 @@ impl Render for Captions {
             .py_2()
             .rounded_2xl()
             .overflow_hidden()
-            .map(|this| {
-                if click_through {
-                    this.bg(rgba(BACKGROUND_THROUGH))
-                        .border_color(rgba(BORDER_THROUGH))
-                } else {
-                    this.bg(rgb(BACKGROUND)).border_color(rgb(BORDER))
-                }
-            })
+            .bg(bg)
             .border_1()
-            .text_color(rgb(TEXT))
+            .border_color(border)
+            .text_color(text)
             .window_control_area(WindowControlArea::Drag)
-            .child(self.header(click_through, viewport_width))
+            .child(self.header(click_through, viewport_width, cx))
             .child(body)
             .when_some(device_issue, |this, message| {
-                this.child(device_issue_bar(&message))
+                this.child(device_issue_bar(&message, cx))
             })
             .when(has_text && self.state.device_issue.is_none(), |this| {
                 this.when_some(self.state.capture_status.clone(), |this, status| {
@@ -155,7 +158,7 @@ impl Render for Captions {
                             .pt_0p5()
                             .text_xs()
                             .line_height(px(16.))
-                            .text_color(rgb(MUTED))
+                            .text_color(muted)
                             .child(status),
                     )
                 })
@@ -166,7 +169,8 @@ impl Render for Captions {
 }
 
 impl Captions {
-    fn header(&self, click_through: bool, viewport_width: f32) -> impl IntoElement {
+    fn header(&self, click_through: bool, viewport_width: f32, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
         let stop_hint = self
             .state
             .stop_hint
@@ -186,8 +190,8 @@ impl Captions {
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .child(live_dot())
-                    .child(self.waveform()),
+                    .child(live_dot(theme.success))
+                    .child(self.waveform(theme.popover_foreground)),
             )
             .child(
                 h_flex()
@@ -202,7 +206,7 @@ impl Captions {
                             .truncate()
                             .text_xs()
                             .font_medium()
-                            .text_color(rgb(MUTED))
+                            .text_color(theme.muted_foreground)
                             .child("Live captions"),
                     )
                     .when_some(self.state.target_language.clone(), |this, target| {
@@ -213,9 +217,9 @@ impl Captions {
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_md()
-                                .bg(rgb(BADGE_BG))
+                                .bg(theme.secondary)
                                 .text_xs()
-                                .text_color(rgb(TEXT))
+                                .text_color(theme.popover_foreground)
                                 .child(format!("→ {target}")),
                         )
                     }),
@@ -227,7 +231,7 @@ impl Captions {
                         .truncate()
                         .text_xs()
                         .font_medium()
-                        .text_color(rgb(ACCENT))
+                        .text_color(theme.primary)
                         .child(notice),
                 )
             })
@@ -237,14 +241,15 @@ impl Captions {
                         .min_w_0()
                         .truncate()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(theme.muted_foreground)
                         .child(hint),
                 )
             })
-            .child(self.header_controls(click_through))
+            .child(self.header_controls(click_through, cx))
     }
 
-    fn header_controls(&self, click_through: bool) -> impl IntoElement {
+    fn header_controls(&self, click_through: bool, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
         h_flex()
             .flex_none()
             .items_center()
@@ -254,11 +259,11 @@ impl Captions {
                     .flex_none()
                     .whitespace_nowrap()
                     .text_xs()
-                    .text_color(rgb(if self.state.warning_soon {
-                        ACCENT
+                    .text_color(if self.state.warning_soon {
+                        theme.primary
                     } else {
-                        MUTED
-                    }))
+                        theme.muted_foreground
+                    })
                     .child(format!("{} / {}", self.state.elapsed, self.state.max_label)),
             )
             .map(|this| {
@@ -268,12 +273,12 @@ impl Captions {
                         Icon::new(Lucide::PointerOff)
                             .xsmall()
                             .flex_none()
-                            .text_color(rgb(MUTED)),
+                            .text_color(theme.muted_foreground),
                     )
                 } else {
                     this.when(os_window::CLICK_THROUGH_SUPPORTED, |this| {
                         this.child(
-                            header_button("captions-click-through", "Let clicks pass through")
+                            header_button("captions-click-through", "Let clicks pass through", cx)
                                 .on_click(|_, _, cx| {
                                     config::update(cx, |c| c.captions_click_through = true);
                                 })
@@ -281,7 +286,7 @@ impl Captions {
                         )
                     })
                     .child(
-                        header_button("captions-stop", "Stop live captions")
+                        header_button("captions-stop", "Stop live captions", cx)
                             .on_click(|_, _, cx| {
                                 cx.global::<Events>().send(Event::ToggleCaptions);
                             })
@@ -291,19 +296,19 @@ impl Captions {
             })
     }
 
-    fn waveform(&self) -> impl IntoElement {
+    fn waveform(&self, color: Hsla) -> impl IntoElement {
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(2.))
             .h(px(14.))
-            .children(self.levels.iter().map(|level| {
+            .children(self.levels.iter().map(move |level| {
                 div()
                     .w(px(2.5))
                     .h(px(3. + level * 11.))
                     .rounded_full()
-                    .bg(rgb(TEXT))
+                    .bg(color)
             }))
     }
 }
@@ -325,7 +330,14 @@ fn show_stop_hint(state: &ViewState, window_width: f32) -> bool {
 }
 
 /// A small header button. Occluding keeps the card's drag area from taking its clicks.
-fn header_button(id: &'static str, tip: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn header_button(
+    id: &'static str,
+    tip: &'static str,
+    cx: &App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let theme = cx.theme();
+    let hover_bg = theme.secondary;
+    let hover_text = theme.popover_foreground;
     div()
         .id(id)
         .occlude()
@@ -335,13 +347,19 @@ fn header_button(id: &'static str, tip: &'static str) -> gpui_kit::Stateful<gpui
         .px_1()
         .rounded_md()
         .text_xs()
-        .text_color(rgb(MUTED))
-        .hover(|this| this.bg(rgb(BADGE_BG)).text_color(rgb(TEXT)))
+        .text_color(theme.muted_foreground)
+        .hover(move |this| this.bg(hover_bg).text_color(hover_text))
         .cursor_pointer()
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
 }
 
-fn action_button(id: &'static str, label: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn action_button(
+    id: &'static str,
+    label: &'static str,
+    cx: &App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let theme = cx.theme();
+    let hover_border = theme.muted_foreground;
     div()
         .id(id)
         .occlude()
@@ -352,18 +370,18 @@ fn action_button(id: &'static str, label: &'static str) -> gpui_kit::Stateful<gp
         .px_2()
         .py_0p5()
         .rounded_md()
-        .bg(rgb(BADGE_BG))
+        .bg(theme.secondary)
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(theme.input)
         .text_xs()
         .font_medium()
-        .text_color(rgb(TEXT))
-        .hover(|this| this.border_color(rgb(MUTED)))
+        .text_color(theme.popover_foreground)
+        .hover(move |this| this.border_color(hover_border))
         .cursor_pointer()
         .child(label)
 }
 
-fn device_issue_bar(message: &SharedString) -> impl IntoElement {
+fn device_issue_bar(message: &SharedString, cx: &App) -> impl IntoElement {
     h_flex()
         .flex_none()
         .w_full()
@@ -380,7 +398,7 @@ fn device_issue_bar(message: &SharedString) -> impl IntoElement {
                 .truncate()
                 .text_xs()
                 .font_medium()
-                .text_color(rgb(ACCENT))
+                .text_color(cx.theme().primary)
                 .child(message.clone()),
         )
         .child(
@@ -389,12 +407,12 @@ fn device_issue_bar(message: &SharedString) -> impl IntoElement {
                 .items_center()
                 .gap_1p5()
                 .child(
-                    action_button("captions-retry-device", "Retry").on_click(|_, _, cx| {
+                    action_button("captions-retry-device", "Retry", cx).on_click(|_, _, cx| {
                         cx.global::<Events>().send(Event::RetryCaptionsDevice);
                     }),
                 )
                 .child(
-                    action_button("captions-default-device", "Use default output").on_click(
+                    action_button("captions-default-device", "Use default output", cx).on_click(
                         |_, _, cx| {
                             cx.global::<Events>().send(Event::UseDefaultCaptionsDevice);
                         },
@@ -403,12 +421,12 @@ fn device_issue_bar(message: &SharedString) -> impl IntoElement {
         )
 }
 
-fn live_dot() -> impl IntoElement {
+fn live_dot(color: Hsla) -> impl IntoElement {
     div()
         .flex_none()
         .size_2()
         .rounded_full()
-        .bg(rgb(LIVE))
+        .bg(color)
         .with_animation(
             "captions-live",
             Animation::new(Duration::from_millis(1400))
@@ -482,6 +500,7 @@ pub fn open(
         os_window::frameless(window);
         os_window::no_activate(window);
         os_window::resizable(window);
+        ui::observe_system_theme(window, cx);
         let initial = os_window::rect(window);
         if let Some((x, y, width, height)) = saved_rect(window, cx) {
             os_window::move_resize(window, x, y, width, height, cx);

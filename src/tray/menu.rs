@@ -27,7 +27,7 @@ use gpui_kit::{
 use crate::app::{CaptionsActive, Event, Events};
 use crate::choice::{Choice, language_values, recent_first, resolve_language_selection};
 use crate::config::{self, Config, Formatting, LIVE_CAPTIONS_SUPPORTED};
-use crate::{languages, os_window};
+use crate::{languages, os_window, ui};
 
 const MENU_WIDTH: Pixels = px(240.);
 /// A language list is this wide, its search box above the languages.
@@ -129,6 +129,7 @@ pub fn show(
     };
     cx.open_window(options, |window, cx| {
         os_window::frameless(window);
+        ui::observe_system_theme(window, cx);
         cx.new(|cx| {
             // Like any menu, it goes away when something else is clicked.
             cx.observe_window_activation(window, |_, window, cx| {

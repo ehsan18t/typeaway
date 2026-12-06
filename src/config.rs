@@ -50,6 +50,28 @@ impl Formatting {
     }
 }
 
+/// Colour theme preference for the window, tray menu, and overlays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
 /// What the overlay shows while the user speaks. It hides once they stop; errors show either way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -233,6 +255,7 @@ pub struct Config {
     pub captions_output_device_name: String,
     /// Device id from `audio::microphones`, or empty for the system default.
     pub microphone: String,
+    pub theme: ThemePreference,
     pub overlay: Overlay,
     /// Whether dictations are written to the history file.
     pub keep_history: bool,
@@ -272,6 +295,7 @@ impl Default for Config {
             captions_output_device: String::new(),
             captions_output_device_name: String::new(),
             microphone: String::new(),
+            theme: ThemePreference::default(),
             overlay: Overlay::default(),
             keep_history: true,
             save_audio: SaveAudio::default(),
@@ -591,16 +615,19 @@ captions_translate_to = \"ar\"
     #[test]
     fn debug_logging_defaults_false_and_round_trips() {
         assert!(!Config::default().debug_logging);
+        assert_eq!(Config::default().theme, super::ThemePreference::System);
         assert_eq!(Config::default().stats_range, super::StatsRange::Today);
 
         let legacy = Config::parse("smart = false\n").expect("parses legacy config");
         assert_eq!(legacy.formatting, super::Formatting::Off);
+        assert_eq!(legacy.theme, super::ThemePreference::System);
         assert!(!legacy.debug_logging);
         assert_eq!(legacy.stats_range, super::StatsRange::Today);
         assert_eq!(legacy.captions_output_device, "");
         assert_eq!(legacy.captions_output_device_name, "");
 
         let enabled = Config {
+            theme: super::ThemePreference::Light,
             debug_logging: true,
             stats_range: super::StatsRange::AllTime,
             captions_output_device: "wasapi:headset-1".into(),
@@ -609,6 +636,7 @@ captions_translate_to = \"ar\"
         };
         let encoded = toml::to_string(&enabled).expect("serializes");
         let decoded: Config = toml::from_str(&encoded).expect("deserializes");
+        assert_eq!(decoded.theme, super::ThemePreference::Light);
         assert!(decoded.debug_logging);
         assert_eq!(decoded.stats_range, super::StatsRange::AllTime);
         assert_eq!(decoded.captions_output_device, "wasapi:headset-1");

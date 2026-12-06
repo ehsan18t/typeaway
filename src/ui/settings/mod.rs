@@ -34,7 +34,8 @@ use super::MainView;
 use crate::autostart;
 use crate::choice::Choice;
 use crate::config::{
-    self, CaptionsMaxDuration, Config, Formatting, LIVE_CAPTIONS_SUPPORTED, Overlay, SilenceTimeout,
+    self, CaptionsMaxDuration, Config, Formatting, LIVE_CAPTIONS_SUPPORTED, Overlay,
+    SilenceTimeout, ThemePreference,
 };
 use crate::history::{self, History, Retention, SaveAudio};
 use crate::logging;
@@ -582,6 +583,10 @@ fn input_page(
 }
 
 fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) -> SettingPage {
+    let themes = ThemePreference::ALL
+        .iter()
+        .map(|t| (t.label().into(), t.label().into()))
+        .collect();
     let overlay = Overlay::ALL
         .iter()
         .map(|o| (o.label().into(), o.label().into()))
@@ -620,6 +625,24 @@ fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) ->
                             let _ = view.update(cx, MainView::refresh_autostart);
                         })
                 },
+            ),
+            setting_row(
+                "Theme",
+                None,
+                None,
+                Axis::Horizontal,
+                select(
+                    "select-theme",
+                    themes,
+                    |cx| cx.global::<Config>().theme.label().into(),
+                    |value, cx| {
+                        if let Some(&theme) =
+                            ThemePreference::ALL.iter().find(|t| value == t.label())
+                        {
+                            config::update(cx, |c| c.theme = theme);
+                        }
+                    },
+                ),
             ),
             setting_row(
                 "Dictation overlay",

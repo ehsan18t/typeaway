@@ -23,22 +23,58 @@ use gpui_kit::{
 };
 
 use crate::app::{Activity, CaptionsActive, KeyStoreError, Tokio};
-use crate::config::{Config, LIVE_CAPTIONS_SUPPORTED};
+use crate::config::{Config, LIVE_CAPTIONS_SUPPORTED, ThemePreference};
 use crate::history::History;
 use crate::{audio, os_window};
 use settings::{KeySaver, Props as SettingsProps, ShortcutRecorder};
 
 actions!(typeaway, [FocusSearch]);
 
-/// Loads the app's dark theme and shortcuts. Call once at startup.
+const LIGHT_THEME: &str = "Typeaway Light";
+const DARK_THEME: &str = "Typeaway Dark";
+const BUNDLED_THEMES: &str = include_str!("../../assets/theme.json");
+
+/// Loads the app's bundled light and dark themes and shortcuts. Call once at startup.
 pub fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-f", FocusSearch, None)]);
     ThemeRegistry::global_mut(cx)
-        .load_themes_from_str(include_str!("../../assets/theme.json"))
-        .expect("the bundled theme is valid");
-    let theme = ThemeRegistry::global(cx).themes()[&SharedString::from("Typeaway Dark")].clone();
-    Theme::global_mut(cx).apply_config(&theme);
-    Theme::change(ThemeMode::Dark, None, cx);
+        .load_themes_from_str(BUNDLED_THEMES)
+        .expect("the bundled themes are valid");
+    let themes = ThemeRegistry::global(cx).themes();
+    let light = themes[&SharedString::from(LIGHT_THEME)].clone();
+    let dark = themes[&SharedString::from(DARK_THEME)].clone();
+    Theme::update(cx, |theme| {
+        theme.light_theme = light;
+        theme.dark_theme = dark;
+    });
+    Theme::sync_system_appearance(None, cx);
+}
+
+/// Applies the configured theme, following `window`'s (or the OS's) appearance in System mode.
+pub fn sync_theme(window: Option<&Window>, cx: &mut App) {
+    let target = match cx.global::<Config>().theme {
+        ThemePreference::System => {
+            let appearance = window.map_or_else(|| cx.window_appearance(), Window::appearance);
+            ThemeMode::from(appearance)
+        }
+        ThemePreference::Light => ThemeMode::Light,
+        ThemePreference::Dark => ThemeMode::Dark,
+    };
+    if Theme::global(cx).mode != target {
+        Theme::change(target, None, cx);
+    }
+}
+
+/// Syncs the active theme with `window` now and whenever the OS switches light/dark mode.
+pub fn observe_system_theme(window: &Window, cx: &mut App) {
+    sync_theme(Some(window), cx);
+    window
+        .observe_window_appearance(|window, cx| {
+            if cx.global::<Config>().theme == ThemePreference::System {
+                sync_theme(Some(window), cx);
+            }
+        })
+        .detach();
 }
 
 /// Shows the window, creating it the first time.
@@ -70,6 +106,7 @@ fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
         ..TitleBar::window_options()
     };
     let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
+        observe_system_theme(window, cx);
         let view = cx.new(|cx| MainView::new(window, cx));
         let weak = view.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -512,4 +549,28 @@ fn page(content: impl IntoElement) -> AnyElement {
                 .child(content),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::{ThemeMode, ThemeSet};
+
+    use super::{BUNDLED_THEMES, DARK_THEME, LIGHT_THEME};
+
+    #[test]
+    fn bundled_theme_file_defines_valid_light_and_dark_themes() {
+        let set: ThemeSet = serde_json::from_str(BUNDLED_THEMES).expect("theme.json parses");
+        let dark = set
+            .themes
+            .iter()
+            .find(|t| t.name == DARK_THEME)
+            .expect("Typeaway Dark exists");
+        let light = set
+            .themes
+            .iter()
+            .find(|t| t.name == LIGHT_THEME)
+            .expect("Typeaway Light exists");
+        assert_eq!(dark.mode, ThemeMode::Dark);
+        assert_eq!(light.mode, ThemeMode::Light);
+    }
 }

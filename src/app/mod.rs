@@ -186,6 +186,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
     let (mut history, history_warning) = History::load_or_recover()?;
     history.prune_and_save(config.history_retention)?;
     cx.set_global(config);
+    ui::sync_theme(None, cx);
     cx.set_global(history);
     cx.set_global(Activity::Idle);
     cx.set_global(CaptionsActive(false));
@@ -432,6 +433,7 @@ impl Controller {
     }
 
     fn on_config_changed(&mut self, cx: &mut App) {
+        ui::sync_theme(None, cx);
         self.show_choices(false, cx);
         // Re-apply global hotkeys if they changed outside shortcut recording (e.g. "Clear").
         if self.hotkeys.is_some() {

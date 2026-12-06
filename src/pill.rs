@@ -1,14 +1,16 @@
 use std::time::Duration;
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, App, AppContext as _, Bounds, Context, IntoElement,
+    Animation, AnimationExt as _, App, AppContext as _, Bounds, Context, Hsla, IntoElement,
     ParentElement, Render, SharedString, Styled, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, div, point, pulsating_between, px, rgb, size, svg,
+    WindowHandle, WindowKind, WindowOptions, div, point, pulsating_between, px, size, svg,
 };
 
 use crate::WAVE;
 use crate::app::Activity;
 use crate::os_window::{self, PhysicalRect};
+use crate::ui;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
@@ -30,14 +32,13 @@ pub struct Pill {
 }
 
 const BARS: usize = 7;
-const TEXT: u32 = 0xf3_ee_e4;
-const MUTED: u32 = 0x8f_8b_84;
-const ACCENT: u32 = 0xff_5b_2e;
-const BACKGROUND: u32 = 0x17_17_1c;
-const BORDER: u32 = 0x2e_2e_36;
 
 impl Render for Pill {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let text = theme.popover_foreground;
+        let muted = theme.muted_foreground;
+        let accent = theme.primary;
         let pill = div()
             .flex()
             .items_center()
@@ -46,17 +47,17 @@ impl Render for Pill {
             .max_w_full()
             .px_4()
             .rounded_full()
-            .bg(rgb(BACKGROUND))
+            .bg(theme.popover)
             .border_1()
-            .border_color(rgb(BORDER))
-            .text_color(rgb(TEXT))
+            .border_color(theme.input)
+            .text_color(text)
             .text_size(px(13.))
             .whitespace_nowrap();
         let pill = match &self.state {
             State::Listening(heard) if heard.is_empty() => pill
-                .child(self.waveform())
-                .child(div().text_color(rgb(MUTED)).child("Listening")),
-            State::Listening(heard) => pill.child(self.waveform()).child(
+                .child(self.waveform(text))
+                .child(div().text_color(muted).child("Listening")),
+            State::Listening(heard) => pill.child(self.waveform(text)).child(
                 div()
                     .flex()
                     .items_center()
@@ -69,7 +70,7 @@ impl Render for Pill {
                             .text_ellipsis_start()
                             .child(heard.clone()),
                     )
-                    .child(cursor()),
+                    .child(cursor(accent)),
             ),
             State::Writing => pill
                 .child(
@@ -78,7 +79,7 @@ impl Render for Pill {
                         .flex_none()
                         .w(px(34.))
                         .h(px(18.))
-                        .text_color(rgb(TEXT))
+                        .text_color(text)
                         .with_animation(
                             "writing",
                             Animation::new(Duration::from_millis(1200))
@@ -87,36 +88,29 @@ impl Render for Pill {
                             Styled::opacity,
                         ),
                 )
-                .child(div().text_color(rgb(MUTED)).child("Writing it out")),
+                .child(div().text_color(muted).child("Writing it out")),
             State::Message(message) => {
                 let (title, detail) = message
                     .split_once(" · ")
                     .map_or((message.as_ref(), None), |(title, detail)| {
                         (title, Some(detail))
                     });
-                pill.child(
-                    div()
-                        .flex_none()
-                        .mx_1()
-                        .size_2()
-                        .rounded_full()
-                        .bg(rgb(ACCENT)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .min_w_0()
-                        .child(div().flex_none().child(sentence(title)))
-                        .children(detail.map(|detail| {
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_color(rgb(MUTED))
-                                .child(format!("· {detail}"))
-                        })),
-                )
+                pill.child(div().flex_none().mx_1().size_2().rounded_full().bg(accent))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .min_w_0()
+                            .child(div().flex_none().child(sentence(title)))
+                            .children(detail.map(|detail| {
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_color(muted)
+                                    .child(format!("· {detail}"))
+                            })),
+                    )
             }
         };
         // The window is wider than most states need, so the pill sits in its middle.
@@ -130,31 +124,31 @@ impl Render for Pill {
 }
 
 impl Pill {
-    fn waveform(&self) -> impl IntoElement {
+    fn waveform(&self, color: Hsla) -> impl IntoElement {
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(2.))
             .h(px(18.))
-            .children(self.levels.iter().map(|level| {
+            .children(self.levels.iter().map(move |level| {
                 div()
                     .w(px(3.))
                     .h(px(4. + level * 14.))
                     .rounded_full()
-                    .bg(rgb(TEXT))
+                    .bg(color)
             }))
     }
 }
 
 /// Where the next words will land, blinking like a text cursor.
-fn cursor() -> impl IntoElement {
+fn cursor(color: Hsla) -> impl IntoElement {
     div()
         .flex_none()
         .ml(px(1.))
         .w(px(2.))
         .h(px(15.))
-        .bg(rgb(ACCENT))
+        .bg(color)
         .with_animation(
             "cursor",
             Animation::new(Duration::from_millis(1000))
@@ -202,6 +196,7 @@ pub fn open(
     cx.open_window(options, |window, cx| {
         os_window::frameless(window);
         os_window::no_activate(window);
+        ui::observe_system_theme(window, cx);
         let default_origin = os_window::rect(window).map(|r| (r.left, r.top));
         cx.new(|cx| {
             cx.observe_global::<Activity>(|pill: &mut Pill, cx| {
