@@ -256,6 +256,23 @@ impl LanguageList {
     fn choice(&self, ix: IndexPath) -> Option<&Choice> {
         self.shown.get(ix.section)?.items.get(ix.row)
     }
+
+    fn filter(&mut self, query: &str) {
+        self.query = query.trim().to_owned().into();
+        self.shown = self
+            .groups
+            .iter()
+            .filter_map(|group| {
+                let items: Vec<_> = group
+                    .items
+                    .iter()
+                    .filter(|c| c.matches(&self.query))
+                    .cloned()
+                    .collect();
+                (!items.is_empty()).then(|| SearchableGroup::new(group.title.clone()).items(items))
+            })
+            .collect();
+    }
 }
 
 impl ListDelegate for LanguageList {
@@ -267,15 +284,7 @@ impl ListDelegate for LanguageList {
         _: &mut Window,
         _: &mut Context<ListState<Self>>,
     ) -> Task<()> {
-        self.query = query.trim().to_owned().into();
-        self.shown = self
-            .groups
-            .iter()
-            .map(|group| {
-                let matches = group.items.iter().filter(|c| c.matches(&self.query));
-                SearchableGroup::new(group.title.clone()).items(matches.cloned())
-            })
-            .collect();
+        self.filter(query);
         Task::ready(())
     }
 
@@ -440,25 +449,26 @@ impl TrayMenu {
     fn menu(&self, view: &WeakEntity<Self>, cx: &App) -> Vec<AnyElement> {
         let opener = |id: &'static str, label: &'static str, list: Option<List>| {
             let hover = view.clone();
-            let click = view.clone();
             row(id, label, cx)
-                .when_some(list, |this, _| {
+                .when_some(list, |this, target| {
+                    let click = view.clone();
                     this.child(
                         Icon::new(IconName::ChevronRight)
                             .small()
                             .text_color(cx.theme().muted_foreground),
                     )
-                })
-                .when(list.is_some() && self.open == list, |this| {
-                    this.bg(cx.theme().list_hover)
+                    .when(self.open == Some(target), |this| {
+                        this.bg(cx.theme().list_hover)
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            click.update(cx, |menu, cx| menu.set_open(Some(target), window, cx));
+                    })
                 })
                 .on_hover(move |&hovered, window, cx| {
                     if hovered {
                         let _ = hover.update(cx, |menu, cx| menu.set_open(list, window, cx));
                     }
-                })
-                .on_click(move |_, window, cx| {
-                    let _ = click.update(cx, |menu, cx| menu.set_open(list, window, cx));
                 })
         };
         let captions_active = cx.global::<CaptionsActive>().0;
@@ -629,4 +639,70 @@ fn divider(cx: &App) -> impl IntoElement {
         .flex()
         .items_center()
         .child(div().w_full().h_px().bg(cx.theme().border))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::SharedString;
+    use gpui_kit::component::IndexPath;
+
+    use super::{DIVIDER, LIVE_CAPTIONS_SUPPORTED, LanguageList, List, PADDING, ROW, menu_height};
+    use crate::choice::recent_first;
+
+    fn sample_languages() -> LanguageList {
+        let s = SharedString::new_static;
+        let all = [
+            (s(""), s("Auto-detect")),
+            (s("bn-BD"), s("Bengali (Bangladesh)")),
+            (s("en-US"), s("English (US)")),
+            (s("ja-JP"), s("Japanese")),
+        ];
+        let recent = vec!["en-US".to_owned()];
+        LanguageList {
+            groups: recent_first(&all, &recent),
+            ..LanguageList::default()
+        }
+    }
+
+    #[test]
+    fn search_drops_empty_recent_group_so_first_index_resolves() {
+        let mut list = sample_languages();
+        list.filter("bengali");
+        assert_eq!(list.shown.len(), 1);
+        assert_eq!(list.shown[0].title, "All languages");
+        assert_eq!(
+            list.choice(IndexPath::default()).map(|c| c.value.as_ref()),
+            Some("bn-BD"),
+        );
+
+        list.filter("  english ");
+        assert_eq!(list.shown.len(), 2);
+        assert_eq!(list.shown[0].title, "Recent");
+        assert_eq!(
+            list.choice(IndexPath::default()).map(|c| c.value.as_ref()),
+            Some("en-US"),
+        );
+
+        list.filter("klingon");
+        assert!(list.shown.is_empty());
+        assert!(list.choice(IndexPath::default()).is_none());
+
+        list.filter("");
+        assert_eq!(list.shown.len(), 2);
+        assert_eq!(list.shown[0].items.len(), 1);
+        assert_eq!(list.shown[1].items.len(), 4);
+    }
+
+    #[test]
+    fn menu_height_matches_submenu_row_offsets() {
+        let last_list = if LIVE_CAPTIONS_SUPPORTED {
+            List::Translate
+        } else {
+            List::Languages
+        };
+        assert_eq!(
+            last_list.row_top() + ROW + DIVIDER + ROW + PADDING,
+            menu_height(),
+        );
+    }
 }
