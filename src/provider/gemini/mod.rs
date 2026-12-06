@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use super::{
     CaptionAudio, CaptionRequest, Error, Formatting, KeySource, Model, OnCaptionUpdate, OnInterim,
-    Provider, Request,
+    Provider, Request, Transcribed,
 };
 use crate::audio::Chunk;
 use crate::keys::ApiKey;
@@ -89,21 +89,14 @@ impl Provider for Gemini {
         request: Request,
         audio: UnboundedReceiver<Chunk>,
         on_interim: OnInterim,
-    ) -> BoxFuture<'static, Result<String, Error>> {
+    ) -> BoxFuture<'static, Result<Transcribed, Error>> {
         async move {
             let text = if request.model == LIVE_MODEL {
                 live::run(&request, audio, &on_interim).await?
             } else {
                 batch::transcribe(&request, audio).await?
             };
-            if (request.model == LIVE_MODEL || request.model == TRANSCRIBE_MODEL)
-                && let Formatting::Custom(rules) = &request.formatting
-                && !text.trim().is_empty()
-            {
-                return batch::format_transcript(&request.key, &text, rules, &request.vocabulary)
-                    .await;
-            }
-            Ok(text)
+            Ok(finish_formatting(batch::REST_URL, &request, text).await)
         }
         .boxed()
     }
@@ -116,6 +109,38 @@ impl Provider for Gemini {
     ) -> BoxFuture<'static, Result<(), Error>> {
         async move { captions::stream(&request, audio, &on_update).await }.boxed()
     }
+}
+
+/// Runs the secondary custom formatting pass for dedicated transcribe models, falling back to the
+/// already-succeeded verbatim text with a user-visible notice if formatting fails.
+async fn finish_formatting(rest_url: &str, request: &Request, text: String) -> Transcribed {
+    if (request.model == LIVE_MODEL || request.model == TRANSCRIBE_MODEL)
+        && let Formatting::Custom(rules) = &request.formatting
+        && !text.trim().is_empty()
+    {
+        return match batch::format_transcript_at(
+            rest_url,
+            &request.key,
+            &text,
+            rules,
+            &request.vocabulary,
+        )
+        .await
+        {
+            Ok(formatted) => Transcribed::from(formatted),
+            Err(err) => {
+                tracing::warn!(
+                    category = err.category(),
+                    "custom formatting failed; keeping verbatim transcript"
+                );
+                Transcribed {
+                    text,
+                    notice: Some(format!("Formatting skipped · Used verbatim ({err})")),
+                }
+            }
+        };
+    }
+    Transcribed::from(text)
 }
 
 /// The dedicated transcription models take these settings as config; general models get a prompt.
@@ -262,5 +287,24 @@ mod test_support {
             req
         });
         (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn custom_format_failure_keeps_verbatim_transcript_with_notice() {
+        let (url, handle) = spawn_http_once(
+            "429 Too Many Requests",
+            r#"{"error":{"message":"Quota exceeded"}}"#,
+        )
+        .await;
+        let req = test_request(
+            super::LIVE_MODEL,
+            "key",
+            Formatting::Custom("Clean up.".into()),
+        );
+        let out = super::finish_formatting(&url, &req, "keep these words".into()).await;
+        assert_eq!(out.text, "keep these words");
+        let notice = out.notice.expect("non-fatal notice");
+        assert!(notice.starts_with("Formatting skipped · Used verbatim ("));
+        handle.await.expect("server");
     }
 }

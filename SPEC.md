@@ -105,11 +105,12 @@ doesn't work on Linux), **Slint / iced** (no advantage here over gpui-kit's comp
 
 Features we get from the API instead of building them:
 - **Cleanup:** Dictation smart formatting supports **Off** (`VERBATIM`), **Auto** (`SMART` on
-  dedicated transcribe models, or the immutable built-in formatting rules on general batch models —
-  unaffected by any Custom edits), and **Custom** (editable copy seeded from the built-in rules:
-  dedicated transcribe models run in `VERBATIM` followed by a fast text-only
-  `gemini-3.5-flash-lite` pass with `systemInstruction` guardrails; general batch models apply the
-  custom rules directly in their prompt).
+  dedicated transcribe models, or the immutable built-in rewrite/grammar/list rules on general batch
+  models — unaffected by any Custom edits), and **Custom** (editable copy seeded from the built-in
+  rules: dedicated transcribe models run in `VERBATIM` followed by a second text-only
+  `gemini-3.5-flash-lite` request with `systemInstruction` guardrails — using Flash-Lite's own
+  per-model quota and keeping the verbatim text with a pill notice if that pass fails; general
+  batch models apply the custom rules directly in their single prompt).
 - **Custom vocabulary:** `customVocabulary`, up to 1,000 terms (best around 100).
 - **Languages:** `languageCodes` accepts one or more BCP-47 codes (e.g. `["bn-BD", "en-US"]` for
   mixed-language / code-switching speech), or empty (`[]`) for automatic detection across 85+

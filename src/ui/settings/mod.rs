@@ -33,12 +33,11 @@ use gpui_kit::{
 use super::MainView;
 use crate::autostart;
 use crate::config::{
-    self, CaptionsMaxDuration, Config, DEFAULT_FORMATTING_RULES, Formatting,
-    LIVE_CAPTIONS_SUPPORTED, Overlay, SilenceTimeout,
+    self, CaptionsMaxDuration, Config, Formatting, LIVE_CAPTIONS_SUPPORTED, Overlay, SilenceTimeout,
 };
 use crate::history::{self, History, Retention, SaveAudio};
 use crate::logging;
-use crate::provider;
+use crate::provider::{self, DEFAULT_FORMATTING_RULES};
 use key_saver::set_provider;
 use pickers::{
     formatting_rules_input, languages_picker, select, translate_picker, vocabulary_input,
@@ -466,7 +465,7 @@ fn recognition_group(config: &Config) -> SettingGroup {
             "Formatting rules",
             Some((
                 "tip-formatting-rules",
-                "Applied after verbatim transcription. Leave blank to keep verbatim text.",
+                "Instructions for cleaning up dictated text. Does not affect Auto.",
             )),
             None,
             Axis::Vertical,

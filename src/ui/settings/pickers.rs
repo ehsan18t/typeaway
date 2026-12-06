@@ -11,8 +11,9 @@ use gpui_kit::{
 };
 
 use crate::choice::{Choice, choices, language_values, recent_first, resolve_language_selection};
-use crate::config::{self, Config, DEFAULT_FORMATTING_RULES};
+use crate::config::{self, Config};
 use crate::languages;
+use crate::provider::DEFAULT_FORMATTING_RULES;
 
 struct Picker<T, D: SearchableListDelegate<Item = Choice> + 'static> {
     combobox: Entity<ComboboxState<D>>,

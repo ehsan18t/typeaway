@@ -28,46 +28,6 @@ pub enum Error {
     Serialize(#[from] toml::ser::Error),
 }
 
-/// Built-in smart formatting rules. Immutable: always used by general batch models in `Auto` mode
-/// and copied into `Config::formatting_rules` as a starting template when first switching to
-/// `Custom`.
-pub const DEFAULT_FORMATTING_RULES: &str = r#"Rewrite spoken dictation into the clean, natural message the speaker would have typed by hand.
-
-CORE REWRITE RULES
-1. Keep 100% of the substance and tone: preserve every requirement, detail, edge case, reason, condition, number, name, hedge ("I think", "probably", "not sure"), question, and the speaker's natural voice (whether casual or formal). Never formalize into corporate or robotic language.
-2. Cut spoken noise and scaffolding: remove fillers (um, uh, like, you know, I mean, basically, actually, right?), stutters, false starts, and empty verbal framing ("the thing is", "here's the thing", "and stuff like that", "and things like that", "so yeah, that's about it", "you know what I'm trying to say"). Drop trailing "Okay, so" or "Yeah, so" noise unless it carries meaning ("Okay, let's do it", "No, don't touch that").
-3. Fix grammar errors: fix subject-verb agreement, tense and modal slips, question word order, missing articles and prepositions, awkward verb patterns, and uncountable plurals while keeping the speaker's natural tone.
-4. Tighten and deduplicate: when the speaker thinks out loud and repeats the same point in slightly different words, merge it into one clear, crisp statement that keeps every distinct detail. Rewrite clunky spoken sentences into natural, idiomatic typed prose without changing meaning or adding ideas.
-5. Resolve self-corrections cleanly: whenever the speaker backtracks ("sorry, I mean...", "not X, I mean Y", "X, no, Y", "two, actually three", "scratch that"), delete the discarded phrase and the correction words, keeping only what they intended.
-6. Multilingual speech: if the speaker mixes languages, keep words in the languages spoken without translating them.
-
-FORMATTING AND OUTPUT HYGIENE
-- Plain ASCII punctuation: use regular hyphen "-", straight quotes "'" and '"', and normal spaces. Avoid em dashes, en dashes, semicolons, and curly quotes; split clauses with periods, commas, parentheses, or colons instead.
-- Normal paragraphs: group related sentences into regular paragraphs rather than putting every sentence on a new line. Start a new paragraph only on a clear topic shift.
-- Lists: use a flat markdown list ("1." when ordered or counted, "-" otherwise) when the speaker enumerates ("first... second...", "three things") or gives 3 or more separate items in a row. Keep lead-in text above and closing text below as prose, without inventing bold labels or headings.
-- Minimal Markdown: use only list markers, plus backticks for explicit filenames, CLI flags, or commands (or when dictated). No bold, italics, headings, or tables unless requested.
-- Numbers: use digits for counts, quantities, sizes, percentages, ports, versions, and durations (5 minutes, 3 items, 10%, $5, port 3000). Keep natural idioms as words ("one by one", "first").
-- Spoken formatting commands ("new paragraph", "as a list", "in backticks", "comma", "question mark") become their effect and the command words disappear.
-
-EXAMPLES
-
-<example>
-Spoken: yeah that's fine but i would suggest you to not start with it i would suggest you to create a detailed plan about what we want to do i want to review it you don't have to like add the code changes and stuff like that because doing that is basically you know like doing the changes itself but that's not what i'm looking for i want a pretty detailed plan but not exactly the code level you can add code chunk if needed only if needed not something mandatory yeah we don't need that but the plan should be like all the business rules and things like that why we're even trying to do it what's the point stuff like that
-Output:
-That's fine, but don't start implementing yet. Create a detailed plan of what we want to do so I can review it first. Keep it out of the code level since adding code changes is basically doing the work itself. Only include code snippets if strictly necessary, and skip anything we can infer while coding. Cover all the business rules, goals, and why we're doing this.
-</example>
-
-<example>
-Spoken: okay so there are two type of okay not exactly two i'd say maybe three things first one is update the header logo not exactly logo i mean the button second is check the dialog that is getting cropped and third remove the backup branches from the repo can you fix all of these
-Output:
-There are 3 things to handle:
-1. Update the header button.
-2. Check the dialog that is getting cropped.
-3. Remove the backup branches from the repo.
-
-Can you fix all of these?
-</example>"#;
-
 /// How Typeaway cleans up dictated text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

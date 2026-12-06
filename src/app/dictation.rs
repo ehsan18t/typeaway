@@ -12,7 +12,7 @@ use crate::config::{Config, Overlay};
 use crate::history::{self, History, SaveAudio, Transcript};
 use crate::paste;
 use crate::pill::State;
-use crate::provider::{self, Outcome, Provider};
+use crate::provider::{self, Outcome, Provider, Transcribed};
 use crate::session::{Command, Input, Session};
 
 /// Maximum length of a single recording session, matching the Gemini Live API cap.
@@ -394,11 +394,11 @@ impl Controller {
                 );
                 return self.message("Didn't catch anything".into(), cx);
             }
-            ClassifiedOutcome::Text(text) => Ok(text),
+            ClassifiedOutcome::Text(transcribed) => Ok(transcribed),
             ClassifiedOutcome::Failed { category, message } => Err((category, message)),
         };
         let transcript = match &result {
-            Ok(text) => Transcript::Text(text.clone()),
+            Ok(transcribed) => Transcript::Text(transcribed.text.clone()),
             Err((_, msg)) => Transcript::Failed(msg.clone()),
         };
         let retryable_id = match job.kind {
@@ -412,23 +412,29 @@ impl Controller {
             }
         };
         match result {
-            Ok(text) => {
+            Ok(transcribed) => {
                 tracing::info!(
                     job_id,
                     kind = ?job.kind,
                     empty = false,
                     audio_secs = seconds,
                     elapsed_ms,
-                    word_count = text.split_whitespace().count(),
+                    word_count = transcribed.text.split_whitespace().count(),
                     "job ended"
                 );
                 if !matches!(job.kind, Job::RetryEntry(_)) {
-                    self.paste(job.id, text, job.target);
+                    self.paste(job.id, transcribed.text, job.target);
                 }
-                if job.limit_hit {
-                    self.message("Session limit reached".into(), cx);
-                } else {
-                    self.hide(cx);
+                match (job.limit_hit, transcribed.notice) {
+                    (true, Some(notice)) => {
+                        self.message(
+                            format!("Session limit reached · {}", notice.replace(" · ", " — ")),
+                            cx,
+                        );
+                    }
+                    (true, None) => self.message("Session limit reached".into(), cx),
+                    (false, Some(notice)) => self.message(notice, cx),
+                    (false, None) => self.hide(cx),
                 }
             }
             Err((category, err)) => {
@@ -477,7 +483,7 @@ fn should_record_failed_dictation(audio: &[u8]) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 enum ClassifiedOutcome {
     SilentEmpty,
-    Text(String),
+    Text(Transcribed),
     Failed {
         category: &'static str,
         message: String,
@@ -489,12 +495,12 @@ enum ClassifiedOutcome {
 /// never lost. Silent taps, and silent holds whose recording wouldn't be kept for Retry, pass
 /// without polluting History.
 fn classify_outcome(
-    result: Result<String, provider::Error>,
+    result: Result<Transcribed, provider::Error>,
     audio: &[u8],
     keeps_failed_audio: bool,
 ) -> ClassifiedOutcome {
     match result {
-        Ok(text) if text.trim().is_empty() => {
+        Ok(transcribed) if transcribed.text.trim().is_empty() => {
             let long_enough = keeps_failed_audio && audio.len() >= MIN_KEPT_EMPTY_BYTES;
             if long_enough || audio::has_speech(audio) {
                 ClassifiedOutcome::Failed {
@@ -505,7 +511,7 @@ fn classify_outcome(
                 ClassifiedOutcome::SilentEmpty
             }
         }
-        Ok(text) => ClassifiedOutcome::Text(text),
+        Ok(transcribed) => ClassifiedOutcome::Text(transcribed),
         Err(err) => ClassifiedOutcome::Failed {
             category: err.category(),
             message: err.to_string(),
@@ -651,18 +657,18 @@ mod tests {
         };
         let tap = vec![0u8; BYTES_PER_SECOND / 2];
         assert_eq!(
-            classify_outcome(Ok(String::new()), &tap, true),
+            classify_outcome(Ok(String::new().into()), &tap, true),
             ClassifiedOutcome::SilentEmpty
         );
         // A second or more is kept for Retry even when the speech check heard nothing...
         let long_hold = vec![0u8; BYTES_PER_SECOND];
         assert_eq!(
-            classify_outcome(Ok(String::new()), &long_hold, true),
+            classify_outcome(Ok(String::new().into()), &long_hold, true),
             empty_failure
         );
         // ...unless its recording wouldn't be saved, which would leave an entry with no Retry.
         assert_eq!(
-            classify_outcome(Ok(String::new()), &long_hold, false),
+            classify_outcome(Ok(String::new().into()), &long_hold, false),
             ClassifiedOutcome::SilentEmpty
         );
 
@@ -673,7 +679,7 @@ mod tests {
             audible.extend_from_slice(&loud_sample);
         }
         assert_eq!(
-            classify_outcome(Ok("   ".into()), &audible, false),
+            classify_outcome(Ok("   ".to_owned().into()), &audible, false),
             empty_failure
         );
     }
