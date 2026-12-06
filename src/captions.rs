@@ -76,10 +76,11 @@ pub struct Captions {
 }
 
 impl Render for Captions {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let has_text = !self.state.committed.is_empty() || !self.state.interim.is_empty();
         let click_through = effective_click_through(&self.state);
         let device_issue = self.state.device_issue.clone();
+        let viewport_width = f32::from(window.viewport_size().width);
 
         // `flex_none().w_full()` inside a `justify_end().overflow_hidden()` viewport keeps Taffy
         // from shrinking the text block, pinning the newest 2-3 lines at the bottom.
@@ -126,6 +127,7 @@ impl Render for Captions {
             .px_4()
             .py_2()
             .rounded_2xl()
+            .overflow_hidden()
             .map(|this| {
                 if click_through {
                     this.bg(rgba(BACKGROUND_THROUGH))
@@ -137,7 +139,7 @@ impl Render for Captions {
             .border_1()
             .text_color(rgb(TEXT))
             .window_control_area(WindowControlArea::Drag)
-            .child(self.header(click_through))
+            .child(self.header(click_through, viewport_width))
             .child(body)
             .when_some(device_issue, |this, message| {
                 this.child(device_issue_bar(&message))
@@ -148,8 +150,11 @@ impl Render for Captions {
                         div()
                             .flex_none()
                             .w_full()
+                            .min_w_0()
+                            .truncate()
                             .pt_0p5()
                             .text_xs()
+                            .line_height(px(16.))
                             .text_color(rgb(MUTED))
                             .child(status),
                     )
@@ -161,21 +166,40 @@ impl Render for Captions {
 }
 
 impl Captions {
-    fn header(&self, click_through: bool) -> impl IntoElement {
+    fn header(&self, click_through: bool, viewport_width: f32) -> impl IntoElement {
+        let stop_hint = self
+            .state
+            .stop_hint
+            .clone()
+            .filter(|_| show_stop_hint(&self.state, viewport_width));
+
         h_flex()
             .flex_none()
+            .w_full()
+            .min_w_0()
             .items_center()
-            .justify_between()
-            .gap_3()
+            .gap_2()
             .pb_1()
+            .line_height(px(16.))
             .child(
                 h_flex()
+                    .flex_none()
                     .items_center()
                     .gap_2()
                     .child(live_dot())
-                    .child(self.waveform())
+                    .child(self.waveform()),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .font_medium()
                             .text_color(rgb(MUTED))
@@ -184,6 +208,8 @@ impl Captions {
                     .when_some(self.state.target_language.clone(), |this, target| {
                         this.child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_md()
@@ -194,63 +220,75 @@ impl Captions {
                         )
                     }),
             )
+            .when_some(self.state.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(rgb(ACCENT))
+                        .child(notice),
+                )
+            })
+            .when_some(stop_hint, |this, hint| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(hint),
+                )
+            })
+            .child(self.header_controls(click_through))
+    }
+
+    fn header_controls(&self, click_through: bool) -> impl IntoElement {
+        h_flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .when_some(self.state.notice.clone(), |this, notice| {
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(if self.state.warning_soon {
+                        ACCENT
+                    } else {
+                        MUTED
+                    }))
+                    .child(format!("{} / {}", self.state.elapsed, self.state.max_label)),
+            )
+            .map(|this| {
+                if click_through {
+                    // Nothing here can be clicked; the tray menu turns this off.
+                    this.child(
+                        Icon::new(Lucide::PointerOff)
+                            .xsmall()
+                            .flex_none()
+                            .text_color(rgb(MUTED)),
+                    )
+                } else {
+                    this.when(os_window::CLICK_THROUGH_SUPPORTED, |this| {
                         this.child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(rgb(ACCENT))
-                                .child(notice),
+                            header_button("captions-click-through", "Let clicks pass through")
+                                .on_click(|_, _, cx| {
+                                    config::update(cx, |c| c.captions_click_through = true);
+                                })
+                                .child(Icon::new(Lucide::PointerOff).xsmall()),
                         )
                     })
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(if self.state.warning_soon {
-                                ACCENT
-                            } else {
-                                MUTED
-                            }))
-                            .child(format!("{} / {}", self.state.elapsed, self.state.max_label)),
-                    )
-                    .when_some(self.state.stop_hint.clone(), |this, hint| {
-                        this.child(div().text_xs().text_color(rgb(MUTED)).child(hint))
-                    })
-                    .map(|this| {
-                        if click_through {
-                            // Nothing here can be clicked; the tray menu turns this off.
-                            this.child(
-                                Icon::new(Lucide::PointerOff)
-                                    .xsmall()
-                                    .text_color(rgb(MUTED)),
-                            )
-                        } else {
-                            this.when(os_window::CLICK_THROUGH_SUPPORTED, |this| {
-                                this.child(
-                                    header_button(
-                                        "captions-click-through",
-                                        "Let clicks pass through",
-                                    )
-                                    .on_click(|_, _, cx| {
-                                        config::update(cx, |c| c.captions_click_through = true);
-                                    })
-                                    .child(Icon::new(Lucide::PointerOff).xsmall()),
-                                )
+                        header_button("captions-stop", "Stop live captions")
+                            .on_click(|_, _, cx| {
+                                cx.global::<Events>().send(Event::ToggleCaptions);
                             })
-                            .child(
-                                header_button("captions-stop", "Stop live captions")
-                                    .on_click(|_, _, cx| {
-                                        cx.global::<Events>().send(Event::ToggleCaptions);
-                                    })
-                                    .child("×"),
-                            )
-                        }
-                    }),
-            )
+                            .child("×"),
+                    )
+                }
+            })
     }
 
     fn waveform(&self) -> impl IntoElement {
@@ -270,12 +308,29 @@ impl Captions {
     }
 }
 
+/// Whether the header has room for the stop-shortcut hint without crowding the title, translation
+/// badge, or warning notice.
+fn show_stop_hint(state: &ViewState, window_width: f32) -> bool {
+    if state.stop_hint.is_none() {
+        return false;
+    }
+    let mut min_width = 420.;
+    if state.target_language.is_some() {
+        min_width += 80.;
+    }
+    if state.notice.is_some() {
+        min_width += 100.;
+    }
+    window_width >= min_width
+}
+
 /// A small header button. Occluding keeps the card's drag area from taking its clicks.
 fn header_button(id: &'static str, tip: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
         .occlude()
         .flex()
+        .flex_none()
         .items_center()
         .px_1()
         .rounded_md()
@@ -291,7 +346,9 @@ fn action_button(id: &'static str, label: &'static str) -> gpui_kit::Stateful<gp
         .id(id)
         .occlude()
         .flex()
+        .flex_none()
         .items_center()
+        .whitespace_nowrap()
         .px_2()
         .py_0p5()
         .rounded_md()
@@ -310,14 +367,17 @@ fn device_issue_bar(message: &SharedString) -> impl IntoElement {
     h_flex()
         .flex_none()
         .w_full()
+        .min_w_0()
         .items_center()
         .justify_between()
         .gap_2()
         .pt_1()
+        .line_height(px(16.))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
+                .truncate()
                 .text_xs()
                 .font_medium()
                 .text_color(rgb(ACCENT))
@@ -532,11 +592,20 @@ pub fn update(handle: WindowHandle<Captions>, state: ViewState, cx: &mut App) ->
     }
 }
 
+fn push_level_sample(levels: &mut [f32; BARS], level: f32) -> bool {
+    if level == 0. && levels.iter().all(|&bar| bar == 0.) {
+        return false;
+    }
+    levels.rotate_left(1);
+    levels[BARS - 1] = level;
+    true
+}
+
 pub fn push_level(handle: WindowHandle<Captions>, level: f32, cx: &mut App) {
     let _ = handle.update(cx, |captions, _, cx| {
-        captions.levels.rotate_left(1);
-        captions.levels[BARS - 1] = level;
-        cx.notify();
+        if push_level_sample(&mut captions.levels, level) {
+            cx.notify();
+        }
     });
 }
 
@@ -565,7 +634,11 @@ pub fn rect(handle: WindowHandle<Captions>, cx: &mut App) -> Option<PhysicalRect
 
 #[cfg(test)]
 mod tests {
-    use super::{VISIBLE_TAIL_CHARS, tail_slice};
+    use super::{
+        BARS, MAX_WIDTH, MIN_WIDTH, RESIZE_MIN, VISIBLE_TAIL_CHARS, ViewState,
+        effective_click_through, push_level_sample, show_stop_hint, tail_join, tail_slice,
+    };
+    use crate::os_window;
 
     #[test]
     fn tail_slice_keeps_short_text_and_snaps_long_text_to_word_boundary() {
@@ -575,5 +648,75 @@ mod tests {
         assert!(tail.chars().count() <= VISIBLE_TAIL_CHARS);
         assert!(tail.ends_with("alpha beta gamma"));
         assert!(!tail.starts_with(char::is_whitespace));
+    }
+
+    #[test]
+    fn tail_join_handles_empty_long_and_joined_boundaries() {
+        assert_eq!(tail_join("", "  hello world  "), "hello world");
+        assert_eq!(tail_join("", "   "), "");
+        assert_eq!(tail_join("archived line", ""), "archived line");
+        assert_eq!(tail_join("archived line", "   "), "archived line");
+        assert_eq!(tail_join("first", "second"), "first second");
+
+        let full_current = "a ".repeat(VISIBLE_TAIL_CHARS);
+        let joined_full = tail_join("ignored archived prefix", &full_current);
+        assert_eq!(joined_full, tail_slice(full_current.trim()));
+        assert!(!joined_full.contains("ignored"));
+
+        let long_archived = format!("start {} middle", "word ".repeat(500));
+        let joined = tail_join(&long_archived, "newest words");
+        assert!(joined.chars().count() <= VISIBLE_TAIL_CHARS);
+        assert!(joined.ends_with("middle newest words"));
+        assert!(!joined.starts_with(char::is_whitespace));
+    }
+
+    #[test]
+    fn effective_click_through_respects_flag_and_suspends_on_device_issue() {
+        let mut state = ViewState::default();
+        assert!(!effective_click_through(&state));
+
+        state.click_through = true;
+        assert_eq!(
+            effective_click_through(&state),
+            os_window::CLICK_THROUGH_SUPPORTED
+        );
+
+        state.device_issue = Some("Headphones disconnected".into());
+        assert!(!effective_click_through(&state));
+    }
+
+    #[test]
+    fn push_level_sample_decays_to_zero_then_skips_quiet_redraws() {
+        let mut levels = [0.; BARS];
+        assert!(!push_level_sample(&mut levels, 0.));
+        assert_eq!(levels, [0.; BARS]);
+
+        assert!(push_level_sample(&mut levels, 0.5));
+        assert_eq!(levels[BARS - 1], 0.5);
+
+        // Shifting zeros in keeps notifying until the last non-zero bar exits.
+        for _ in 0..BARS {
+            assert!(push_level_sample(&mut levels, 0.));
+        }
+        assert_eq!(levels, [0.; BARS]);
+        assert!(!push_level_sample(&mut levels, 0.));
+    }
+
+    #[test]
+    fn show_stop_hint_hides_hint_when_header_would_crowd() {
+        let mut state = ViewState::default();
+        assert!(!show_stop_hint(&state, MAX_WIDTH));
+
+        state.stop_hint = Some("Ctrl+Alt+K to stop".into());
+        assert!(!show_stop_hint(&state, RESIZE_MIN.0));
+        assert!(show_stop_hint(&state, MIN_WIDTH));
+
+        state.target_language = Some("English".into());
+        assert!(!show_stop_hint(&state, MIN_WIDTH));
+        assert!(show_stop_hint(&state, MAX_WIDTH));
+
+        state.notice = Some("Stopping in 1 min".into());
+        assert!(!show_stop_hint(&state, MIN_WIDTH));
+        assert!(show_stop_hint(&state, MAX_WIDTH));
     }
 }
