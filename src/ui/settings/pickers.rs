@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -7,7 +9,7 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Entity, Focusable as _, ParentElement as _, SharedString, Styled as _,
-    Subscription, Window, div, px,
+    Subscription, Task, Window, div, px,
 };
 
 use crate::choice::{Choice, choices, language_values, recent_first, resolve_language_selection};
@@ -139,8 +141,13 @@ pub(super) fn select(
     }
 }
 
+const RULES_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
+
 struct SyncedInput {
     input: Entity<InputState>,
+    /// Last value synced with `Config`, so concurrent re-renders during IME composition don't
+    /// clobber preedit text via `set_value`.
+    last_synced: SharedString,
     _subscription: Subscription,
 }
 
@@ -157,22 +164,30 @@ pub(super) fn vocabulary_input(
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("e.g. Typeaway, GPUI, Rust")
-                    .default_value(value)
+                    .default_value(value.clone())
             });
-            let subscription = cx.subscribe(&input, |_, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let next = input.read(cx).value();
-                    config::update(cx, |c| c.vocabulary = next.into());
-                }
-            });
+            let subscription = cx.subscribe(
+                &input,
+                |synced: &mut SyncedInput, input, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let next = input.read(cx).value();
+                        if next != synced.last_synced {
+                            synced.last_synced = next.clone();
+                            config::update(cx, |c| c.vocabulary = next.into());
+                        }
+                    }
+                },
+            );
             SyncedInput {
                 input,
+                last_synced: value,
                 _subscription: subscription,
             }
         }
     });
     state.update(cx, |synced, cx| {
-        if synced.input.read(cx).value() != value {
+        if synced.last_synced != value {
+            synced.last_synced = value.clone();
             synced.input.update(cx, |input, cx| {
                 input.set_value(value.clone(), window, cx);
             });
@@ -187,6 +202,8 @@ pub(super) fn vocabulary_input(
 
 struct SyncedTextarea {
     input: Entity<TextareaState>,
+    last_synced: SharedString,
+    save_timer: Option<Task<()>>,
     _subscription: Subscription,
 }
 
@@ -206,22 +223,50 @@ pub(super) fn formatting_rules_input(
                 TextareaState::new(window, cx)
                     .auto_grow(6, 12)
                     .placeholder("Describe how to clean up and format transcripts")
-                    .default_value(value)
+                    .default_value(value.clone())
             });
-            let subscription = cx.subscribe(&input, |_, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let next = input.read(cx).value();
-                    config::update(cx, |c| c.formatting_rules = next.into());
-                }
-            });
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                |synced: &mut SyncedTextarea, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let next = input.read(cx).value();
+                        if next == synced.last_synced {
+                            return;
+                        }
+                        synced.last_synced = next.clone();
+                        // Keep in-memory config current immediately while debouncing disk writes
+                        // and global observer notifications (e.g. Linux tray rebuilds).
+                        cx.global_mut::<Config>().formatting_rules = next.into();
+                        let entity = cx.entity().downgrade();
+                        synced.save_timer = Some(window.spawn(cx, async move |cx| {
+                            cx.background_executor().timer(RULES_SAVE_DEBOUNCE).await;
+                            let _ = cx.update(|_, cx| {
+                                let _ = entity.update(cx, |synced, cx| {
+                                    synced.save_timer = None;
+                                    config::update(cx, |_| {});
+                                });
+                            });
+                        }));
+                    }
+                    InputEvent::Blur if synced.save_timer.take().is_some() => {
+                        config::update(cx, |_| {});
+                    }
+                    _ => {}
+                },
+            );
             SyncedTextarea {
                 input,
+                last_synced: value,
+                save_timer: None,
                 _subscription: subscription,
             }
         }
     });
     state.update(cx, |synced, cx| {
-        if synced.input.read(cx).value() != value {
+        if synced.last_synced != value {
+            synced.save_timer = None;
+            synced.last_synced = value.clone();
             synced.input.update(cx, |input, cx| {
                 input.set_value(value.clone(), window, cx);
             });

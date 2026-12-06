@@ -127,6 +127,16 @@ async fn finish_formatting(rest_url: &str, request: &Request, text: String) -> T
         )
         .await
         {
+            Ok(formatted) if formatted.trim().is_empty() => {
+                tracing::warn!(
+                    reason = "empty_response",
+                    "custom formatting returned empty text; keeping verbatim transcript"
+                );
+                Transcribed {
+                    text,
+                    notice: Some("Formatting skipped · Used verbatim (empty response)".into()),
+                }
+            }
             Ok(formatted) => Transcribed::from(formatted),
             Err(err) => {
                 tracing::warn!(
@@ -305,6 +315,24 @@ mod test_support {
         assert_eq!(out.text, "keep these words");
         let notice = out.notice.expect("non-fatal notice");
         assert!(notice.starts_with("Formatting skipped · Used verbatim ("));
+        handle.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn custom_format_empty_ok_reply_keeps_verbatim_transcript_with_notice() {
+        let (url, handle) =
+            spawn_http_once("200 OK", r#"{"candidates":[{"finishReason":"SAFETY"}]}"#).await;
+        let req = test_request(
+            super::LIVE_MODEL,
+            "key",
+            Formatting::Custom("Clean up.".into()),
+        );
+        let out = super::finish_formatting(&url, &req, "keep these words".into()).await;
+        assert_eq!(out.text, "keep these words");
+        assert_eq!(
+            out.notice.as_deref(),
+            Some("Formatting skipped · Used verbatim (empty response)")
+        );
         handle.await.expect("server");
     }
 }

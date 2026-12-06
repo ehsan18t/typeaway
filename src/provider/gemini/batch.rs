@@ -19,8 +19,10 @@ use crate::languages;
 use crate::provider::{DEFAULT_FORMATTING_RULES, Error, Formatting, Request};
 
 pub(super) const REST_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
-const FORMAT_MODEL: &str = "gemini-3.5-flash-lite";
+pub(super) const FORMAT_MODEL: &str = "gemini-3.5-flash-lite";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// Shorter timeout for the optional text-only formatting pass so a stalled call falls back promptly.
+const FORMAT_TIMEOUT: Duration = Duration::from_secs(15);
 
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -84,7 +86,7 @@ pub(super) async fn format_transcript_at(
     let req = {
         let payload = format_body(transcript, rules, vocabulary);
         tracing::debug!(model = FORMAT_MODEL, "sending Gemini format request");
-        build_generate(base_url, FORMAT_MODEL, key, &payload)?
+        build_generate(base_url, FORMAT_MODEL, key, &payload, Some(FORMAT_TIMEOUT))?
     };
     execute_generate(req).await
 }
@@ -115,7 +117,7 @@ async fn batch_at(
             wav_bytes,
             "sending Gemini batch request"
         );
-        build_generate(base_url, request.model, &request.key, &payload)?
+        build_generate(base_url, request.model, &request.key, &payload, None)?
     };
     execute_generate(req).await
 }
@@ -125,12 +127,17 @@ fn build_generate(
     model: &str,
     key: &ApiKey,
     payload: &Value,
+    timeout: Option<Duration>,
 ) -> Result<reqwest::Request, Error> {
     let api_key = api_key_header(key)?;
-    CLIENT
+    let mut builder = CLIENT
         .post(format!("{base_url}/{model}:generateContent"))
         .header("x-goog-api-key", api_key)
-        .json(payload)
+        .json(payload);
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder
         .build()
         .map_err(|err| reqwest_network_error("request", err))
 }

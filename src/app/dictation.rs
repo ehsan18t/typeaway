@@ -89,9 +89,15 @@ impl Controller {
         }
     }
 
-    fn paste_message(&mut self, text: String, cx: &mut App) {
+    fn paste_message(&mut self, job_id: u64, text: String, cx: &mut App) {
         if self.session.is_idle() {
             self.pending_paste_message = None;
+            let text = match self.active_job_notice.take() {
+                Some((nid, mid, notice)) if nid == job_id && mid == self.message_id => {
+                    combine_pill_notices(&text, &notice)
+                }
+                _ => text,
+            };
             self.message(text, cx);
         } else {
             self.pending_paste_message = Some(text);
@@ -119,7 +125,7 @@ impl Controller {
                     reason = "window_changed",
                     "paste skipped; copied to clipboard"
                 );
-                return self.paste_message(paste_error_message(&err), cx);
+                return self.paste_message(job_id, paste_error_message(&err), cx);
             }
             paste::Error::Elevated => {
                 tracing::info!(
@@ -128,7 +134,7 @@ impl Controller {
                     reason = "elevated",
                     "paste skipped; copied to clipboard"
                 );
-                return self.paste_message(paste_error_message(&err), cx);
+                return self.paste_message(job_id, paste_error_message(&err), cx);
             }
         };
         tracing::warn!(
@@ -138,7 +144,7 @@ impl Controller {
             error = %err,
             "paste failed"
         );
-        self.paste_message(paste_error_message(&err), cx);
+        self.paste_message(job_id, paste_error_message(&err), cx);
     }
 
     pub(super) fn input(&mut self, input: Input, cx: &mut App) {
@@ -425,16 +431,19 @@ impl Controller {
                 if !matches!(job.kind, Job::RetryEntry(_)) {
                     self.paste(job.id, transcribed.text, job.target);
                 }
-                match (job.limit_hit, transcribed.notice) {
+                let notice = match (job.limit_hit, transcribed.notice) {
                     (true, Some(notice)) => {
-                        self.message(
-                            format!("Session limit reached · {}", notice.replace(" · ", " — ")),
-                            cx,
-                        );
+                        Some(combine_pill_notices("Session limit reached", &notice))
                     }
-                    (true, None) => self.message("Session limit reached".into(), cx),
-                    (false, Some(notice)) => self.message(notice, cx),
-                    (false, None) => self.hide(cx),
+                    (true, None) => Some("Session limit reached".into()),
+                    (false, Some(notice)) => Some(notice),
+                    (false, None) => None,
+                };
+                if let Some(notice) = notice {
+                    self.message(notice.clone(), cx);
+                    self.active_job_notice = Some((job_id, self.message_id, notice));
+                } else {
+                    self.hide(cx);
                 }
             }
             Err((category, err)) => {
@@ -546,6 +555,10 @@ fn apply_session_limit(session: &mut Session, active: &mut Option<ActiveJob>, jo
     false
 }
 
+fn combine_pill_notices(primary: &str, secondary: &str) -> String {
+    format!("{primary} · {}", secondary.replace(" · ", " — "))
+}
+
 fn paste_error_message(err: &paste::Error) -> String {
     match err {
         paste::Error::WindowChanged => "Window changed — text copied".into(),
@@ -564,7 +577,8 @@ mod tests {
 
     use super::{
         ActiveJob, ClassifiedOutcome, Job, apply_session_limit, classify_outcome,
-        paste_error_message, should_record_failed_dictation, should_show_interim, take_if_ended,
+        combine_pill_notices, paste_error_message, should_record_failed_dictation,
+        should_show_interim, take_if_ended,
     };
     use crate::audio::{BYTES_PER_SECOND, CHUNK_BYTES};
     use crate::paste;
@@ -647,6 +661,13 @@ mod tests {
         );
         let other = paste::Error::Clipboard(arboard::Error::ContentNotAvailable);
         assert!(paste_error_message(&other).starts_with("Couldn't paste: "));
+        assert_eq!(
+            combine_pill_notices(
+                "Window changed — text copied",
+                "Formatting skipped · Used verbatim (rate limited)"
+            ),
+            "Window changed — text copied · Formatting skipped — Used verbatim (rate limited)"
+        );
     }
 
     #[test]

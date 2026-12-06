@@ -219,6 +219,7 @@ pub fn start(cx: &mut App, instance: Listener) -> anyhow::Result<()> {
         next_captions_id: 0,
         pending_paste_message: None,
         pending_captions_message: None,
+        active_job_notice: None,
         message_id: 0,
         idle_id: 0,
         window: None,
@@ -296,6 +297,9 @@ struct Controller {
     pending_paste_message: Option<String>,
     /// Captions status/error deferred while dictation owns the pill, shown once dictation ends.
     pending_captions_message: Option<String>,
+    /// Notice currently displayed for a finished dictation (`(job_id, message_id, text)`), so a
+    /// paste failure for the same job combines with it instead of overwriting it.
+    active_job_notice: Option<(u64, u64, String)>,
     /// Bumped on every pill change, so a stale timer doesn't hide a newer state.
     message_id: u64,
     /// Bumped on activity and idle scheduling, so stale `Idle` timers never trim memory early.

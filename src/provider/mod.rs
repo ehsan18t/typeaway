@@ -35,7 +35,7 @@ EXAMPLES
 <example>
 Spoken: yeah that's fine but i would suggest you to not start with it i would suggest you to create a detailed plan about what we want to do i want to review it you don't have to like add the code changes and stuff like that because doing that is basically you know like doing the changes itself but that's not what i'm looking for i want a pretty detailed plan but not exactly the code level you can add code chunk if needed only if needed not something mandatory yeah we don't need that but the plan should be like all the business rules and things like that why we're even trying to do it what's the point stuff like that
 Output:
-That's fine, but don't start implementing yet. Create a detailed plan of what we want to do so I can review it first. Keep it out of the code level since adding code changes is basically doing the work itself. Only include code snippets if strictly necessary, and skip anything we can infer while coding. Cover all the business rules, goals, and why we're doing this.
+That's fine, but don't start implementing yet. Create a detailed plan of what we want to do so I can review it first. Keep it out of the code level since adding code changes is basically doing the work itself. Only include code snippets if strictly necessary. Cover all the business rules, goals, and why we're doing this.
 </example>
 
 <example>
