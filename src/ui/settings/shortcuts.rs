@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::setting::SettingField;
+use gpui_kit::component::setting::RenderOptions;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -157,8 +157,8 @@ pub(super) fn hotkey_field(
     id: &'static str,
     target: HotkeyTarget,
     recorder: Entity<ShortcutRecorder>,
-) -> SettingField<SharedString> {
-    SettingField::render(move |_, _, cx| {
+) -> impl Fn(&RenderOptions, &mut Window, &mut App) -> gpui_kit::Div + 'static {
+    move |_, _, cx| {
         let state = recorder.read(cx);
         let recording = state.is_recording(target);
         let error = state.error_for(target).cloned();
@@ -225,7 +225,7 @@ pub(super) fn hotkey_field(
             .when_some(error, |this, error| {
                 this.child(div().w_48().text_xs().text_color(danger).child(error))
             })
-    })
+    }
 }
 
 fn validate_shortcut(

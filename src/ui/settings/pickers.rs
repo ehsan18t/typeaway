@@ -1,7 +1,8 @@
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableVec};
-use gpui_kit::component::setting::SettingField;
+use gpui_kit::component::setting::RenderOptions;
 use gpui_kit::{
     App, AppContext as _, Entity, Focusable as _, ParentElement as _, SharedString, Styled as _,
     Subscription, Window, div, px,
@@ -106,8 +107,8 @@ pub(super) fn select(
     options: Vec<(SharedString, SharedString)>,
     current: impl Fn(&App) -> SharedString + 'static,
     set: impl Fn(SharedString, &mut App) + Clone + 'static,
-) -> SettingField<SharedString> {
-    SettingField::render(move |field, window, cx| {
+) -> impl Fn(&RenderOptions, &mut Window, &mut App) -> gpui_kit::Div + 'static {
+    move |field, window, cx| {
         let set = set.clone();
         let combobox = picker(
             key,
@@ -132,7 +133,53 @@ pub(super) fn select(
                 .search_placeholder("Search…")
                 .highlight_matches(true),
         )
-    })
+    }
+}
+
+struct SyncedInput {
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+/// Full-width text input synced with a config string field.
+pub(super) fn vocabulary_input(
+    options: &RenderOptions,
+    window: &mut Window,
+    cx: &mut App,
+) -> Input {
+    let value: SharedString = cx.global::<Config>().vocabulary.clone().into();
+    let state = window.use_keyed_state("speech-vocabulary", cx, {
+        let value = value.clone();
+        |window, cx| {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("e.g. Typeaway, GPUI, Rust")
+                    .default_value(value)
+            });
+            let subscription = cx.subscribe(&input, |_, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let next = input.read(cx).value();
+                    config::update(cx, |c| c.vocabulary = next.into());
+                }
+            });
+            SyncedInput {
+                input,
+                _subscription: subscription,
+            }
+        }
+    });
+    state.update(cx, |synced, cx| {
+        if synced.input.read(cx).value() != value {
+            synced.input.update(cx, |input, cx| {
+                input.set_value(value.clone(), window, cx);
+            });
+        }
+    });
+    Input::new(&state.read(cx).input)
+        .aria_label("Custom vocabulary")
+        .disabled(options.is_disabled())
+        .with_size(options.size())
+        .w_full()
 }
 
 pub(super) fn languages_picker(

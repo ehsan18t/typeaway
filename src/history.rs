@@ -77,7 +77,7 @@ impl SaveAudio {
     pub fn label(self) -> &'static str {
         match self {
             Self::Never => "Never",
-            Self::Failed => "Only when it fails",
+            Self::Failed => "On failure",
             Self::Always => "Always",
         }
     }

@@ -12,18 +12,22 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::group_box::GroupBoxVariant;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::setting::{
-    SettingField, SettingGroup, SettingItem, SettingPage, Settings, SettingsState,
+    RenderOptions, SettingGroup, SettingItem, SettingPage, Settings, SettingsState,
 };
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Axis, Entity, ParentElement as _, SharedString, StyleRefinement, Styled as _, WeakEntity,
-    Window, div, px, transparent_black,
+    App, Axis, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, WeakEntity, Window, div, px,
+    transparent_black,
 };
 
 use super::MainView;
@@ -35,7 +39,7 @@ use crate::history::{self, History, Retention, SaveAudio};
 use crate::logging;
 use crate::provider;
 use key_saver::set_provider;
-use pickers::{languages_picker, select, translate_picker};
+use pickers::{languages_picker, select, translate_picker, vocabulary_input};
 use shortcuts::{HotkeyTarget, hotkey_field};
 
 pub(super) struct Props {
@@ -71,13 +75,98 @@ pub(super) fn render(state: &Entity<SettingsState>, props: Props, cx: &App) -> S
         )
 }
 
-/// A page's title and description, without the rule under them.
+/// A page's title, without the rule under it.
 fn page_header() -> StyleRefinement {
     StyleRefinement::default()
         .px_8()
         .pt_6()
         .pb_1()
         .border_color(transparent_black())
+}
+
+/// A flex-safe setting row with an optional `?` hover tooltip and optional inline note.
+/// Using `SettingItem::render` directly avoids `gpui-kit`'s stock `max_w_3_5()` label column
+/// (which lacks `min_w_0()` and overflows cards when paired with `w_56()` dropdowns at 760 px).
+fn setting_row<E: IntoElement + 'static>(
+    title: &'static str,
+    tip: Option<(&'static str, &'static str)>,
+    note: Option<SharedString>,
+    layout: Axis,
+    control: impl Fn(&RenderOptions, &mut Window, &mut App) -> E + 'static,
+) -> SettingItem {
+    let tip = tip.map(|(id, text)| (id, SharedString::from(text)));
+    SettingItem::render(move |options, window, cx| {
+        let title_row = h_flex()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .child(Label::new(title).text_sm().min_w_0().truncate())
+            .when_some(tip.clone(), |this, (id, text)| {
+                this.child(help_tip(id, text, cx))
+            });
+        let label = v_flex()
+            .gap_0p5()
+            .child(title_row)
+            .when_some(note.clone(), |this, note| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note),
+                )
+            });
+        let control = control(options, window, cx);
+        if layout == Axis::Vertical {
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(label.w_full())
+                .child(div().w_full().child(control))
+        } else {
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .child(label.flex_1().min_w_0())
+                .child(div().flex_none().child(control))
+        }
+    })
+}
+
+fn help_tip(id: &'static str, tip: SharedString, cx: &App) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .flex_none()
+        .text_color(cx.theme().muted_foreground)
+        .hover(|this| this.text_color(cx.theme().foreground))
+        .tooltip(move |window, cx| {
+            Tooltip::new(tip.clone())
+                .max_w(px(280.))
+                .py_1()
+                .px_2p5()
+                .build(window, cx)
+        })
+        .child(Icon::new(Lucide::CircleQuestionMark).xsmall())
+}
+
+fn switch_control(
+    id: &'static str,
+    label: &'static str,
+    read: impl Fn(&App) -> bool + 'static,
+    write: impl Fn(bool, &mut App) + Clone + 'static,
+) -> impl Fn(&RenderOptions, &mut Window, &mut App) -> Switch + 'static {
+    move |options, _, cx| {
+        let write = write.clone();
+        Switch::new(id)
+            .accessibility_label(label)
+            .checked(read(cx))
+            .disabled(options.is_disabled())
+            .with_size(options.size())
+            .on_click(move |&on, _, cx| write(on, cx))
+    }
 }
 
 /// The Settings sidebar's pages, in `SettingsPage` order.
@@ -100,24 +189,15 @@ fn pages(props: Props, cx: &App) -> Vec<SettingPage> {
     pages
 }
 
-fn captions_page(
+fn captions_output_options(
     config: &Config,
     output_devices: Option<Vec<(SharedString, SharedString)>>,
-    unavailable: Option<SharedString>,
-    view: WeakEntity<MainView>,
-) -> SettingPage {
-    let translating = config.captions_translate_to.is_some();
-    let translate_models: Vec<(SharedString, SharedString)> = config
-        .provider()
-        .translate_models()
-        .iter()
-        .map(|m| (m.id.into(), m.name.into()))
-        .collect();
+) -> Vec<(SharedString, SharedString)> {
     let loaded = output_devices.is_some();
-    let mut output_devices = output_devices
+    let mut options = output_devices
         .unwrap_or_else(|| vec![(SharedString::default(), "Follow system default".into())]);
     if !config.captions_output_device.is_empty()
-        && !output_devices
+        && !options
             .iter()
             .any(|(id, _)| id.as_ref() == config.captions_output_device.as_str())
     {
@@ -131,8 +211,25 @@ fn captions_page(
         } else {
             base.to_owned().into()
         };
-        output_devices.push((config.captions_output_device.clone().into(), label));
+        options.push((config.captions_output_device.clone().into(), label));
     }
+    options
+}
+
+fn captions_page(
+    config: &Config,
+    output_devices: Option<Vec<(SharedString, SharedString)>>,
+    unavailable: Option<SharedString>,
+    view: WeakEntity<MainView>,
+) -> SettingPage {
+    let translating = config.captions_translate_to.is_some();
+    let translate_models: Vec<(SharedString, SharedString)> = config
+        .provider()
+        .translate_models()
+        .iter()
+        .map(|m| (m.id.into(), m.name.into()))
+        .collect();
+    let output_devices = captions_output_options(config, output_devices);
     let mut main_items = Vec::new();
     if let Some(reason) = unavailable {
         main_items.push(SettingItem::render(move |_, _, _| {
@@ -141,8 +238,14 @@ fn captions_page(
         }));
     }
     main_items.extend([
-        SettingItem::new(
+        setting_row(
             "Audio output",
+            Some((
+                "tip-captions-output",
+                "Follow the system default playback device, or pin a specific output.",
+            )),
+            None,
+            Axis::Horizontal,
             select(
                 "select-captions-output",
                 output_devices,
@@ -169,21 +272,25 @@ fn captions_page(
                     });
                 },
             ),
-        )
-        .description(
-            "Follow your default playback device, or pin a specific output for live captions.",
         ),
-        SettingItem::new(
+        setting_row(
             "Translate to",
-            SettingField::render(|options, window, cx| {
+            Some((
+                "tip-translate-to",
+                "Keep Off to caption in the spoken language, or pick a target language for live \
+                 translation.",
+            )),
+            None,
+            Axis::Horizontal,
+            |options, window, cx| {
                 translate_picker(options.size(), options.is_disabled(), window, cx)
-            }),
-        )
-        .description(
-            "Leave off to caption in the spoken language, or pick a language to translate into.",
+            },
         ),
-        SettingItem::new(
+        setting_row(
             "Translation model",
+            None,
+            None,
+            Axis::Horizontal,
             select(
                 "select-translate-models",
                 translate_models,
@@ -197,12 +304,10 @@ fn captions_page(
                 |value, cx| config::update(cx, |c| c.translate_model = value.into()),
             ),
         )
-        .disabled(!translating)
-        .description("Used when Translate to is set."),
+        .disabled(!translating),
     ]);
     SettingPage::new("Captions")
         .icon(Icon::new(Lucide::Captions))
-        .description("Live subtitles and translation for system audio.")
         .group(SettingGroup::new().items(main_items))
         .group(heading("Session limits", None))
         .group(captions_limits_group())
@@ -218,8 +323,14 @@ fn captions_limits_group() -> SettingGroup {
         .map(|s| (s.label().into(), s.label().into()))
         .collect();
     SettingGroup::new().items([
-        SettingItem::new(
+        setting_row(
             "Max session duration",
+            Some((
+                "tip-max-duration",
+                "Automatically stops live captions after this duration.",
+            )),
+            None,
+            Axis::Horizontal,
             select(
                 "select-durations",
                 durations,
@@ -232,10 +343,15 @@ fn captions_limits_group() -> SettingGroup {
                     }
                 },
             ),
-        )
-        .description("Stops captions automatically to keep sessions bounded."),
-        SettingItem::new(
-            "Auto-stop after silence",
+        ),
+        setting_row(
+            "Silence timeout",
+            Some((
+                "tip-silence-timeout",
+                "Automatically stops live captions after continuous silence.",
+            )),
+            None,
+            Axis::Horizontal,
             select(
                 "select-silences",
                 silences,
@@ -252,8 +368,7 @@ fn captions_limits_group() -> SettingGroup {
                     }
                 },
             ),
-        )
-        .description("Stops captions if no system audio plays for this long."),
+        ),
     ])
 }
 
@@ -269,26 +384,13 @@ fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
         .map(|m| (m.id.into(), m.name.into()))
         .collect();
     let provider_saver = key_saver.clone();
-    let model_item = SettingItem::new(
-        "Model",
-        select(
-            "select-models",
-            models,
-            |cx| {
-                let config = cx.global::<Config>();
-                config.provider().model(&config.model).id.into()
-            },
-            |value, cx| config::update(cx, |c| c.model = value.into()),
-        ),
-    );
-    // Only a model that differs from the rest in a way its name doesn't say has a note.
-    let model_item = match provider.model(&config.model).note() {
-        Some(note) => model_item.description(note),
-        None => model_item,
-    };
+    let model_note = provider.model(&config.model).note().map(SharedString::from);
     let service = [
-        SettingItem::new(
+        setting_row(
             "Provider",
+            None,
+            None,
+            Axis::Horizontal,
             select(
                 "select-providers",
                 providers,
@@ -296,57 +398,74 @@ fn speech_page(config: &Config, key_saver: Entity<KeySaver>) -> SettingPage {
                 move |value, cx| set_provider(&value, &provider_saver, cx),
             ),
         ),
-        model_item,
-        SettingItem::new(
+        setting_row(
+            "Model",
+            None,
+            model_note,
+            Axis::Horizontal,
+            select(
+                "select-models",
+                models,
+                |cx| {
+                    let config = cx.global::<Config>();
+                    config.provider().model(&config.model).id.into()
+                },
+                |value, cx| config::update(cx, |c| c.model = value.into()),
+            ),
+        ),
+        setting_row(
             "API key",
-            SettingField::render(move |_, window, cx| api_key_input(&key_saver, window, cx)),
-        )
-        .description(format!(
-            "{} Stored in the system keychain.",
-            provider.key_hint()
-        ))
-        .layout(Axis::Vertical),
+            None,
+            Some(format!("{} Stored in the OS credential store.", provider.key_hint()).into()),
+            Axis::Vertical,
+            move |_, window, cx| api_key_input(&key_saver, window, cx),
+        ),
     ];
     SettingPage::new("Speech")
         .icon(Icon::new(Lucide::AudioLines))
-        .description("Where your voice is sent, and what it should listen for.")
         .group(heading("Service", None))
         .group(SettingGroup::new().items(service))
         .group(heading("Recognition", None))
-        .group(
-            SettingGroup::new().items([
-                SettingItem::new(
+        .group(SettingGroup::new().items([
+            setting_row(
+                "Smart formatting",
+                Some((
+                    "tip-smart-formatting",
+                    "Removes filler words, applies self-corrections, and adds punctuation.",
+                )),
+                None,
+                Axis::Horizontal,
+                switch_control(
+                    "switch-smart-formatting",
                     "Smart formatting",
-                    SettingField::switch(
-                        |cx| cx.global::<Config>().smart,
-                        |on, cx| config::update(cx, |c| c.smart = on),
-                    ),
-                )
-                .description(
-                    "Removes filler words, handles self-corrections and formats punctuation.",
+                    |cx| cx.global::<Config>().smart,
+                    |on, cx| config::update(cx, |c| c.smart = on),
                 ),
-                SettingItem::new(
-                    "Languages",
-                    SettingField::render(|options, window, cx| {
-                        languages_picker(options.size(), options.is_disabled(), window, cx)
-                    }),
-                )
-                .description(
-                    "Auto-detect handles 85+ languages, including mixed speech. Pick specific \
-                     languages only to bias dictation toward them.",
-                )
-                .layout(Axis::Vertical),
-                SettingItem::new(
-                    "Vocabulary",
-                    SettingField::input(
-                        |cx| cx.global::<Config>().vocabulary.clone().into(),
-                        |value, cx| config::update(cx, |c| c.vocabulary = value.into()),
-                    ),
-                )
-                .description("Names and terms to recognise, separated by commas.")
-                .layout(Axis::Vertical),
-            ]),
-        )
+            ),
+            setting_row(
+                "Dictation languages",
+                Some((
+                    "tip-dictation-languages",
+                    "Auto-detect supports 85+ languages, including mixed speech. Pick specific \
+                         languages only to bias dictation.",
+                )),
+                None,
+                Axis::Vertical,
+                |options, window, cx| {
+                    languages_picker(options.size(), options.is_disabled(), window, cx)
+                },
+            ),
+            setting_row(
+                "Custom vocabulary",
+                Some((
+                    "tip-custom-vocabulary",
+                    "Comma-separated names, acronyms, and terms to recognize.",
+                )),
+                None,
+                Axis::Vertical,
+                vocabulary_input,
+            ),
+        ]))
 }
 
 fn input_page(
@@ -354,40 +473,51 @@ fn input_page(
     microphones: Vec<(SharedString, SharedString)>,
 ) -> SettingPage {
     let mut shortcuts = vec![
-        SettingItem::new(
-            "Hold to talk",
+        setting_row(
+            "Push to talk",
+            Some((
+                "tip-push-to-talk",
+                "Hold to dictate, release to paste at your cursor.",
+            )),
+            None,
+            Axis::Horizontal,
             hotkey_field("hold-hotkey", HotkeyTarget::Hold, recorder.clone()),
-        )
-        .description("Hold, speak, let go. The text is typed where your cursor is."),
-        SettingItem::new(
-            "Start and stop",
+        ),
+        setting_row(
+            "Toggle dictation",
+            Some((
+                "tip-toggle-dictation",
+                "Press once to start dictating, press again to stop. Esc cancels.",
+            )),
+            None,
+            Axis::Horizontal,
             hotkey_field("toggle-hotkey", HotkeyTarget::Toggle, recorder.clone()),
-        )
-        .description("Press once to start, again to stop. Esc cancels."),
+        ),
     ];
     if LIVE_CAPTIONS_SUPPORTED {
-        shortcuts.push(
-            SettingItem::new(
-                "Live captions",
-                hotkey_field("captions-hotkey", HotkeyTarget::Captions, recorder),
-            )
-            .description("Starts or stops live captions for system audio."),
-        );
+        shortcuts.push(setting_row(
+            "Toggle live captions",
+            None,
+            None,
+            Axis::Horizontal,
+            hotkey_field("captions-hotkey", HotkeyTarget::Captions, recorder),
+        ));
     }
     SettingPage::new("Input")
         .icon(Icon::new(Lucide::Keyboard))
-        .description("The keys that start a dictation and the microphone that hears it.")
         .group(heading(
             "Shortcuts",
             Some(
-                "Click a shortcut, press the new keys, then let go. Modifier-only shortcuts like \
-                 Ctrl+Win work.",
+                "Click a field and press your keys. Modifier-only shortcuts like Ctrl+Win are \
+                 supported.",
             ),
         ))
         .group(SettingGroup::new().items(shortcuts))
-        .group(heading("Microphone", None))
-        .group(SettingGroup::new().item(SettingItem::new(
-            "Input device",
+        .group(SettingGroup::new().item(setting_row(
+            "Microphone",
+            None,
+            None,
+            Axis::Horizontal,
             select(
                 "select-microphones",
                 microphones,
@@ -402,57 +532,58 @@ fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) ->
         .iter()
         .map(|o| (o.label().into(), o.label().into()))
         .collect();
-    let overlay_hint = if config.provider().model(&config.model).live {
-        "A small pill at the bottom of your screen. Errors show either way."
+    let overlay_tip = if config.provider().model(&config.model).live {
+        "Shows a floating pill at the bottom of the screen while dictating. Errors always appear."
     } else {
-        "A small pill at the bottom of your screen. Your words need a live model; this one shows just the status."
+        "Shows a floating pill at the bottom of the screen while dictating. Live text requires a \
+         live model; batch models show status only. Errors always appear."
     };
     SettingPage::new("General")
         .icon(Icon::new(Lucide::SlidersHorizontal))
-        .description("How Typeaway starts, and what it shows while you talk.")
-        .group(
-            SettingGroup::new().items([
-                SettingItem::new(
-                    START_WITH_OS,
-                    SettingField::render(move |options, _, _| {
-                        let view = view.clone();
-                        Switch::new("start-with-os")
-                            .accessibility_label(START_WITH_OS)
-                            .checked(autostart)
-                            .disabled(options.is_disabled())
-                            .with_size(options.size())
-                            .on_click(move |&on, window, cx| {
-                                if let Err(err) = autostart::set(on) {
-                                    tracing::error!("changing the start-up setting failed: {err}");
-                                    window.push_notification(
-                                        Notification::error(format!(
-                                            "Can't change start-up setting: {err}"
-                                        )),
-                                        cx,
-                                    );
-                                }
-                                let _ = view.update(cx, MainView::refresh_autostart);
-                            })
-                    }),
-                )
-                .description("Starts in the tray when you sign in, ready to dictate."),
-                SettingItem::new(
-                    "While you talk, show",
-                    select(
-                        "select-overlay",
-                        overlay,
-                        |cx| cx.global::<Config>().overlay.label().into(),
-                        |value, cx| {
-                            if let Some(&overlay) = Overlay::ALL.iter().find(|o| value == o.label())
-                            {
-                                config::update(cx, |c| c.overlay = overlay);
+        .group(SettingGroup::new().items([
+            setting_row(
+                START_WITH_OS,
+                None,
+                None,
+                Axis::Horizontal,
+                move |options, _, _| {
+                    let view = view.clone();
+                    Switch::new("start-with-os")
+                        .accessibility_label(START_WITH_OS)
+                        .checked(autostart)
+                        .disabled(options.is_disabled())
+                        .with_size(options.size())
+                        .on_click(move |&on, window, cx| {
+                            if let Err(err) = autostart::set(on) {
+                                tracing::error!("changing the start-up setting failed: {err}");
+                                window.push_notification(
+                                    Notification::error(format!(
+                                        "Can't change start-up setting: {err}"
+                                    )),
+                                    cx,
+                                );
                             }
-                        },
-                    ),
-                )
-                .description(overlay_hint),
-            ]),
-        )
+                            let _ = view.update(cx, MainView::refresh_autostart);
+                        })
+                },
+            ),
+            setting_row(
+                "Dictation overlay",
+                Some(("tip-dictation-overlay", overlay_tip)),
+                None,
+                Axis::Horizontal,
+                select(
+                    "select-overlay",
+                    overlay,
+                    |cx| cx.global::<Config>().overlay.label().into(),
+                    |value, cx| {
+                        if let Some(&overlay) = Overlay::ALL.iter().find(|o| value == o.label()) {
+                            config::update(cx, |c| c.overlay = overlay);
+                        }
+                    },
+                ),
+            ),
+        ]))
         .group(heading("Diagnostics", None))
         .group(diagnostics_group())
 }
@@ -490,16 +621,30 @@ fn history_page(keep_history: bool) -> SettingPage {
         .map(|s| (s.label().into(), s.label().into()))
         .collect();
     let items = [
-        SettingItem::new(
-            "Keep dictations",
-            SettingField::switch(
+        setting_row(
+            "Save history",
+            Some((
+                "tip-save-history",
+                "Stores dictation and live caption transcripts locally on this device.",
+            )),
+            None,
+            Axis::Horizontal,
+            switch_control(
+                "switch-save-history",
+                "Save history",
                 |cx| cx.global::<Config>().keep_history,
                 |on, cx| config::update(cx, |c| c.keep_history = on),
             ),
-        )
-        .description("Keeps what you dictate on this computer, so you can find, copy or retry it."),
-        SettingItem::new(
-            "Save recordings",
+        ),
+        setting_row(
+            "Save audio recordings",
+            Some((
+                "tip-save-recordings",
+                "Keeps dictation audio as WAV files so failed or past entries can be \
+                 re-transcribed.",
+            )),
+            None,
+            Axis::Horizontal,
             select(
                 "select-save-audio",
                 save_audio,
@@ -511,10 +656,15 @@ fn history_page(keep_history: bool) -> SettingPage {
                 },
             ),
         )
-        .disabled(!keep_history)
-        .description("A saved recording can be transcribed again. Saved as WAV files."),
-        SettingItem::new(
-            "Keep for",
+        .disabled(!keep_history),
+        setting_row(
+            "Retention",
+            Some((
+                "tip-retention",
+                "Automatically deletes history entries and recordings older than this.",
+            )),
+            None,
+            Axis::Horizontal,
             select(
                 "select-retention",
                 retention,
@@ -527,39 +677,38 @@ fn history_page(keep_history: bool) -> SettingPage {
                 },
             ),
         )
-        .disabled(!keep_history)
-        .description("Older dictations and their recordings are deleted."),
-        SettingItem::new(
-            "Saved files",
-            SettingField::render(|_, _, _| {
-                Button::new("open-history-folder")
-                    .icon(IconName::FolderOpen)
-                    .label("Open folder")
-                    .outline()
-                    .on_click(|_, window, cx| {
-                        let history = cx.global::<History>();
-                        let dir = history.ensure_dir().map(|()| history.dir().to_owned());
-                        open_folder("history", dir, window, cx);
-                    })
-            }),
-        )
-        .description("Where dictations and recordings are stored."),
-        SettingItem::new(
-            "Clear dictations",
-            SettingField::render(|_, _, cx| {
+        .disabled(!keep_history),
+        setting_row("Storage folder", None, None, Axis::Horizontal, |_, _, _| {
+            Button::new("open-history-folder")
+                .icon(IconName::FolderOpen)
+                .label("Open folder")
+                .outline()
+                .on_click(|_, window, cx| {
+                    let history = cx.global::<History>();
+                    let dir = history.ensure_dir().map(|()| history.dir().to_owned());
+                    open_folder("history", dir, window, cx);
+                })
+        }),
+        setting_row(
+            "Clear history",
+            Some((
+                "tip-clear-history",
+                "Deletes all saved transcripts and recordings. Usage totals are kept.",
+            )),
+            None,
+            Axis::Horizontal,
+            |_, _, cx| {
                 Button::new("clear-history-setting")
                     .icon(Icon::new(Lucide::Trash))
                     .label("Clear all…")
                     .outline()
                     .disabled(cx.global::<History>().is_empty())
                     .on_click(|_, window, cx| super::history::confirm_clear(window, cx))
-            }),
-        )
-        .description("Deletes every saved dictation and recording. Totals stay."),
+            },
+        ),
     ];
     SettingPage::new("History")
         .icon(Icon::new(Lucide::Clock))
-        .description("What is kept on this computer, and for how long.")
         .group(SettingGroup::new().items(items))
 }
 
@@ -573,9 +722,18 @@ fn diagnostics_group() -> SettingGroup {
         }));
     }
     items.extend([
-        SettingItem::new(
+        setting_row(
             "Debug logging",
-            SettingField::switch(
+            Some((
+                "tip-debug-logging",
+                "Writes extra diagnostic detail to log files. Never logs API keys, audio, or \
+                 transcripts.",
+            )),
+            None,
+            Axis::Horizontal,
+            switch_control(
+                "switch-debug-logging",
+                "Debug logging",
                 |cx| cx.global::<Config>().debug_logging,
                 |on, cx| {
                     config::update(cx, |c| c.debug_logging = on);
@@ -584,23 +742,22 @@ fn diagnostics_group() -> SettingGroup {
                 },
             ),
         )
-        .disabled(!logs_ok)
-        .description(
-            "Records extra detail in log files to help trace issues. Never logs keys, audio or transcripts.",
-        ),
-        SettingItem::new(
+        .disabled(!logs_ok),
+        setting_row(
             "Log files",
-            SettingField::render(|options, _, _| {
+            None,
+            None,
+            Axis::Horizontal,
+            |options, _, _| {
                 Button::new("open-logs-folder")
                     .icon(IconName::FolderOpen)
                     .label("Open folder")
                     .outline()
                     .disabled(options.is_disabled())
                     .on_click(|_, window, cx| open_folder("log", logging::ensure_dir(), window, cx))
-            }),
+            },
         )
-        .disabled(!logs_ok)
-        .description("Where diagnostic logs are stored."),
+        .disabled(!logs_ok),
     ]);
     SettingGroup::new().items(items)
 }
@@ -621,4 +778,4 @@ fn open_folder(label: &str, dir: io::Result<PathBuf>, window: &mut Window, cx: &
 #[cfg(windows)]
 const START_WITH_OS: &str = "Start with Windows";
 #[cfg(not(windows))]
-const START_WITH_OS: &str = "Start when you sign in";
+const START_WITH_OS: &str = "Start at login";

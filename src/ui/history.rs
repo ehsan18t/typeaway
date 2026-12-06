@@ -234,11 +234,11 @@ fn history_off() -> impl IntoElement {
             .title(EmptyTitle::new().child("History is off"))
             .description(
                 EmptyDescription::new()
-                    .child("Dictations aren't kept on this computer.")
+                    .child("Transcripts and recordings aren't saved on this device.")
                     .child(
                         h_flex().mt_3().justify_center().child(
                             Switch::new("keep-history")
-                                .label("Keep dictations")
+                                .label("Save history")
                                 .checked(false)
                                 .on_click(|&on, _, cx| config::update(cx, |c| c.keep_history = on)),
                         ),

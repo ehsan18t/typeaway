@@ -86,7 +86,7 @@ pub struct Model {
 impl Model {
     /// What sets the model apart, shown on hover where it's picked.
     pub fn note(&self) -> Option<&'static str> {
-        self.live.then_some("Shows your words as you speak.")
+        self.live.then_some("Streams words as you speak.")
     }
 }
 
