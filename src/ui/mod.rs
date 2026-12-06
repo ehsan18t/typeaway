@@ -5,6 +5,7 @@
 
 mod history;
 mod home;
+mod segmented;
 mod settings;
 mod setup;
 mod title_bar;

@@ -4,7 +4,6 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::base::spring;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
@@ -19,6 +18,7 @@ use gpui_kit::{
 };
 
 use super::history::{Dated, banner, grouped, list, minutes, row, waiting};
+use super::segmented::{pill_shell, segmented};
 use super::{MainView, Screen, list_microphones, sync_theme};
 use crate::WAVE_LARGE;
 use crate::app::Activity;
@@ -54,42 +54,12 @@ pub(super) fn render(
 
 /// Animated sun/moon pill toggle for quick light/dark switching from Home.
 fn theme_toggle(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
-    // Every dimension is a multiple of 4 so 100%, 125%, 150%, and 200% DPI all land on exact
-    // integer pixels with zero top/bottom rounding drift.
-    const TRACK_W: f32 = 56.;
-    const TRACK_H: f32 = 32.;
-    const THUMB: f32 = 24.;
-    const INSET: f32 = 4.;
-    const TRAVEL: f32 = 24.;
-
     let is_dark = cx.theme().is_dark();
-    let policy = cx.theme().motion_tokens().spring_move.with_epsilon(0.002);
-    let progress = spring(
-        "home-theme-toggle",
-        if is_dark { 1.0_f32 } else { 0.0_f32 },
-        policy,
-        window,
-        cx,
-    );
-    let clamped = progress.clamp(0., 1.);
-    let sun_scale = 1.0 - 0.15 * clamped;
-    let moon_scale = 0.85 + 0.15 * clamped;
-
     let theme = cx.theme();
-    let (track_bg, hover_bg, thumb_bg) = if is_dark {
-        (theme.muted, theme.accent, theme.secondary_active)
+    let hover_bg = if is_dark {
+        theme.accent
     } else {
-        (theme.secondary, theme.secondary_hover, theme.popover)
-    };
-    let sun_color = if is_dark {
-        theme.muted_foreground.opacity(0.6)
-    } else {
-        theme.primary
-    };
-    let moon_color = if is_dark {
-        theme.foreground
-    } else {
-        theme.muted_foreground.opacity(0.6)
+        theme.secondary_hover
     };
     let tip = if is_dark {
         "Switch to light theme"
@@ -97,56 +67,58 @@ fn theme_toggle(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
         "Switch to dark theme"
     };
 
-    div()
-        .id("home-theme-toggle")
-        .w(px(TRACK_W))
-        .h(px(TRACK_H))
-        .p(px(INSET))
-        .rounded_full()
-        .bg(track_bg)
-        .hover(move |this| this.bg(hover_bg))
-        .cursor_pointer()
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-        .on_click(|_, _, cx| {
-            let next = if cx.theme().is_dark() {
-                ThemePreference::Light
+    pill_shell(
+        "home-theme-toggle",
+        24.,
+        2,
+        if is_dark { 1.0 } else { 0.0 },
+        |progress, cx| {
+            let theme = cx.theme();
+            let clamped = progress.clamp(0., 1.);
+            let sun_scale = 1.0 - 0.15 * clamped;
+            let moon_scale = 0.85 + 0.15 * clamped;
+            let sun_color = if is_dark {
+                theme.muted_foreground.opacity(0.6)
             } else {
-                ThemePreference::Dark
+                theme.primary
             };
-            config::update(cx, |c| c.theme = next);
-            sync_theme(None, cx);
-        })
-        .child(
-            div()
+            let moon_color = if is_dark {
+                theme.foreground
+            } else {
+                theme.muted_foreground.opacity(0.6)
+            };
+            h_flex()
                 .relative()
                 .size_full()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(progress * TRAVEL))
-                        .size(px(THUMB))
-                        .rounded_full()
-                        .bg(thumb_bg),
-                )
-                .child(
-                    h_flex()
-                        .relative()
-                        .size_full()
-                        .child(toggle_icon(
-                            IconName::Sun,
-                            sun_color,
-                            sun_scale,
-                            progress * 0.7,
-                        ))
-                        .child(toggle_icon(
-                            IconName::Moon,
-                            moon_color,
-                            moon_scale,
-                            (1.0 - progress) * -0.6,
-                        )),
-                ),
-        )
+                .child(toggle_icon(
+                    IconName::Sun,
+                    sun_color,
+                    sun_scale,
+                    progress * 0.7,
+                ))
+                .child(toggle_icon(
+                    IconName::Moon,
+                    moon_color,
+                    moon_scale,
+                    (1.0 - progress) * -0.6,
+                ))
+                .into_any_element()
+        },
+        window,
+        cx,
+    )
+    .hover(move |this| this.bg(hover_bg))
+    .cursor_pointer()
+    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+    .on_click(|_, _, cx| {
+        let next = if cx.theme().is_dark() {
+            ThemePreference::Light
+        } else {
+            ThemePreference::Dark
+        };
+        config::update(cx, |c| c.theme = next);
+        sync_theme(None, cx);
+    })
 }
 
 fn toggle_icon(icon: IconName, color: Hsla, scale: f32, angle: f32) -> impl IntoElement {
@@ -277,7 +249,16 @@ pub(super) fn keycap(key: String, down: bool, cx: &App) -> impl IntoElement {
 fn stats(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
     let range = cx.global::<Config>().stats_range;
     let totals = cx.global::<History>().totals(range);
-    let switcher = range_switcher(range, window, cx);
+    let options = StatsRange::ALL.map(|r| (r, r.label()));
+    let switcher = segmented(
+        "home-stats-range",
+        72.,
+        &options,
+        range,
+        |picked, cx| config::update(cx, |c| c.stats_range = picked),
+        window,
+        cx,
+    );
     let theme = cx.theme();
     let stat = |value: String, label: &'static str| {
         v_flex()
@@ -305,101 +286,6 @@ fn stats(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
                 "typing saved",
             )),
     )
-}
-
-/// Custom segmented pill switcher for `StatsRange`. `gpui-kit`'s stock `TabBar::segmented()`
-/// hardcodes its active pill to `theme.background`, which looks sunken darker than its track in
-/// dark mode; drawing the 4-slot pill directly keeps the active segment elevated in both themes
-/// and aligns every dimension to the 4 px DPI grid.
-fn range_switcher(
-    selected: StatsRange,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement + use<> {
-    const TAB_W: f32 = 72.;
-    const TAB_H: f32 = 24.;
-    const INSET: f32 = 4.;
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "StatsRange has four fixed variants"
-    )]
-    const TRACK_W: f32 = TAB_W * StatsRange::ALL.len() as f32 + INSET * 2.;
-    const TRACK_H: f32 = TAB_H + INSET * 2.;
-
-    let selected_ix = StatsRange::ALL
-        .iter()
-        .position(|&r| r == selected)
-        .unwrap_or(0);
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "selected_ix is at most StatsRange::ALL.len() - 1 (3)"
-    )]
-    let target = selected_ix as f32;
-    let policy = cx.theme().motion_tokens().spring_move.with_epsilon(0.002);
-    let active_pos = spring("home-stats-range", target, policy, window, cx);
-
-    let theme = cx.theme();
-    let (track_bg, pill_bg) = if theme.is_dark() {
-        (theme.muted, theme.secondary_active)
-    } else {
-        (theme.secondary, theme.popover)
-    };
-    let active_fg = theme.foreground;
-    let muted_fg = theme.muted_foreground;
-
-    div()
-        .w(px(TRACK_W))
-        .h(px(TRACK_H))
-        .p(px(INSET))
-        .rounded_full()
-        .bg(track_bg)
-        .child(
-            div()
-                .relative()
-                .size_full()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(active_pos * TAB_W))
-                        .w(px(TAB_W))
-                        .h(px(TAB_H))
-                        .rounded_full()
-                        .bg(pill_bg),
-                )
-                .child(
-                    h_flex()
-                        .relative()
-                        .size_full()
-                        .children(StatsRange::ALL.into_iter().map(|range| {
-                            let is_active = range == selected;
-                            div()
-                                .id(range.label())
-                                .w(px(TAB_W))
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .text_xs()
-                                .cursor_pointer()
-                                .map(|this| {
-                                    if is_active {
-                                        this.font_medium().text_color(active_fg)
-                                    } else {
-                                        this.text_color(muted_fg)
-                                            .hover(move |s| s.text_color(active_fg))
-                                    }
-                                })
-                                .on_click(move |_, _, cx| {
-                                    if cx.global::<Config>().stats_range != range {
-                                        config::update(cx, |c| c.stats_range = range);
-                                    }
-                                })
-                                .child(range.label())
-                        })),
-                ),
-        )
 }
 
 /// Seconds that typing `words` would have taken beyond the `spoken` seconds it took to say them.
