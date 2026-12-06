@@ -220,7 +220,7 @@ fn batch_body(request: &Request, wav: &[u8]) -> Value {
         })
     } else {
         // General models think by default, which only adds seconds to a transcription.
-        let thinking = if request.model == "gemini-3.8-flash" {
+        let thinking = if matches!(request.model, "gemini-3.8-flash" | "gemini-4-hydrogen") {
             "low"
         } else {
             "minimal"
@@ -561,6 +561,7 @@ mod tests {
     async fn batch_flash_models_set_thinking_level_and_prompt() {
         for (model, expected_thinking) in [
             ("gemini-3.8-flash", "low"),
+            ("gemini-4-hydrogen", "low"),
             ("gemini-3.5-flash-lite", "minimal"),
         ] {
             let (url, handle) = spawn_http_once(

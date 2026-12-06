@@ -62,6 +62,12 @@ static MODELS: &[Model] = &[
         Some("5 RPM · 20/day"),
     ),
     model(
+        "gemini-4-hydrogen",
+        "Gemini 4 Hydrogen",
+        false,
+        Some("5 RPM · 20/day"),
+    ),
+    model(
         LIVE_MODEL,
         "Gemini 3.5 Transcribe Live",
         true,
@@ -397,6 +403,7 @@ mod test_support {
         // General batch models apply rules in their own prompt and don't use a secondary formatter.
         assert!(gemini.format_model_for("gemini-3.5-flash-lite").is_none());
         assert!(gemini.format_model_for("gemini-3.8-flash").is_none());
+        assert!(gemini.format_model_for("gemini-4-hydrogen").is_none());
 
         assert_eq!(
             gemini.model(super::LIVE_MODEL).note().as_deref(),
@@ -404,6 +411,10 @@ mod test_support {
         );
         assert_eq!(
             gemini.model("gemini-3.8-flash").note().as_deref(),
+            Some("Free tier: 5 RPM · 20/day")
+        );
+        assert_eq!(
+            gemini.model("gemini-4-hydrogen").note().as_deref(),
             Some("Free tier: 5 RPM · 20/day")
         );
     }
