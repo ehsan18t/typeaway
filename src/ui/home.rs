@@ -27,8 +27,6 @@ use crate::history::{EntryKind, History, StatsRange};
 
 /// How many dictations Home lists.
 const RECENT: usize = 3;
-/// A typical typing speed, for how much time dictating saved.
-const TYPED_WORDS_PER_MINUTE: f64 = 40.;
 
 pub(super) fn render(
     view: &WeakEntity<MainView>,
@@ -245,7 +243,7 @@ pub(super) fn keycap(key: String, down: bool, cx: &App) -> impl IntoElement {
         .child(key)
 }
 
-/// Words, time spoken, and typing saved, switchable by time range.
+/// Words, time spoken, and average speed in words per minute, switchable by time range.
 fn stats(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
     let range = cx.global::<Config>().stats_range;
     let totals = cx.global::<History>().totals(range);
@@ -282,17 +280,25 @@ fn stats(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
                     .border_color(theme.border),
             )
             .child(stat(
-                minutes(typing_saved(totals.words, totals.seconds)),
-                "typing saved",
+                grouped(words_per_minute(totals.words, totals.seconds)),
+                "words/min",
             )),
     )
 }
 
-/// Seconds that typing `words` would have taken beyond the `spoken` seconds it took to say them.
-fn typing_saved(words: u64, spoken: f64) -> f64 {
-    #[allow(clippy::cast_precision_loss, reason = "total words are far below 2^52")]
-    let typing = words as f64 / TYPED_WORDS_PER_MINUTE * 60.;
-    (typing - spoken).max(0.)
+/// Average dictation speed in words per minute, or `0` when nothing has been spoken yet.
+fn words_per_minute(words: u64, spoken: f64) -> u64 {
+    if words == 0 || !spoken.is_finite() || spoken <= 0. {
+        return 0;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "total words are well below 2^52 and the rate is non-negative"
+    )]
+    let wpm = (words as f64 / (spoken / 60.)).round() as u64;
+    wpm
 }
 
 /// The latest dictations.
@@ -453,12 +459,14 @@ fn status(state: &MainView, cx: &App) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::typing_saved;
+    use super::words_per_minute;
 
     #[test]
-    fn typing_saved_counts_typing_time_beyond_speaking() {
-        // 400 words take 10 minutes to type; said in 3, that's 7 saved.
-        assert!((typing_saved(400, 180.) - 420.).abs() < f64::EPSILON);
-        assert!(typing_saved(10, 600.).abs() < f64::EPSILON);
+    fn words_per_minute_rounds_and_handles_zero_spoken() {
+        assert_eq!(words_per_minute(4_383, 36. * 60.), 122);
+        assert_eq!(words_per_minute(150, 60.), 150);
+        assert_eq!(words_per_minute(0, 0.), 0);
+        assert_eq!(words_per_minute(50, 0.), 0);
+        assert_eq!(words_per_minute(50, f64::NAN), 0);
     }
 }

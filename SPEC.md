@@ -334,8 +334,8 @@ level).
 - **Home** (opens first), centred: an animated sun/moon theme toggle in the top right, the icon's wave drawn large with its orange cursor (grey at
   rest; while recording it turns light, grows and settles with the voice, and the cursor blinks;
   while writing it pulses), "Hold [Ctrl] [Win] and talk" with keycaps that light up while held,
-  a line on the toggle shortcut, then usage totals (words, time spoken, and typing saved at 40
-  words a minute) switchable between Today, 7 days, 30 days, and All time. Then a notice when the newest dictation failed (Retry, Dismiss), and Recent: the three
+  a line on the toggle shortcut, then usage totals (words, time spoken, and average words per
+  minute) switchable between Today, 7 days, 30 days, and All time. Then a notice when the newest dictation failed (Retry, Dismiss), and Recent: the three
   latest dictations on hairline-separated rows, with View all. A footer line holds a microphone
   dropdown and a model dropdown on the left; on the right, a dot and a few words on what
   dictation is doing (Ready to dictate, Listening, Writing it out, Last dictation failed, Add an
