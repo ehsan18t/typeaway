@@ -72,6 +72,73 @@ impl ThemePreference {
     }
 }
 
+/// Dark theme surface palette; names match the entries in `assets/theme.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DarkPalette {
+    #[default]
+    SoftGraphite,
+    WarmCharcoal,
+    ObsidianNeutral,
+    MidnightSlate,
+    DeepMineral,
+}
+
+impl DarkPalette {
+    pub const ALL: [Self; 5] = [
+        Self::SoftGraphite,
+        Self::WarmCharcoal,
+        Self::ObsidianNeutral,
+        Self::MidnightSlate,
+        Self::DeepMineral,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SoftGraphite => "Soft Graphite",
+            Self::WarmCharcoal => "Warm Charcoal",
+            Self::ObsidianNeutral => "Obsidian Neutral",
+            Self::MidnightSlate => "Midnight Slate",
+            Self::DeepMineral => "Deep Mineral",
+        }
+    }
+}
+
+/// Accent colour applied across both light and dark themes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    Ember,
+    Amber,
+    Coral,
+    Indigo,
+    Sky,
+    Emerald,
+}
+
+impl AccentColor {
+    pub const ALL: [Self; 6] = [
+        Self::Ember,
+        Self::Amber,
+        Self::Coral,
+        Self::Indigo,
+        Self::Sky,
+        Self::Emerald,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ember => "Ember",
+            Self::Amber => "Amber",
+            Self::Coral => "Coral",
+            Self::Indigo => "Indigo",
+            Self::Sky => "Sky",
+            Self::Emerald => "Emerald",
+        }
+    }
+}
+
 /// What the overlay shows while the user speaks. It hides once they stop; errors show either way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -256,6 +323,8 @@ pub struct Config {
     /// Device id from `audio::microphones`, or empty for the system default.
     pub microphone: String,
     pub theme: ThemePreference,
+    pub dark_palette: DarkPalette,
+    pub accent: AccentColor,
     pub overlay: Overlay,
     /// Whether dictations are written to the history file.
     pub keep_history: bool,
@@ -296,6 +365,8 @@ impl Default for Config {
             captions_output_device_name: String::new(),
             microphone: String::new(),
             theme: ThemePreference::default(),
+            dark_palette: DarkPalette::default(),
+            accent: AccentColor::default(),
             overlay: Overlay::default(),
             keep_history: true,
             save_audio: SaveAudio::default(),

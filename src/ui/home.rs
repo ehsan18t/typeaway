@@ -6,6 +6,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
@@ -19,10 +20,11 @@ use gpui_kit::{
 
 use super::history::{Dated, banner, grouped, list, minutes, row, waiting};
 use super::segmented::{pill_shell, segmented};
-use super::{MainView, Screen, list_microphones, sync_theme};
+use super::theme::{accent_swatches, dark_palette_swatches, sync_theme};
+use super::{MainView, Screen, list_microphones};
 use crate::WAVE_LARGE;
 use crate::app::Activity;
-use crate::config::{self, Config, ThemePreference};
+use crate::config::{self, Config, DarkPalette, ThemePreference};
 use crate::history::{EntryKind, History, StatsRange};
 
 /// How many dictations Home lists.
@@ -46,8 +48,124 @@ pub(super) fn render(
             this.child(banner(entry, view.clone(), cx))
         })
         .child(recent(view, state, cx))
-        .child(div().absolute().top_0().right_0().child(toggle))
+        .child(
+            h_flex()
+                .absolute()
+                .top_0()
+                .right_0()
+                .items_center()
+                .gap_2()
+                .child(appearance_picker(cx))
+                .child(toggle),
+        )
         .into_any_element()
+}
+
+/// Compact palette trigger next to the theme toggle for quick dark palette and accent switching.
+fn appearance_picker(cx: &App) -> impl IntoElement {
+    Popover::new("home-appearance")
+        .anchor(Anchor::TopRight)
+        .trigger(
+            Button::new("home-appearance-trigger")
+                .icon(Icon::new(Lucide::Palette).size_4())
+                .ghost()
+                .rounded(px(16.))
+                .text_color(cx.theme().muted_foreground)
+                .tooltip("Appearance"),
+        )
+        .content(|_, _, cx| appearance_popover(cx))
+}
+
+fn appearance_popover(cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let current_palette = cx.global::<Config>().dark_palette;
+    let fg = theme.popover_foreground;
+    let muted = theme.muted_foreground;
+    let hover_bg = theme.list_hover;
+    let primary = theme.primary;
+    let border = theme.border;
+
+    v_flex()
+        .w(px(200.))
+        .gap_3()
+        .child(
+            v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(muted)
+                        .child("Accent color"),
+                )
+                .child(accent_swatches("home-accent", cx)),
+        )
+        .child(div().h(px(1.)).w_full().bg(border))
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .pb_1()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(muted)
+                        .child("Dark palette"),
+                )
+                .children(
+                    DarkPalette::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, palette)| {
+                            let selected = palette == current_palette;
+                            let (bg, surface) = dark_palette_swatches(palette);
+                            h_flex()
+                                .id(("home-palette", ix))
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(fg)
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(move |_, window, cx| {
+                                    let switch_to_dark = !cx.theme().is_dark();
+                                    config::update(cx, |c| {
+                                        c.dark_palette = palette;
+                                        if switch_to_dark {
+                                            c.theme = ThemePreference::Dark;
+                                        }
+                                    });
+                                    sync_theme(Some(window), cx);
+                                })
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(palette_swatch(bg, surface))
+                                        .child(palette.label()),
+                                )
+                                .when(selected, |this| {
+                                    this.child(
+                                        Icon::new(IconName::Check).size_3p5().text_color(primary),
+                                    )
+                                })
+                        }),
+                ),
+        )
+}
+
+fn palette_swatch(bg: Hsla, surface: Hsla) -> impl IntoElement {
+    h_flex()
+        .size_4()
+        .flex_none()
+        .rounded_full()
+        .overflow_hidden()
+        .child(div().w_2().h_full().bg(bg))
+        .child(div().w_2().h_full().bg(surface))
 }
 
 /// Animated sun/moon pill toggle for quick light/dark switching from Home.
@@ -108,14 +226,14 @@ fn theme_toggle(window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
     .hover(move |this| this.bg(hover_bg))
     .cursor_pointer()
     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-    .on_click(|_, _, cx| {
+    .on_click(|_, window, cx| {
         let next = if cx.theme().is_dark() {
             ThemePreference::Light
         } else {
             ThemePreference::Dark
         };
         config::update(cx, |c| c.theme = next);
-        sync_theme(None, cx);
+        sync_theme(Some(window), cx);
     })
 }
 

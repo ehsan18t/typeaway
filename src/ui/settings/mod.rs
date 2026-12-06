@@ -31,10 +31,11 @@ use gpui_kit::{
 };
 
 use super::MainView;
+use super::theme::{accent_swatches, sync_theme};
 use crate::autostart;
 use crate::choice::Choice;
 use crate::config::{
-    self, CaptionsMaxDuration, Config, Formatting, LIVE_CAPTIONS_SUPPORTED, Overlay,
+    self, CaptionsMaxDuration, Config, DarkPalette, Formatting, LIVE_CAPTIONS_SUPPORTED, Overlay,
     SilenceTimeout, ThemePreference,
 };
 use crate::history::{self, History, Retention, SaveAudio};
@@ -583,10 +584,6 @@ fn input_page(
 }
 
 fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) -> SettingPage {
-    let themes = ThemePreference::ALL
-        .iter()
-        .map(|t| (t.label().into(), t.label().into()))
-        .collect();
     let overlay = Overlay::ALL
         .iter()
         .map(|o| (o.label().into(), o.label().into()))
@@ -597,72 +594,102 @@ fn general_page(config: &Config, autostart: bool, view: WeakEntity<MainView>) ->
         "Shows a floating pill at the bottom of the screen while dictating. Live text requires a \
          live model; batch models show status only. Errors always appear."
     };
+    let mut items = vec![setting_row(
+        START_WITH_OS,
+        None,
+        None,
+        Axis::Horizontal,
+        move |options, _, _| {
+            let view = view.clone();
+            Switch::new("start-with-os")
+                .accessibility_label(START_WITH_OS)
+                .checked(autostart)
+                .disabled(options.is_disabled())
+                .with_size(options.size())
+                .on_click(move |&on, window, cx| {
+                    if let Err(err) = autostart::set(on) {
+                        tracing::error!("changing the start-up setting failed: {err}");
+                        window.push_notification(
+                            Notification::error(format!("Can't change start-up setting: {err}")),
+                            cx,
+                        );
+                    }
+                    let _ = view.update(cx, MainView::refresh_autostart);
+                })
+        },
+    )];
+    items.extend(appearance_rows());
+    items.push(setting_row(
+        "Dictation overlay",
+        Some(("tip-dictation-overlay", overlay_tip.into())),
+        None,
+        Axis::Horizontal,
+        select(
+            "select-overlay",
+            overlay,
+            |cx| cx.global::<Config>().overlay.label().into(),
+            |value, cx| {
+                if let Some(&overlay) = Overlay::ALL.iter().find(|o| value == o.label()) {
+                    config::update(cx, |c| c.overlay = overlay);
+                }
+            },
+        ),
+    ));
     SettingPage::new("General")
         .icon(Icon::new(Lucide::SlidersHorizontal))
-        .group(SettingGroup::new().items([
-            setting_row(
-                START_WITH_OS,
-                None,
-                None,
-                Axis::Horizontal,
-                move |options, _, _| {
-                    let view = view.clone();
-                    Switch::new("start-with-os")
-                        .accessibility_label(START_WITH_OS)
-                        .checked(autostart)
-                        .disabled(options.is_disabled())
-                        .with_size(options.size())
-                        .on_click(move |&on, window, cx| {
-                            if let Err(err) = autostart::set(on) {
-                                tracing::error!("changing the start-up setting failed: {err}");
-                                window.push_notification(
-                                    Notification::error(format!(
-                                        "Can't change start-up setting: {err}"
-                                    )),
-                                    cx,
-                                );
-                            }
-                            let _ = view.update(cx, MainView::refresh_autostart);
-                        })
-                },
-            ),
-            setting_row(
-                "Theme",
-                None,
-                None,
-                Axis::Horizontal,
-                select(
-                    "select-theme",
-                    themes,
-                    |cx| cx.global::<Config>().theme.label().into(),
-                    |value, cx| {
-                        if let Some(&theme) =
-                            ThemePreference::ALL.iter().find(|t| value == t.label())
-                        {
-                            config::update(cx, |c| c.theme = theme);
-                        }
-                    },
-                ),
-            ),
-            setting_row(
-                "Dictation overlay",
-                Some(("tip-dictation-overlay", overlay_tip.into())),
-                None,
-                Axis::Horizontal,
-                select(
-                    "select-overlay",
-                    overlay,
-                    |cx| cx.global::<Config>().overlay.label().into(),
-                    |value, cx| {
-                        if let Some(&overlay) = Overlay::ALL.iter().find(|o| value == o.label()) {
-                            config::update(cx, |c| c.overlay = overlay);
-                        }
-                    },
-                ),
-            ),
-        ]))
+        .group(SettingGroup::new().items(items))
         .group(heading("Diagnostics", None))
         .group(diagnostics_group())
+}
+
+fn appearance_rows() -> [SettingItem; 3] {
+    let themes = ThemePreference::ALL
+        .iter()
+        .map(|t| (t.label().into(), t.label().into()))
+        .collect();
+    let palettes = DarkPalette::ALL
+        .iter()
+        .map(|p| (p.label().into(), p.label().into()))
+        .collect();
+    [
+        setting_row(
+            "Theme",
+            None,
+            None,
+            Axis::Horizontal,
+            select(
+                "select-theme",
+                themes,
+                |cx| cx.global::<Config>().theme.label().into(),
+                |value, cx| {
+                    if let Some(&theme) = ThemePreference::ALL.iter().find(|t| value == t.label()) {
+                        config::update(cx, |c| c.theme = theme);
+                        sync_theme(None, cx);
+                    }
+                },
+            ),
+        ),
+        setting_row(
+            "Dark palette",
+            None,
+            None,
+            Axis::Horizontal,
+            select(
+                "select-dark-palette",
+                palettes,
+                |cx| cx.global::<Config>().dark_palette.label().into(),
+                |value, cx| {
+                    if let Some(&palette) = DarkPalette::ALL.iter().find(|p| value == p.label()) {
+                        config::update(cx, |c| c.dark_palette = palette);
+                        sync_theme(None, cx);
+                    }
+                },
+            ),
+        ),
+        setting_row("Accent color", None, None, Axis::Horizontal, |_, _, cx| {
+            accent_swatches("settings-accent", cx)
+        }),
+    ]
 }
 
 /// A heading within a page. A titled group would also be listed under its page in the sidebar,

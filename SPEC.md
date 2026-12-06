@@ -331,7 +331,9 @@ Three screens, Home, History and Settings, switched by plain text tabs centred i
 the current one underlined in orange. The window
 follows the controller's `Activity` global (idle, holding, toggled, writing, with the microphone
 level).
-- **Home** (opens first), centred: an animated sun/moon theme toggle in the top right, the icon's wave drawn large with its orange cursor (grey at
+- **Home** (opens first), centred: a compact appearance popover button (accent color and dark
+  palette) next to an animated sun/moon theme toggle in the top right, the icon's wave drawn large
+  with its accent cursor (grey at
   rest; while recording it turns light, grows and settles with the voice, and the cursor blinks;
   while writing it pulses), "Hold [Ctrl] [Win] and talk" with keycaps that light up while held,
   a line on the toggle shortcut, then usage totals (words, time spoken, and average words per
@@ -350,16 +352,18 @@ level).
   shows for a moment); long ones fold to two lines with Show all. Copy and Remove show on
   hover; a failed one keeps its Retry visible. With history off it says so, with a switch to
   turn it on. Usage totals are kept even with history off, as numbers only.
-- **Settings:** a slim menu, General first (start with Windows, theme, what shows while you talk;
+- **Settings:** a slim menu, General first (start with Windows, theme, dark palette, accent color,
+  what shows while you talk;
   diagnostics), then Speech (provider, model, key; Smart Correction, searchable multi-select languages, vocabulary), Captions (translate-to
   language, translation model, max duration, silence timeout), Input (shortcuts, microphone),
   History (keep dictations, save recordings, how long, open folder, clear). Rows sit on soft
   panels, without outlines or a search box. Still to add: paste method.
 - **Theme:** System (default, follows OS light/dark changes live), Light, or Dark via
   `assets/theme.json` on top of gpui-kit's defaults, applied consistently across the main window,
-  tray menu, dictation pill, and live captions overlay: warm ink or alabaster paper surfaces, high-
-  contrast neutral text, and the icon's orange-red for the main action, focus, the text caret, and
-  errors.
+  tray menu, dictation pill, and live captions overlay. Five selectable dark palettes (Soft
+  Graphite [default], Warm Charcoal, Obsidian Neutral, Midnight Slate, Deep Mineral) pair with
+  alabaster paper Light surfaces and six selectable accent colors (Ember [default], Amber, Coral,
+  Indigo, Sky, Emerald) for the main action, focus, the text caret, and errors.
 
 ---
 
@@ -503,7 +507,9 @@ src/
   autostart.rs         start with the OS session (auto-launch)
   instance.rs          one running copy; a second launch opens the first copy's window
   ui/
-    mod.rs             app window: screens, title bar, theme
+    mod.rs             app window: screens, title bar
+    theme.rs           bundled light/dark palettes, accent overrides, shared accent swatch control
+    segmented.rs       reusable 4 px-grid spring-animated segmented pill control
     home.rs            dashboard
     history.rs         history screen and entry rows
     setup.rs           first-run setup wizard
