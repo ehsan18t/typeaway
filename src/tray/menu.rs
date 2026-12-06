@@ -4,6 +4,7 @@
 
 use std::iter;
 
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::list::{List as ListView, ListDelegate, ListEvent, ListState};
 use gpui_kit::component::searchable_list::{
     SearchableGroup, SearchableListItem as _, SearchableListItemElement,
@@ -25,10 +26,10 @@ use gpui_kit::{
 
 use crate::app::{CaptionsActive, Event, Events};
 use crate::choice::{Choice, language_values, recent_first, resolve_language_selection};
-use crate::config::{self, Config, LIVE_CAPTIONS_SUPPORTED};
+use crate::config::{self, Config, Formatting, LIVE_CAPTIONS_SUPPORTED};
 use crate::{languages, os_window};
 
-const MENU_WIDTH: Pixels = px(220.);
+const MENU_WIDTH: Pixels = px(240.);
 /// A language list is this wide, its search box above the languages.
 const LANGUAGES_WIDTH: Pixels = px(260.);
 const SEARCH: Pixels = px(36.);
@@ -45,32 +46,36 @@ const MOST_ROWS: usize = 8;
 /// The lists that open beside the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum List {
+    Translate,
     Microphones,
     Models,
+    Formatting,
     Languages,
-    Translate,
 }
 
 impl List {
     /// How far down the menu its row is.
     fn row_top(self) -> Pixels {
-        let after_first_divider = PADDING + ROW + DIVIDER;
-        // Live captions and (when supported) Click-through captions sit above Microphone.
-        let offset = if LIVE_CAPTIONS_SUPPORTED {
-            ROW * if os_window::CLICK_THROUGH_SUPPORTED {
-                2.
-            } else {
-                1.
-            }
+        let after_open = PADDING + ROW + DIVIDER;
+        // Live captions and (when supported) Click-through captions sit above Translate captions.
+        let translate = after_open
+            + ROW
+                * if os_window::CLICK_THROUGH_SUPPORTED {
+                    2.
+                } else {
+                    1.
+                };
+        let microphone = if LIVE_CAPTIONS_SUPPORTED {
+            translate + ROW + DIVIDER
         } else {
-            px(0.)
+            after_open
         };
-        let microphone = after_first_divider + offset;
         match self {
+            Self::Translate => translate,
             Self::Microphones => microphone,
             Self::Models => microphone + ROW,
-            Self::Languages => microphone + ROW * 2.,
-            Self::Translate => microphone + ROW * 3.,
+            Self::Formatting => microphone + ROW * 2.,
+            Self::Languages => microphone + ROW * 3.,
         }
     }
 
@@ -345,19 +350,19 @@ fn area() -> Size<Pixels> {
     )
 }
 
-/// Open, (Live captions, Click-through captions), Microphone, Model, Language, (Translate), and
-/// Quit, with two dividers.
+/// Open, (Live captions, Click-through captions, Translate captions), Microphone, Model, Smart
+/// formatting, Dictation languages, and Exit, separated into sections by dividers.
 fn menu_height() -> Pixels {
-    let rows = if LIVE_CAPTIONS_SUPPORTED {
+    let (rows, dividers) = if LIVE_CAPTIONS_SUPPORTED {
         if os_window::CLICK_THROUGH_SUPPORTED {
-            8.
+            (9., 3.)
         } else {
-            7.
+            (8., 3.)
         }
     } else {
-        5.
+        (6., 2.)
     };
-    PADDING * 2. + ROW * rows + DIVIDER * 2.
+    PADDING * 2. + ROW * rows + DIVIDER * dividers
 }
 
 fn list_height(options: usize) -> Pixels {
@@ -390,6 +395,7 @@ impl Render for TrayMenu {
             let list_height = match open {
                 List::Microphones => list_height(self.microphones.len()),
                 List::Models => list_height(models(cx)),
+                List::Formatting => list_height(Formatting::ALL.len()),
                 List::Languages | List::Translate => searchable_height(),
             };
             // Level with its row, like a system submenu, unless that runs off the bottom.
@@ -399,6 +405,7 @@ impl Render for TrayMenu {
             let scroll_id = match open {
                 List::Microphones => "options-microphones",
                 List::Models => "options-models",
+                List::Formatting => "options-formatting",
                 List::Languages => "options-languages",
                 List::Translate => "options-translate",
             };
@@ -446,76 +453,135 @@ impl Render for TrayMenu {
 }
 
 impl TrayMenu {
+    fn opener(
+        &self,
+        id: &'static str,
+        icon: Icon,
+        label: &'static str,
+        list: Option<List>,
+        view: &WeakEntity<Self>,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let hover = view.clone();
+        row(id, Some(icon), label, cx)
+            .when_some(list, |this, target| {
+                let click = view.clone();
+                this.child(
+                    Icon::new(IconName::ChevronRight)
+                        .small()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .when(self.open == Some(target), |this| {
+                    this.bg(cx.theme().list_hover)
+                })
+                .on_click(move |_, window, cx| {
+                    let _ = click.update(cx, |menu, cx| menu.set_open(Some(target), window, cx));
+                })
+            })
+            .on_hover(move |&hovered, window, cx| {
+                if hovered {
+                    let _ = hover.update(cx, |menu, cx| menu.set_open(list, window, cx));
+                }
+            })
+    }
+
     fn menu(&self, view: &WeakEntity<Self>, cx: &App) -> Vec<AnyElement> {
-        let opener = |id: &'static str, label: &'static str, list: Option<List>| {
-            let hover = view.clone();
-            row(id, label, cx)
-                .when_some(list, |this, target| {
-                    let click = view.clone();
-                    this.child(
-                        Icon::new(IconName::ChevronRight)
-                            .small()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .when(self.open == Some(target), |this| {
-                        this.bg(cx.theme().list_hover)
-                    })
-                    .on_click(move |_, window, cx| {
-                        let _ =
-                            click.update(cx, |menu, cx| menu.set_open(Some(target), window, cx));
-                    })
-                })
-                .on_hover(move |&hovered, window, cx| {
-                    if hovered {
-                        let _ = hover.update(cx, |menu, cx| menu.set_open(list, window, cx));
-                    }
-                })
-        };
         let captions_active = cx.global::<CaptionsActive>().0;
         let mut rows = vec![
-            opener("open", "Open Typeaway", None)
+            self.opener("open", Icon::new(Lucide::AppWindow), "Open", None, view, cx)
                 .on_click(closing(|cx| cx.global::<Events>().send(Event::OpenWindow)))
                 .into_any_element(),
             divider(cx).into_any_element(),
         ];
         if LIVE_CAPTIONS_SUPPORTED {
             rows.push(
-                opener("captions", "Live captions", None)
-                    .child(
-                        Switch::new("captions-switch")
-                            .xsmall()
-                            .checked(captions_active),
-                    )
-                    .on_click(closing(|cx| {
-                        cx.global::<Events>().send(Event::ToggleCaptions);
-                    }))
-                    .into_any_element(),
+                self.opener(
+                    "captions",
+                    Icon::new(Lucide::Captions),
+                    "Live captions",
+                    None,
+                    view,
+                    cx,
+                )
+                .child(
+                    Switch::new("captions-switch")
+                        .xsmall()
+                        .checked(captions_active),
+                )
+                .on_click(closing(|cx| {
+                    cx.global::<Events>().send(Event::ToggleCaptions);
+                }))
+                .into_any_element(),
             );
             if os_window::CLICK_THROUGH_SUPPORTED {
                 let click_through = cx.global::<Config>().captions_click_through;
                 rows.push(
-                    opener("click-through", "Click-through captions", None)
-                        .child(
-                            Switch::new("click-through-switch")
-                                .xsmall()
-                                .checked(click_through),
-                        )
-                        .on_click(closing(move |cx| {
-                            config::update(cx, |c| c.captions_click_through = !click_through);
-                        }))
-                        .into_any_element(),
+                    self.opener(
+                        "click-through",
+                        Icon::new(Lucide::PointerOff),
+                        "Click-through captions",
+                        None,
+                        view,
+                        cx,
+                    )
+                    .child(
+                        Switch::new("click-through-switch")
+                            .xsmall()
+                            .checked(click_through),
+                    )
+                    .on_click(closing(move |cx| {
+                        config::update(cx, |c| c.captions_click_through = !click_through);
+                    }))
+                    .into_any_element(),
                 );
             }
+            rows.push(
+                self.opener(
+                    "translate",
+                    Icon::new(Lucide::Languages),
+                    "Translate captions",
+                    Some(List::Translate),
+                    view,
+                    cx,
+                )
+                .into_any_element(),
+            );
+            rows.push(divider(cx).into_any_element());
         }
-        rows.push(opener("microphones", "Microphone", Some(List::Microphones)).into_any_element());
-        rows.push(opener("models", "Model", Some(List::Models)).into_any_element());
-        rows.push(opener("languages", "Language", Some(List::Languages)).into_any_element());
-        if LIVE_CAPTIONS_SUPPORTED {
-            rows.push(opener("translate", "Translate", Some(List::Translate)).into_any_element());
+        for (id, icon, label, list) in [
+            (
+                "microphones",
+                Icon::new(IconName::Mic),
+                "Microphone",
+                List::Microphones,
+            ),
+            (
+                "models",
+                Icon::new(Lucide::AudioLines),
+                "Model",
+                List::Models,
+            ),
+            (
+                "formatting",
+                Icon::new(Lucide::Sparkles),
+                "Smart formatting",
+                List::Formatting,
+            ),
+            (
+                "languages",
+                Icon::new(IconName::Globe),
+                "Dictation languages",
+                List::Languages,
+            ),
+        ] {
+            rows.push(
+                self.opener(id, icon, label, Some(list), view, cx)
+                    .into_any_element(),
+            );
         }
         rows.push(divider(cx).into_any_element());
         rows.push(
-            opener("quit", "Quit Typeaway", None)
+            self.opener("quit", Icon::new(Lucide::LogOut), "Exit", None, view, cx)
                 .on_click(closing(|cx| cx.global::<Events>().send(Event::Quit)))
                 .into_any_element(),
         );
@@ -569,6 +635,31 @@ impl TrayMenu {
                     })
                     .collect()
             }
+            List::Formatting => Formatting::ALL
+                .into_iter()
+                .map(|mode| {
+                    let tip = (mode == Formatting::Custom)
+                        .then(|| config.provider().format_model_for(&config.model))
+                        .flatten()
+                        .map(|formatter| match formatter.free_limit {
+                            Some(limit) => format!("Uses {} ({limit})", formatter.name),
+                            None => format!("Uses {}", formatter.name),
+                        });
+                    choice(
+                        format!("formatting-{}", mode.label()),
+                        mode.label().to_owned(),
+                        mode == config.formatting,
+                        cx,
+                    )
+                    .when_some(tip, |this, tip| {
+                        this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
+                    .on_click(closing(move |cx| {
+                        config::update(cx, |c| c.set_formatting(mode));
+                    }))
+                    .into_any_element()
+                })
+                .collect(),
             // Drawn by `LanguageList`.
             List::Languages | List::Translate => Vec::new(),
         }
@@ -598,8 +689,15 @@ fn closing(
 }
 
 /// A line that highlights under the pointer.
-fn row(id: impl Into<SharedString>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
-    let hover = cx.theme().list_hover;
+fn row(
+    id: impl Into<SharedString>,
+    icon: Option<Icon>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let hover = theme.list_hover;
+    let muted = theme.muted_foreground;
     h_flex()
         .id(ElementId::Name(id.into()))
         .flex_none()
@@ -609,6 +707,9 @@ fn row(id: impl Into<SharedString>, label: impl Into<SharedString>, cx: &App) ->
         .rounded(px(5.))
         .cursor_pointer()
         .hover(move |this| this.bg(hover))
+        .when_some(icon, |this, icon| {
+            this.child(icon.small().flex_none().text_color(muted))
+        })
         .child(
             div()
                 .flex_1()
@@ -623,15 +724,18 @@ fn row(id: impl Into<SharedString>, label: impl Into<SharedString>, cx: &App) ->
 /// One of a list's options, ticked when it's the one in use.
 fn choice(id: String, label: String, current: bool, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
-    row(id, label, cx).pl_6().relative().when(current, |this| {
-        this.child(
-            div().absolute().left_2().child(
-                Icon::new(IconName::Check)
-                    .xsmall()
-                    .text_color(theme.primary),
-            ),
-        )
-    })
+    row(id, None, label, cx)
+        .pl_6()
+        .relative()
+        .when(current, |this| {
+            this.child(
+                div().absolute().left_2().child(
+                    Icon::new(IconName::Check)
+                        .xsmall()
+                        .text_color(theme.primary),
+                ),
+            )
+        })
 }
 
 fn divider(cx: &App) -> impl IntoElement {
@@ -697,13 +801,14 @@ mod tests {
 
     #[test]
     fn menu_height_matches_submenu_row_offsets() {
-        let last_list = if LIVE_CAPTIONS_SUPPORTED {
-            List::Translate
-        } else {
-            List::Languages
-        };
+        if LIVE_CAPTIONS_SUPPORTED {
+            assert_eq!(
+                List::Translate.row_top() + ROW + DIVIDER,
+                List::Microphones.row_top(),
+            );
+        }
         assert_eq!(
-            last_list.row_top() + ROW + DIVIDER + ROW + PADDING,
+            List::Languages.row_top() + ROW + DIVIDER + ROW + PADDING,
             menu_height(),
         );
     }

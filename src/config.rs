@@ -303,6 +303,15 @@ impl Config {
         self.captions_translate_to = to;
     }
 
+    /// Sets the smart formatting mode, seeding default rules the first time Custom is picked
+    /// while empty.
+    pub fn set_formatting(&mut self, next: Formatting) {
+        self.formatting = next;
+        if next == Formatting::Custom && self.formatting_rules.trim().is_empty() {
+            self.formatting_rules = provider::DEFAULT_FORMATTING_RULES.into();
+        }
+    }
+
     pub fn load_or_recover() -> Result<(Self, Option<String>), Error> {
         Self::load_or_recover_from(&path()?)
     }
@@ -675,5 +684,17 @@ captions_translate_to = \"ar\"
         assert!(encoded.contains("formatting = \"auto\""));
         assert!(encoded.contains("formatting_rules = \" Keep it literal. \""));
         assert!(!encoded.contains("\nsmart ="));
+
+        let mut seeded = Config::default();
+        seeded.set_formatting(super::Formatting::Custom);
+        assert_eq!(seeded.formatting, super::Formatting::Custom);
+        assert_eq!(
+            seeded.formatting_rules,
+            crate::provider::DEFAULT_FORMATTING_RULES
+        );
+        seeded.formatting_rules = "Custom only.".into();
+        seeded.set_formatting(super::Formatting::Auto);
+        seeded.set_formatting(super::Formatting::Custom);
+        assert_eq!(seeded.formatting_rules, "Custom only.");
     }
 }

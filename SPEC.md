@@ -307,20 +307,22 @@ Any failure goes to `Error`. The overlay shows the message, and the recording is
   click the tray icon to retry). It must never take focus, or the paste lands in the wrong place.
 - **Sounds:** short start, stop and error sounds, on by default.
 - **Tray:** the app icon. Left click opens the window; right click opens the app's own menu
-  rising from the pointer, as Windows places one, drawn in its colours: Open Typeaway, **Live
-  captions** and **Click-through captions** switches, Microphone ›, Model ›, Language › and
-  Translate › (hovering opens its list beside the menu, always on its right — near the screen's
-  edge the whole menu moves left to make room — the one in use ticked; a list longer than eight
-  scrolls; Language › and Translate › list every language in the same searchable list as the
-  Settings select box (search box focused, recent picks first, arrow keys and Enter); Language ›
-  ticks and unticks languages and stays open like the Settings picker, while picking a translation
-  closes the menu), and Quit. The menu and its list share one transparent window, because a second
-  window would take focus and close the first; a click on the empty part closes it. It closes when
-  anything else is clicked or on Esc. The microphones are listed afresh as it opens. Windows' own
-  menus can only be grey in the system font, so this replaces it there; Linux reports no tray
-  clicks and keeps the system menu with the same items as submenus. While live captions are active,
-  the tray icon shows an active state; while the newest dictation failed and its recording is
-  saved, the icon's cursor becomes an orange dot and the tooltip says a dictation is waiting.
+  rising from the pointer, as Windows places one, drawn in its colours: Open, a live captions
+  section (**Live captions** and **Click-through captions** switches, Translate captions ›), a
+  dictation section (Microphone ›, Model ›, Smart formatting ›, and Dictation languages › —
+  hovering opens a submenu beside the menu, always on its right; near the screen's edge the whole
+  menu moves left to make room; the current choice is ticked; a list longer than eight scrolls;
+  Dictation languages › and Translate captions › list every language in the same searchable list
+  as the Settings select box with the search box focused, recent picks first, arrow keys and Enter;
+  Dictation languages › ticks and unticks languages and stays open like the Settings picker, while
+  picking a translation closes the menu), and Exit. The menu and its list share one transparent
+  window, because a second window would take focus and close the first; a click on the empty part
+  closes it. It closes when anything else is clicked or on Esc. The microphones are listed afresh
+  as it opens. Windows' own menus can only be grey in the system font, so this replaces it there;
+  Linux reports no tray clicks and keeps the system menu with the same items as submenus. While
+  live captions are active, the tray icon shows an active state; while the newest dictation failed
+  and its recording is saved, the icon's cursor becomes an orange dot and the tooltip says a
+  dictation is waiting.
 
 ### App window
 One window, created the first time it opens and then reused: closing or minimizing hides it in the

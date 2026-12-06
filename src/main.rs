@@ -27,14 +27,18 @@ use gpui_kit::{AssetSource, QuitMode, SharedString};
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
+        AppWindow,
         AudioLines,
         Captions,
         CircleQuestionMark,
         Clock,
         Keyboard,
+        Languages,
         List,
+        LogOut,
         PointerOff,
         SlidersHorizontal,
+        Sparkles,
         Trash
     ]
 );

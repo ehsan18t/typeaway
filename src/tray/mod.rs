@@ -7,7 +7,7 @@ mod platform;
 use tray_icon::menu::MenuId;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::config::Config;
+use crate::config::{Config, Formatting};
 
 #[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub enum Action {
     /// Use this microphone; empty for the system default.
     Microphone(String),
     Model(&'static str),
+    Formatting(Formatting),
     /// Toggle a dictation language; empty selects Auto-detect.
     Language(String),
 }

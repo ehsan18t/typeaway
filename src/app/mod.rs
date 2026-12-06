@@ -520,6 +520,7 @@ impl Controller {
             }
             Some(Action::Microphone(id)) => config::update(cx, |c| c.microphone = id),
             Some(Action::Model(id)) => config::update(cx, |c| c.model = id.into()),
+            Some(Action::Formatting(mode)) => config::update(cx, |c| c.set_formatting(mode)),
             Some(Action::Language(code)) => {
                 let previous = cx.global::<Config>().languages.clone();
                 let mut next = language_values(&previous);

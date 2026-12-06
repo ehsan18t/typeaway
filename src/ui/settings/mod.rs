@@ -38,7 +38,7 @@ use crate::config::{
 };
 use crate::history::{self, History, Retention, SaveAudio};
 use crate::logging;
-use crate::provider::{self, DEFAULT_FORMATTING_RULES, Model};
+use crate::provider::{self, Model};
 use key_saver::set_provider;
 use pickers::{
     formatting_rules_input, languages_picker, select, select_choices, translate_picker,
@@ -464,12 +464,7 @@ fn recognition_group(config: &Config) -> SettingGroup {
             |cx| cx.global::<Config>().formatting.label().into(),
             |value, cx| {
                 if let Some(&next) = Formatting::ALL.iter().find(|f| value == f.label()) {
-                    config::update(cx, |c| {
-                        c.formatting = next;
-                        if next == Formatting::Custom && c.formatting_rules.trim().is_empty() {
-                            c.formatting_rules = DEFAULT_FORMATTING_RULES.into();
-                        }
-                    });
+                    config::update(cx, |c| c.set_formatting(next));
                 }
             },
         ),

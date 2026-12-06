@@ -6,7 +6,7 @@ use tray_icon::TrayIconBuilder;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 
 use super::Action;
-use crate::config::Config;
+use crate::config::{Config, Formatting};
 use crate::languages;
 
 pub struct NativeMenu {
@@ -14,6 +14,7 @@ pub struct NativeMenu {
     captions: CheckMenuItem,
     microphones: Submenu,
     models: Submenu,
+    formatting: Submenu,
     languages: Submenu,
     /// The submenus' items, rebuilt with them.
     choices: Vec<(MenuId, Action)>,
@@ -25,20 +26,23 @@ impl NativeMenu {
     pub fn attach(builder: TrayIconBuilder) -> anyhow::Result<(TrayIconBuilder, Self)> {
         let menu = Menu::new();
         let mut items = Vec::new();
-        let open = MenuItem::new("Open Typeaway", true, None);
+        let open = MenuItem::new("Open", true, None);
         items.push((open.id().clone(), Action::Open));
         let captions = CheckMenuItem::new("Live captions", true, false, None);
         items.push((captions.id().clone(), Action::ToggleCaptions));
         let microphones = Submenu::new("Microphone", true);
         let models = Submenu::new("Model", true);
-        let languages = Submenu::new("Language", true);
-        let quit = MenuItem::new("Quit", true, None);
+        let formatting = Submenu::new("Smart formatting", true);
+        let languages = Submenu::new("Dictation languages", true);
+        let quit = MenuItem::new("Exit", true, None);
         items.push((quit.id().clone(), Action::Quit));
         menu.append(&open)?;
+        menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&captions)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&microphones)?;
         menu.append(&models)?;
+        menu.append(&formatting)?;
         menu.append(&languages)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit)?;
@@ -54,6 +58,7 @@ impl NativeMenu {
                 captions,
                 microphones,
                 models,
+                formatting,
                 languages,
                 choices: Vec::new(),
             },
@@ -79,6 +84,7 @@ impl NativeMenu {
         // Rebuilt rather than updated, because the microphones come and go.
         while self.microphones.remove_at(0).is_some() {}
         while self.models.remove_at(0).is_some() {}
+        while self.formatting.remove_at(0).is_some() {}
         while self.languages.remove_at(0).is_some() {}
         self.choices.clear();
         let default = (String::new(), "System default".to_owned());
@@ -95,6 +101,12 @@ impl NativeMenu {
             self.models.append(&item)?;
             self.choices
                 .push((item.id().clone(), Action::Model(model.id)));
+        }
+        for mode in Formatting::ALL {
+            let item = CheckMenuItem::new(mode.label(), true, mode == config.formatting, None);
+            self.formatting.append(&item)?;
+            self.choices
+                .push((item.id().clone(), Action::Formatting(mode)));
         }
         let auto = CheckMenuItem::new("Auto-detect", true, config.languages.is_empty(), None);
         self.languages.append(&auto)?;
