@@ -7,6 +7,7 @@ mod history;
 mod home;
 mod settings;
 mod setup;
+mod title_bar;
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -14,21 +15,17 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::setting::{SelectIndex, SettingsState};
-use gpui_kit::component::{
-    ActiveTheme as _, StyledExt as _, Theme, ThemeMode, ThemeRegistry, TitleBar, h_flex, v_flex,
-};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeRegistry, TitleBar, v_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Focusable as _,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window,
-    WindowBounds, WindowOptions, actions, div, img, px, size, transparent_black,
+    Styled as _, Subscription, Task, Window, WindowBounds, WindowOptions, actions, div, px, size,
 };
 
 use crate::app::{Activity, CaptionsActive, KeyStoreError, Tokio};
 use crate::config::{Config, LIVE_CAPTIONS_SUPPORTED};
 use crate::history::History;
-use crate::{APP_ICON, audio, os_window};
+use crate::{audio, os_window};
 use settings::{KeySaver, Props as SettingsProps, ShortcutRecorder};
 
 actions!(typeaway, [FocusSearch]);
@@ -87,16 +84,16 @@ fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
 
 /// The window's screens, in tab order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Screen {
+pub(super) enum Screen {
     Home,
     History,
     Settings,
 }
 
 impl Screen {
-    const ALL: [Self; 3] = [Self::Home, Self::History, Self::Settings];
+    pub(super) const ALL: [Self; 3] = [Self::Home, Self::History, Self::Settings];
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Home => "Home",
             Self::History => "History",
@@ -179,7 +176,8 @@ impl MainView {
         let recorder = cx.new(|_| ShortcutRecorder::default());
         let window_handle = window.window_handle();
         let key_saver = cx.new(|cx| KeySaver::new(cx.global::<Config>(), window_handle));
-        let subscriptions = vec![
+        #[allow(unused_mut, reason = "Linux appends a button-layout observer")]
+        let mut subscriptions = vec![
             cx.observe_window_visibility(window, |this, _, window, cx| {
                 if os_window::is_minimized(window) {
                     this.hide_to_tray(window, cx);
@@ -232,6 +230,8 @@ impl MainView {
                 }
             }),
         ];
+        #[cfg(target_os = "linux")]
+        subscriptions.push(cx.observe_button_layout_changed(window, |_, _, cx| cx.notify()));
         let mut view = Self {
             screen: Screen::Home,
             settings,
@@ -338,7 +338,7 @@ impl MainView {
             .map(|(_, name)| name.as_ref())
     }
 
-    fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.visible = false;
         self.recorder.update(cx, ShortcutRecorder::cancel);
         self.key_saver
@@ -354,7 +354,7 @@ impl MainView {
         }
     }
 
-    fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
+    pub(super) fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.screen = screen;
         if screen == Screen::Settings {
             self.microphones = list_microphones();
@@ -450,63 +450,6 @@ fn list_output_devices() -> (Vec<(SharedString, SharedString)>, Option<SharedStr
     (devices, unavailable)
 }
 
-/// The window's own title bar: app mark on the left, screen switcher in the middle. The rest of
-/// it is the window's drag area.
-fn title_bar(view: &WeakEntity<MainView>, main: &MainView, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let current = main.screen;
-    // Occluding keeps the title bar's drag area from taking the tabs' clicks.
-    let tabs = h_flex()
-        .occlude()
-        .h_full()
-        .gap(px(22.))
-        .text_size(px(13.))
-        .children(Screen::ALL.map(|screen| {
-            let view = view.clone();
-            div()
-                .id(screen.label())
-                .h_full()
-                .flex()
-                .items_center()
-                .border_b_2()
-                .map(|this| {
-                    if screen == current {
-                        this.border_color(theme.primary)
-                            .text_color(theme.foreground)
-                    } else {
-                        this.border_color(transparent_black())
-                            .text_color(theme.muted_foreground)
-                            .hover(|this| this.text_color(theme.foreground))
-                    }
-                })
-                .child(screen.label())
-                .on_click(move |_, _, cx| {
-                    let _ = view.update(cx, |main, cx| main.go(screen, cx));
-                })
-        }));
-    let close_view = view.clone();
-    TitleBar::new()
-        .h(px(46.))
-        .on_close_window(move |_, window, cx| {
-            let hidden = close_view
-                .update(cx, |main, cx| main.hide_to_tray(window, cx))
-                .unwrap_or(false);
-            if !hidden {
-                window.remove_window();
-            }
-        })
-        .child(
-            h_flex()
-                .flex_1()
-                .gap_2()
-                .text_size(px(13.))
-                .child(img(APP_ICON).size_4())
-                .child(div().font_medium().child("Typeaway")),
-        )
-        .child(tabs)
-        .child(div().flex_1())
-}
-
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
@@ -547,7 +490,7 @@ impl Render for MainView {
                 this.go(Screen::History, cx);
                 this.search.read(cx).focus_handle(cx).focus(window, cx);
             }))
-            .child(title_bar(&view, self, cx))
+            .child(title_bar::render(&view, self, window, cx))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
