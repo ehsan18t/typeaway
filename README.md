@@ -93,7 +93,7 @@
 <summary><strong>Desktop app</strong>: native Rust UI, Windows and Linux support, system tray, and low idle footprint</summary>
 
 - Native Rust application with a GPU-rendered interface (GPUI via `gpui-kit`), with no Electron or embedded browser.
-- Supports Windows 11 and Linux (X11 and Wayland, including GNOME and KDE).
+- Supports Windows 11 and Linux X11; native Wayland overlay and layer-shell support is still being verified on Linux compositors.
 - Lives in the system tray. Right-click to switch microphones, change models, pick languages, or open the window.
 - Closing or minimizing hides the window to the tray while keeping shortcuts active. On Windows, idle working-set memory is released back to the OS while sitting in the tray.
 - Single-instance behavior (launching a second copy opens the existing window) and optional start at login.

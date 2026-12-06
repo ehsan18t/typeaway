@@ -223,7 +223,7 @@ fn recent(view: &WeakEntity<MainView>, state: &MainView, cx: &App) -> impl IntoE
         .when(!rows.is_empty(), |this| this.child(list(rows, cx)))
 }
 
-/// Under Home: the microphone, the model and the key's tier, each changeable right here.
+/// Under Home: the microphone and the model, each changeable right here.
 pub(super) fn footer(view: &WeakEntity<MainView>, state: &MainView, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let config = cx.global::<Config>();
