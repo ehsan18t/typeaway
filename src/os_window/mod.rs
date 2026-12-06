@@ -2,6 +2,8 @@
 //! while GPUI keeps working for a minimized one and leaks memory for every window it destroys,
 //! so the app's windows are created once and hidden instead of closed or minimized.
 
+use gpui_kit::{App, Window};
+
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod platform;
@@ -11,6 +13,19 @@ pub use platform::{
     move_to_and_show_inactive, no_activate, place_menu_and_show, rect, release_idle_memory,
     resizable, set_click_through, show, show_inactive,
 };
+
+/// Hides `window` when the display backend supports withdrawing windows (returning `true`), or
+/// closes it on backends that cannot hide (native Wayland, returning `false`) so overlays disappear
+/// cleanly and are recreated on next use.
+pub fn hide_or_remove(window: &mut Window, cx: &App) -> bool {
+    if can_hide(window) {
+        hide(window, cx);
+        true
+    } else {
+        window.remove_window();
+        false
+    }
+}
 
 /// Whether [`set_click_through`] is implemented on this platform.
 pub const CLICK_THROUGH_SUPPORTED: bool = cfg!(windows);

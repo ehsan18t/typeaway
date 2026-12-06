@@ -546,15 +546,7 @@ pub fn hide(handle: WindowHandle<Captions>, cx: &mut App) -> bool {
             save_placement(rect, captions.initial, cx);
         }
         captions.save_task = None;
-        if os_window::can_hide(window) {
-            os_window::hide(window, cx);
-            true
-        } else {
-            // Native Wayland has no client-side withdraw/unmap; close the overlay so the old
-            // transcript disappears on stop and open a fresh window next session.
-            window.remove_window();
-            false
-        }
+        os_window::hide_or_remove(window, cx)
     }) {
         Ok(retained) => retained,
         Err(err) => {

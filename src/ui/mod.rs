@@ -76,8 +76,9 @@ fn open(cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
         let view = cx.new(|cx| MainView::new(window, cx));
         let weak = view.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak.update(cx, |view, cx| view.hide_to_tray(window, cx));
-            false
+            !weak
+                .update(cx, |view, cx| view.hide_to_tray(window, cx))
+                .unwrap_or(false)
         });
         view
     })?;
@@ -333,14 +334,19 @@ impl MainView {
             .map(|(_, name)| name.as_ref())
     }
 
-    fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.visible = false;
         self.recorder.update(cx, ShortcutRecorder::cancel);
         self.key_saver
             .update(cx, |saver, cx| saver.flush(Some(window), cx));
-        os_window::hide(window, cx);
-        if !cx.global::<CaptionsActive>().0 {
-            os_window::release_idle_memory();
+        if os_window::can_hide(window) {
+            os_window::hide(window, cx);
+            if !cx.global::<CaptionsActive>().0 {
+                os_window::release_idle_memory();
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -474,8 +480,17 @@ fn title_bar(view: &WeakEntity<MainView>, main: &MainView, cx: &App) -> impl Int
                     let _ = view.update(cx, |main, cx| main.go(screen, cx));
                 })
         }));
+    let close_view = view.clone();
     TitleBar::new()
         .h(px(46.))
+        .on_close_window(move |_, window, cx| {
+            let hidden = close_view
+                .update(cx, |main, cx| main.hide_to_tray(window, cx))
+                .unwrap_or(false);
+            if !hidden {
+                window.remove_window();
+            }
+        })
         .child(
             h_flex()
                 .flex_1()

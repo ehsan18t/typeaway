@@ -309,13 +309,14 @@ fn place(
     }
 }
 
-/// Hides the pill; it is reused for the next dictation rather than recreated.
+/// Hides the pill so it is reused next dictation, or closes it on backends that cannot hide
+/// windows (native Wayland), returning whether the handle remains valid.
 pub fn hide(handle: WindowHandle<Pill>, cx: &mut App) -> bool {
     match handle.update(cx, |pill, window, cx| {
         pill.visible = false;
-        os_window::hide(window, cx);
+        os_window::hide_or_remove(window, cx)
     }) {
-        Ok(()) => true,
+        Ok(retained) => retained,
         Err(err) => {
             tracing::warn!(error = %err, "overlay pill handle is stale");
             false
